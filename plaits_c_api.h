@@ -37,7 +37,7 @@ extern "C" {
 void PLAITS_STATE_ABI_SYMBOL(void);
 
 void plaits_state_init(void *state, uint32_t seed);
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
 /* Experimental compact voice storage. The buffer must be aligned to
  * PLAITS_STATE_ALIGN and have at least plaits_compact_state_bytes(model)
  * bytes. Changing to a model requiring a larger arena requires rebuilding

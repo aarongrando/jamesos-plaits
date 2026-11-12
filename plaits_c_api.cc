@@ -170,7 +170,7 @@ static inline uint32_t QuietFramesFor(uint32_t model) {
 }
 
 struct PlaitsState {
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
   explicit PlaitsState(uint32_t seed, void *arena, uint32_t arena_bytes)
       : allocator(arena, arena_bytes), random_state(seed ? seed : 1u),
         model(0), pitch_q7(69 * 128), timbre_q15(0),
@@ -198,7 +198,7 @@ struct PlaitsState {
 
   plaits::Voice voice;
   stmlib::BufferAllocator allocator;
-#if !BR_PRODUCT_SMK37
+#if !BR_POLY_SUPPORT
   uint8_t arena[16384];
 #endif
   plaits::Voice::Frame fifo[kFifoFrames];
@@ -224,7 +224,7 @@ struct PlaitsState {
   uint32_t fifo_count;
   uint32_t phase_q16;
   uint32_t quiet_frames;
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
   uint8_t last_rendered_gate;
   uint8_t retrigger_low_pending;
   uint16_t arena_capacity;
@@ -234,7 +234,7 @@ struct PlaitsState {
 #endif
 };
 
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
 static const uint32_t kFullArenaBytes = 16384u;
 static const uint32_t kCompactArenaBytes = 8192u;
 static uint32_t ArenaBytesForModel(uint32_t model) {
@@ -269,7 +269,7 @@ inline uint32_t RenderFramesForModel(uint32_t model) {
 #endif
 }
 
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
 static_assert(((sizeof(PlaitsState) + 7u) & ~size_t(7u)) + 16384u <= PLAITS_STATE_BYTES,
               "increase PLAITS_STATE_BYTES for the Plaits reference state");
 #if defined(FM1_DEVICE) && defined(FM1_PATTERN_DEVICE_CANDIDATE) && FM1_PATTERN_DEVICE_CANDIDATE
@@ -610,7 +610,7 @@ void PLAITS_STATE_ABI_SYMBOL(void) {}
 
 __attribute__((minsize, noinline)) void plaits_state_init(void* state, uint32_t seed) {
   if (!state) return;
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
   size_t header = StateHeaderBytes();
   memset(state, 0, header + kFullArenaBytes);
   new (state) PlaitsState(seed, static_cast<uint8_t*>(state) + header, kFullArenaBytes);
@@ -640,7 +640,7 @@ void plaits_prepare_model(void* state, uint32_t model) {
   if (!state) return;
   if (model >= PLAITS_MODEL_COUNT) model = PLAITS_MODEL_COUNT - 1u;
   PlaitsState* s = static_cast<PlaitsState*>(state);
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
   if (ArenaBytesForModel(model) > s->arena_capacity) return;
 #endif
   const uint32_t previous_rng = stmlib::Random::state();
@@ -659,7 +659,7 @@ void plaits_note_on(void* state, uint32_t model, int32_t pitch_q7,
                     uint16_t harmonics_q15, uint32_t velocity_0_127) {
   if (!state) return;
   PlaitsState* s = static_cast<PlaitsState*>(state);
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
   if (ArenaBytesForModel(model) > s->arena_capacity) return;
 #endif
   UpdateControls(s, model, pitch_q7, timbre_q15, morph_q15, harmonics_q15);
@@ -721,7 +721,7 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
                    uint16_t harmonics_q15, uint16_t aux_mix_q15,
                    int16_t* out, uint32_t n) {
   if (!state || !out) return;
-#if BR_PRODUCT_SMK37
+#if BR_POLY_SUPPORT
   if (ArenaBytesForModel(model) > static_cast<PlaitsState*>(state)->arena_capacity) {
     memset(out, 0, n * sizeof(*out));
     return;
