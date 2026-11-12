@@ -621,7 +621,7 @@ uint32_t plaits_compact_state_bytes(uint32_t model) {
   return static_cast<uint32_t>(StateHeaderBytes()) + ArenaBytesForModel(model);
 }
 
-int plaits_compact_state_init(void* state, uint32_t bytes, uint32_t model, uint32_t seed) {
+BR_POLY_COLD int plaits_compact_state_init(void* state, uint32_t bytes, uint32_t model, uint32_t seed) {
   const uint32_t need = plaits_compact_state_bytes(model);
   if (!state || !need || bytes < need || (reinterpret_cast<uintptr_t>(state) & 7u)) return 0;
   const uint32_t arena_bytes = ArenaBytesForModel(model);
@@ -635,7 +635,7 @@ int plaits_compact_state_init(void* state, uint32_t bytes, uint32_t model, uint3
 #endif
 }
 
-void plaits_prepare_model(void* state, uint32_t model) {
+BR_POLY_COLD void plaits_prepare_model(void* state, uint32_t model) {
 #if FM1_PLAITS_PREWARM_MODEL
   if (!state) return;
   if (model >= PLAITS_MODEL_COUNT) model = PLAITS_MODEL_COUNT - 1u;
@@ -654,7 +654,7 @@ void plaits_prepare_model(void* state, uint32_t model) {
 #endif
 }
 
-void plaits_note_on(void* state, uint32_t model, int32_t pitch_q7,
+BR_POLY_COLD void plaits_note_on(void* state, uint32_t model, int32_t pitch_q7,
                     uint16_t timbre_q15, uint16_t morph_q15,
                     uint16_t harmonics_q15, uint32_t velocity_0_127) {
   if (!state) return;
