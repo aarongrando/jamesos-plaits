@@ -41,8 +41,8 @@
 
 /* Device-only placement of the call-free kick render loop in RAM code. Its
  * callers stay in XIP flash, beyond direct-call range of RAM, so Render()
- * reaches the RAM copy through a volatile function pointer (the same form
- * ResonatorSvf uses for its paired kernel). The loop body is unchanged. */
+ * reaches the RAM copy through a volatile member-function pointer (as
+ * ResonatorSvf reaches its paired kernel). The method body is unchanged. */
 #ifndef FM1_PLAITS_KICK_RAM
 #define FM1_PLAITS_KICK_RAM 1
 #endif
@@ -90,9 +90,8 @@ class AnalogBassDrum {
   }
   
 #if FM1_PLAITS_KICK_RAM_ACTIVE
-  typedef void (*RenderRamFn)(
-      AnalogBassDrum*, bool, bool, float, float, float, float, float, float,
-      float*, size_t);
+  typedef void (AnalogBassDrum::*RenderRamFn)(
+      bool, bool, float, float, float, float, float, float, float*, size_t);
 
   void Render(
       bool sustain,
@@ -105,28 +104,13 @@ class AnalogBassDrum {
       float self_fm_amount,
       float* out,
       size_t size) {
-    RenderRamFn volatile render = &RenderRam;
-    render(this, sustain, trigger, accent, f0, tone, decay,
-           attack_fm_amount, self_fm_amount, out, size);
+    RenderRamFn volatile render = &AnalogBassDrum::RenderRam;
+    const RenderRamFn render_fn = render;
+    (this->*render_fn)(sustain, trigger, accent, f0, tone, decay,
+                       attack_fm_amount, self_fm_amount, out, size);
   }
 
-  static FM1_PLAITS_KICK_RAM_CODE void RenderRam(
-      AnalogBassDrum* self,
-      bool sustain,
-      bool trigger,
-      float accent,
-      float f0,
-      float tone,
-      float decay,
-      float attack_fm_amount,
-      float self_fm_amount,
-      float* out,
-      size_t size) {
-    self->RenderBody(sustain, trigger, accent, f0, tone, decay,
-                     attack_fm_amount, self_fm_amount, out, size);
-  }
-
-  __attribute__((always_inline)) inline void RenderBody(
+  FM1_PLAITS_KICK_RAM_CODE void RenderRam(
 #else
   void Render(
 #endif

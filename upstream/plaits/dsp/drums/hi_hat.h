@@ -44,8 +44,8 @@
 
 /* Device-only placement of the call-free 808 metallic-noise loop in RAM code.
  * HiHat::Render stays in XIP flash, beyond direct-call range of RAM, so
- * SquareNoise::Render reaches the RAM copy through a volatile function pointer
- * (the same form ResonatorSvf uses for its paired kernel). Body unchanged. */
+ * SquareNoise::Render reaches the RAM copy through a volatile member-function
+ * pointer (as ResonatorSvf reaches its paired kernel). Body unchanged. */
 #ifndef FM1_PLAITS_SQUARE_NOISE_RAM
 #define FM1_PLAITS_SQUARE_NOISE_RAM 1
 #endif
@@ -76,21 +76,16 @@ class SquareNoise {
   }
     
 #if FM1_PLAITS_SQUARE_NOISE_RAM_ACTIVE
-  typedef void (*RenderRamFn)(
-      SquareNoise*, float, float*, float*, float*, size_t);
+  typedef void (SquareNoise::*RenderRamFn)(
+      float, float*, float*, float*, size_t);
 
   void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size) {
-    RenderRamFn volatile render = &RenderRam;
-    render(this, f0, temp_1, temp_2, out, size);
+    RenderRamFn volatile render = &SquareNoise::RenderRam;
+    const RenderRamFn render_fn = render;
+    (this->*render_fn)(f0, temp_1, temp_2, out, size);
   }
 
-  static FM1_PLAITS_SQUARE_NOISE_RAM_CODE void RenderRam(
-      SquareNoise* self, float f0, float* temp_1, float* temp_2, float* out,
-      size_t size) {
-    self->RenderBody(f0, temp_1, temp_2, out, size);
-  }
-
-  __attribute__((always_inline)) inline void RenderBody(
+  FM1_PLAITS_SQUARE_NOISE_RAM_CODE void RenderRam(
 #else
   void Render(
 #endif
