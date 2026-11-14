@@ -114,6 +114,21 @@
 #define FM1_PLAITS_KIT_LOCAL_RNG 1
 #endif
 
+/* Every Plaits caller in this firmware drives the trigger as patched: the
+ * synth-track C API sets Modulations::trigger_patched = true at both of its
+ * construction sites (plaits_c_api.cc), so Voice::Render never produces
+ * TRIGGER_UNPATCHED, and the kit (plaits_kit_c_api.cc) passes only
+ * TRIGGER_RISING_EDGE or TRIGGER_LOW. The drum engines' "sustain" (unpatched,
+ * free-running) mode is therefore unreachable. 1 compiles it out at the drum
+ * engines' call sites so its code is not emitted; output is unchanged. */
+#ifndef FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
+#define FM1_PLAITS_TRIGGER_ALWAYS_PATCHED 1
+#endif
+#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED != 0 && \
+    FM1_PLAITS_TRIGGER_ALWAYS_PATCHED != 1
+#error "FM1_PLAITS_TRIGGER_ALWAYS_PATCHED must be 0 or 1"
+#endif
+
 /* Experimental correction for fixed per-sample/per-render smoothing
  * constants when testing the 38.4 kHz source path. */
 #ifndef FM1_PLAITS_RATE_TIME_CALIBRATION
