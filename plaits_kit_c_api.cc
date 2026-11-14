@@ -481,7 +481,7 @@ static void render_source(KitState *s, uint32_t lane, const br_sound_t *sound,
      64 preserves the prior kit voicing to within control quantization. */
   p.timbre = unit(sound->timbre);
   p.morph = unit(sound->color);
-  p.harmonics = unit(sound->decay) * 0.70f + unit(sound->drum_snap) * 0.30f +
+  p.harmonics = unit(sound->decay) * 0.70f + unit(64u) * 0.30f /* SNAP has no knob on the Plaits kit: its neutral value, not a hidden one */ +
       (unit(sound->plaits_harmonics) - unit(64u)) * 0.70f;
   if (p.harmonics < 0.0f) p.harmonics = 0.0f;
   if (p.harmonics > 1.0f) p.harmonics = 1.0f;
