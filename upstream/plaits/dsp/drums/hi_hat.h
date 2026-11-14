@@ -271,6 +271,11 @@ class HiHat {
       float* temp_2,
       float* out,
       size_t size) {
+#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
+    // Not inlined into HiHatEngine::Render, so the engine's constant does
+    // not reach here; drop the unreachable sustain VCA (plaits_config.h).
+    sustain = false;
+#endif
     if (trigger) {
       envelope_ = (1.5f + 0.5f * (1.0f - decay)) * (0.3f + 0.7f * accent);
     }
