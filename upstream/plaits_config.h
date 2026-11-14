@@ -143,6 +143,18 @@
 #error "FM1_PLAITS_CAPI_FIXED_CV_PATCHING must be 0 or 1"
 #endif
 
+/* Both places where plaits_render builds the Patch for Voice::Render (the
+ * C API is its only caller; AppendFrames takes the Patch by const reference)
+ * set frequency/timbre/morph_modulation_amount = 0, decay = 0.5 and
+ * lpg_colour = 0. 1 lets Voice::Render use those constants so the code that
+ * only runs for other values is not emitted; output is unchanged. */
+#ifndef FM1_PLAITS_CAPI_FIXED_PATCH
+#define FM1_PLAITS_CAPI_FIXED_PATCH 1
+#endif
+#if FM1_PLAITS_CAPI_FIXED_PATCH != 0 && FM1_PLAITS_CAPI_FIXED_PATCH != 1
+#error "FM1_PLAITS_CAPI_FIXED_PATCH must be 0 or 1"
+#endif
+
 /* Experimental correction for fixed per-sample/per-render smoothing
  * constants when testing the 38.4 kHz source path. */
 #ifndef FM1_PLAITS_RATE_TIME_CALIBRATION

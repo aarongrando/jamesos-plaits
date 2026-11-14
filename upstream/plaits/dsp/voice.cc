@@ -177,6 +177,15 @@ void Voice::Render(
   const bool morph_patched = modulations.morph_patched;
   const bool level_patched = modulations.level_patched;
 #endif
+#if FM1_PLAITS_CAPI_FIXED_PATCH
+  const float frequency_modulation_amount = 0.0f;
+  const float timbre_modulation_amount = 0.0f;
+  const float morph_modulation_amount = 0.0f;
+#else
+  const float frequency_modulation_amount = patch.frequency_modulation_amount;
+  const float timbre_modulation_amount = patch.timbre_modulation_amount;
+  const float morph_modulation_amount = patch.morph_modulation_amount;
+#endif
 
 #if PLAITS_USE_RENDER_CHUNK24
   /* The control envelopes update once per Voice::Render call. In 24-frame
@@ -318,16 +327,16 @@ void Voice::Render(
     CONSTRAIN(internal_envelope_amplitude, 0.0f, 1.0f);
     static_cast<SpeechEngine*>(e)->set_prosody_amount(
         !trigger_patched || frequency_patched ?
-            0.0f : patch.frequency_modulation_amount);
+            0.0f : frequency_modulation_amount);
     static_cast<SpeechEngine*>(e)->set_speed( 
         !trigger_patched || morph_patched ?
-            0.0f : patch.morph_modulation_amount);
+            0.0f : morph_modulation_amount);
   } else if (engine_index == 7) {
     if (trigger_patched && !timbre_patched) {
       // Disable internal envelope on TIMBRE, and enable the envelope generator
       // built into the chiptune engine.
       internal_envelope_amplitude_timbre = 0.0f;
-      static_cast<ChiptuneEngine*>(e)->set_envelope_shape(patch.timbre_modulation_amount);
+      static_cast<ChiptuneEngine*>(e)->set_envelope_shape(timbre_modulation_amount);
     } else {
       static_cast<ChiptuneEngine*>(e)->set_envelope_shape(ChiptuneEngine::NO_ENVELOPE);
     }
@@ -335,7 +344,7 @@ void Voice::Render(
   
   p.note = ApplyModulations(
       patch.note + note,
-      patch.frequency_modulation_amount,
+      frequency_modulation_amount,
       frequency_patched,
       modulations.frequency,
       use_internal_envelope,
@@ -347,7 +356,7 @@ void Voice::Render(
 
   p.timbre = ApplyModulations(
       patch.timbre,
-      patch.timbre_modulation_amount,
+      timbre_modulation_amount,
       timbre_patched,
       modulations.timbre,
       use_internal_envelope,
@@ -358,7 +367,7 @@ void Voice::Render(
 
   p.morph = ApplyModulations(
       patch.morph,
-      patch.morph_modulation_amount,
+      morph_modulation_amount,
       morph_patched,
       modulations.morph,
       use_internal_envelope,
