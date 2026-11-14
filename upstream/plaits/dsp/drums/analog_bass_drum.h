@@ -142,6 +142,12 @@ class AnalogBassDrum {
       float self_fm_amount,
       float* out,
       size_t size) {
+#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
+    // The RAM loop takes sustain at run time through a member-function
+    // pointer, so the engine's constant does not reach it; drop the
+    // unreachable sustain path here (plaits_config.h).
+    sustain = false;
+#endif
     const int kTriggerPulseDuration = 1.0e-3f * kSampleRate;
     const int kFMPulseDuration = 6.0e-3f * kSampleRate;
     const float kPulseDecayTime = 0.2e-3f * kSampleRate;
