@@ -52,7 +52,7 @@
 #if FM1_PLAITS_SQUARE_NOISE_RAM && defined(FM1_DEVICE)
 #define FM1_PLAITS_SQUARE_NOISE_RAM_ACTIVE 1
 #define FM1_PLAITS_SQUARE_NOISE_RAM_CODE \
-  __attribute__((section(".ram_audio.plaits_drums"), noinline, used))
+  __attribute__((section(".ram_audio.plaits_drums"), noinline))
 #else
 #define FM1_PLAITS_SQUARE_NOISE_RAM_ACTIVE 0
 #endif
