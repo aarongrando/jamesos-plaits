@@ -129,6 +129,20 @@
 #error "FM1_PLAITS_TRIGGER_ALWAYS_PATCHED must be 0 or 1"
 #endif
 
+/* The synth-track C API is the only Voice::Render caller, and both places
+ * where plaits_render builds the Modulations (plaits_c_api.cc) set
+ * frequency_patched = timbre_patched = morph_patched = false and
+ * level_patched = true; AppendFrames changes only trigger and level. 1 lets
+ * Voice::Render use those constants, so the external FM/TIMBRE/MORPH CV and
+ * unpatched-LEVEL (ping envelope) paths are not emitted; output is unchanged. */
+#ifndef FM1_PLAITS_CAPI_FIXED_CV_PATCHING
+#define FM1_PLAITS_CAPI_FIXED_CV_PATCHING 1
+#endif
+#if FM1_PLAITS_CAPI_FIXED_CV_PATCHING != 0 && \
+    FM1_PLAITS_CAPI_FIXED_CV_PATCHING != 1
+#error "FM1_PLAITS_CAPI_FIXED_CV_PATCHING must be 0 or 1"
+#endif
+
 /* Experimental correction for fixed per-sample/per-render smoothing
  * constants when testing the 38.4 kHz source path. */
 #ifndef FM1_PLAITS_RATE_TIME_CALIBRATION
