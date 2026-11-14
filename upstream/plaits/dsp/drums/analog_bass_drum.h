@@ -39,6 +39,21 @@
 #include "plaits/dsp/dsp.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
 
+/* Device-only placement of the call-free kick render loop in RAM code. Its
+ * callers stay in XIP flash, beyond direct-call range of RAM, so Render()
+ * reaches the RAM copy through a volatile function pointer (the same form
+ * ResonatorSvf uses for its paired kernel). The loop body is unchanged. */
+#ifndef FM1_PLAITS_KICK_RAM
+#define FM1_PLAITS_KICK_RAM 1
+#endif
+#if FM1_PLAITS_KICK_RAM && defined(FM1_DEVICE)
+#define FM1_PLAITS_KICK_RAM_ACTIVE 1
+#define FM1_PLAITS_KICK_RAM_CODE \
+  __attribute__((section(".ram_audio.plaits_drums"), noinline, used))
+#else
+#define FM1_PLAITS_KICK_RAM_ACTIVE 0
+#endif
+
 namespace plaits {
 
 class AnalogBassDrum {
@@ -74,7 +89,47 @@ class AnalogBassDrum {
     }
   }
   
+#if FM1_PLAITS_KICK_RAM_ACTIVE
+  typedef void (*RenderRamFn)(
+      AnalogBassDrum*, bool, bool, float, float, float, float, float, float,
+      float*, size_t);
+
   void Render(
+      bool sustain,
+      bool trigger,
+      float accent,
+      float f0,
+      float tone,
+      float decay,
+      float attack_fm_amount,
+      float self_fm_amount,
+      float* out,
+      size_t size) {
+    RenderRamFn volatile render = &RenderRam;
+    render(this, sustain, trigger, accent, f0, tone, decay,
+           attack_fm_amount, self_fm_amount, out, size);
+  }
+
+  static FM1_PLAITS_KICK_RAM_CODE void RenderRam(
+      AnalogBassDrum* self,
+      bool sustain,
+      bool trigger,
+      float accent,
+      float f0,
+      float tone,
+      float decay,
+      float attack_fm_amount,
+      float self_fm_amount,
+      float* out,
+      size_t size) {
+    self->RenderBody(sustain, trigger, accent, f0, tone, decay,
+                     attack_fm_amount, self_fm_amount, out, size);
+  }
+
+  __attribute__((always_inline)) inline void RenderBody(
+#else
+  void Render(
+#endif
       bool sustain,
       bool trigger,
       float accent,
