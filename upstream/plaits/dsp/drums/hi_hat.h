@@ -85,7 +85,14 @@ class SquareNoise {
     (this->*render_fn)(f0, temp_1, temp_2, out, size);
   }
 
+  // Ordinary inline helpers do not inline into another section on this
+  // compiler; keep the original body as an always_inline member.
   FM1_PLAITS_SQUARE_NOISE_RAM_CODE void RenderRam(
+      float f0, float* temp_1, float* temp_2, float* out, size_t size) {
+    RenderBody(f0, temp_1, temp_2, out, size);
+  }
+
+  __attribute__((always_inline)) inline void RenderBody(
 #else
   void Render(
 #endif

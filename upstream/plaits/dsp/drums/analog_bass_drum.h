@@ -110,7 +110,25 @@ class AnalogBassDrum {
                        attack_fm_amount, self_fm_amount, out, size);
   }
 
+  // The vendor compiler does not inline ordinary inline helpers into a
+  // function placed in another section, so the original method body is kept
+  // as an always_inline member (its helpers inline there first, as before).
   FM1_PLAITS_KICK_RAM_CODE void RenderRam(
+      bool sustain,
+      bool trigger,
+      float accent,
+      float f0,
+      float tone,
+      float decay,
+      float attack_fm_amount,
+      float self_fm_amount,
+      float* out,
+      size_t size) {
+    RenderBody(sustain, trigger, accent, f0, tone, decay,
+               attack_fm_amount, self_fm_amount, out, size);
+  }
+
+  __attribute__((always_inline)) inline void RenderBody(
 #else
   void Render(
 #endif
