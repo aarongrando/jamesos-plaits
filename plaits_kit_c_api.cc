@@ -1166,11 +1166,19 @@ static uint32_t render_keyed_impl(void *state, const br_sound_t *sound,
         const float *fifo = l->fifo;
         const uint32_t fifo_count = l->fifo_count;
         int32_t *lane_key = key && lane == key_lane ? key : nullptr;
-        uint32_t index = resample_index;
-        uint32_t age = l->age;
+        /* Frames with a FIFO sample, then frames past the FIFO end: the
+         * cursor stops there and each such frame is exactly 0.0f, which adds
+         * 0 to out/key, leaves peak unchanged and makes last_output 0. */
+        const uint32_t available = resample_index < fifo_count ?
+            fifo_count - resample_index : 0u;
+        const uint32_t sourced_end = safe_prefix - i < available ?
+            safe_prefix : i + available;
+        const float *src = fifo + resample_index;
         int32_t last_output = l->last_output;
-        for (; i < safe_prefix; ++i) {
-          const float value = index < fifo_count ? fifo[index++] : 0.0f;
+        resample_index += sourced_end - i;
+        l->age += safe_prefix - i;
+        for (; i < sourced_end; ++i) {
+          const float value = *src++;
           const float av = value < 0.0f ? -value : value;
           if (av > peak) peak = av;
 #if BR_PLAITS_KIT_FLOAT_OUTPUT_SCALE
@@ -1182,10 +1190,11 @@ static uint32_t render_keyed_impl(void *state, const br_sound_t *sound,
           out[i] += sample;
           if (lane_key) lane_key[i] += sample;
           last_output = sample;
-          ++age;
         }
-        resample_index = index;
-        l->age = age;
+        if (i < safe_prefix) {
+          last_output = 0;
+          i = safe_prefix;
+        }
         l->last_output = last_output;
       }
 #else
