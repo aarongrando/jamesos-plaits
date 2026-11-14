@@ -186,6 +186,11 @@ void Voice::Render(
   const float timbre_modulation_amount = patch.timbre_modulation_amount;
   const float morph_modulation_amount = patch.morph_modulation_amount;
 #endif
+#if FM1_PLAITS_CAPI_FIXED_PATCH
+  const float decay = 0.5f;
+#else
+  const float decay = patch.decay;
+#endif
 
 #if PLAITS_USE_RENDER_CHUNK24
   /* The control envelopes update once per Voice::Render call. In 24-frame
@@ -274,7 +279,7 @@ void Voice::Render(
   }
   
   const float short_decay = (200.0f * control_step_frames) / kSampleRate *
-      SemitonesToRatio(-96.0f * patch.decay);
+      SemitonesToRatio(-96.0f * decay);
   float decay_envelope_for_controls;
   float decay_envelope_squared_for_pitch;
 #if PLAITS_USE_RENDER_CHUNK24
@@ -285,7 +290,7 @@ void Voice::Render(
      * values for timbre/morph and mean-square for pitch for this 24-frame
      * Modal render. */
     const float half_decay = (200.0f * kBlockSize) / kSampleRate *
-        SemitonesToRatio(-96.0f * patch.decay);
+        SemitonesToRatio(-96.0f * decay);
     const float half_step = half_decay * 2.0f;
     decay_envelope_.Process(half_step);
     const float first_half_value = decay_envelope_.value();
@@ -386,7 +391,7 @@ void Voice::Render(
   if (!lpg_bypass) {
     const float hf = patch.lpg_colour;
     const float decay_tail = (20.0f * control_step_frames) / kSampleRate *
-        SemitonesToRatio(-72.0f * patch.decay + 12.0f * hf) - short_decay;
+        SemitonesToRatio(-72.0f * decay + 12.0f * hf) - short_decay;
     
     if (level_patched) {
       lpg_envelope_.ProcessLP(compressed_level, short_decay, decay_tail, hf);
