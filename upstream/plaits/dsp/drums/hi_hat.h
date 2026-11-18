@@ -216,12 +216,11 @@ class RingModNoise {
       const float level_0 = level[0];
       const float level_1 = level[1];
       const float level_2 = level[2];
-      // Two passes through memory keep the original left-to-right sum.
+      // Keep the rounded first sum opaque under the relaxed DSP flags.
       for (size_t j = 0; j < size; ++j) {
-        out[j] = (0.0f + level_0 * out[j]) + level_1 * temp_1[j];
-      }
-      for (size_t j = 0; j < size; ++j) {
-        out[j] += level_2 * temp_2[j];
+        float pair = (0.0f + level_0 * out[j]) + level_1 * temp_1[j];
+        __asm__ volatile("" : "+r"(pair));
+        out[j] = pair + level_2 * temp_2[j];
       }
       return;
     }

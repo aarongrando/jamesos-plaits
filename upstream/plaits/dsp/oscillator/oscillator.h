@@ -177,7 +177,7 @@ class Oscillator {
     if (v == target) return true;
     if (__builtin_fabsf(target - v) < n * v * 1.4e-8f) return true;
     float moved = v + increment;
-    __asm__ volatile("" : "+m"(moved) : : "memory");
+    __asm__ volatile("" : "+r"(moved));
     return moved == v;
   }
 #endif
@@ -294,9 +294,9 @@ class Oscillator {
       return false;
     }
     float sum = base + v;
-    __asm__ volatile("" : "+m"(sum) : : "memory");
+    __asm__ volatile("" : "+r"(sum));
     float w = sum - base;
-    __asm__ volatile("" : "+m"(w) : : "memory");
+    __asm__ volatile("" : "+r"(w));
     const float half_spacing = base * 5.9604644775390625e-08f;  // B * 2^-24
     if (__builtin_fabsf(w - v) == half_spacing) return false;
     const float top = base + base;
@@ -358,7 +358,7 @@ class Oscillator {
         // One rounded float addition per sample, as the render performs
         // them: a compiler allowed to reassociate must not turn this into
         // phase + size * v, which rounds differently.
-        __asm__ volatile("" : "+m"(phase) : : "memory");
+        __asm__ volatile("" : "+r"(phase));
       }
     }
     if (!(phase < limit)) return false;
