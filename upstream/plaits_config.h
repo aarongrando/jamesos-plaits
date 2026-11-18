@@ -272,6 +272,19 @@
 #define FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL 1
 #endif
 
+/* Ring-mod hi-hat: when a square oscillator of the metallic bank provably
+ * holds one level for the whole chunk (no edge, no pending BLEP residue,
+ * steady frequency), skip its per-sample render and use the level directly.
+ * Bit-identical output and state (tests/run_hihat_exact.py); 0 keeps
+ * the original three RenderPair calls. */
+#ifndef FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE
+#define FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE 1
+#endif
+#if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE != 0 && \
+    FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE != 1
+#error "FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE must be 0 or 1"
+#endif
+
 /* Keep rarely-used initialization routines small without changing steady
  * render code. This is an opt-in Clang-only experiment for the embedded build. */
 #ifndef FM1_PLAITS_COLD_INIT_SIZE

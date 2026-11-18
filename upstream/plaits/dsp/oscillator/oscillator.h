@@ -34,6 +34,8 @@
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
 
+#include "plaits_config.h"
+
 namespace plaits {
 
 enum OscillatorShape {
@@ -153,6 +155,64 @@ class Oscillator {
     frequency_ = interpolated_frequency;
     pw_ = pw;
   }
+
+#if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE
+  /* Exact shortcut for a SQUARE render whose output is one constant level.
+   *
+   * Render<OSCILLATOR_SHAPE_SQUARE>(frequency, pw, out, size) computes, per
+   * sample, v += dv; pw' += dpw; phase += v; then a BLEP correction if the
+   * phase crossed pw' or 1, and out = 2 * this_sample - 1. If
+   *   (a) pw_ == pw            (so dpw = +0 and pw' stays pw),
+   *   (b) fl(v + dv) == v      (so every sample adds the same v > 0),
+   *   (c) high_ == (phase_ >= pw) and next_sample_ == (high_ ? 1 : 0)
+   *                            (no BLEP residue is pending), and
+   *   (d) after the size sequential additions the phase is still below the
+   *       next crossing (pw when low, 1 when high),
+   * then, because the additions of v > 0 are monotone, no sample crosses, no
+   * correction term is ever added, every output is exactly 2 * 1 - 1 = +1
+   * (high) or 2 * 0 - 1 = -1 (low), and the only state that changes is
+   * phase_, by those same size additions. This function tests (a)-(d) with
+   * the same float operations the render would perform; on success it commits
+   * the phase and returns the level, otherwise it changes nothing and the
+   * caller renders normally. frequency * size < 1 is required so that both
+   * entry points used by the ring-mod hi-hat (Render and
+   * RenderSteadyReciprocal) would have run the plain Render loop mirrored
+   * here. */
+  inline bool TryConstantSquare(
+      float frequency, float pw, size_t size, float* level) {
+    if (!size) return false;
+    CONSTRAIN(frequency, kMinFrequency, kMaxFrequency);
+    CONSTRAIN(pw, __builtin_fabsf(frequency) * 2.0f,
+              1.0f - 2.0f * __builtin_fabsf(frequency))
+    if (pw_ != pw) return false;
+    const float n = static_cast<float>(size);
+    if (!(frequency * n < 1.0f)) return false;
+    const float v = frequency_;
+    if (!(v > 0.0f)) return false;
+    if (v != frequency) {
+      // The interpolator's own increment and first step, kept opaque so the
+      // comparison is made on the rounded float sum, as the render makes it.
+      float moved = v + (frequency - v) / n;
+      __asm__ volatile("" : "+m"(moved) : : "memory");
+      if (moved != v) return false;
+    }
+    const bool high = high_;
+    float phase = phase_;
+    if (high != (phase >= pw)) return false;
+    if (next_sample_ != (high ? 1.0f : 0.0f)) return false;
+    for (size_t i = 0; i < size; ++i) {
+      phase += v;
+      // One rounded float addition per sample, as the render performs them:
+      // a compiler allowed to reassociate must not turn this into
+      // phase + size * v, which rounds differently.
+      __asm__ volatile("" : "+m"(phase) : : "memory");
+    }
+    if (!(phase < (high ? 1.0f : pw))) return false;
+    phase_ = phase;
+    *level = high ? 1.0f : -1.0f;
+    return true;
+  }
+#endif
 
   template<OscillatorShape shape, bool has_external_fm, bool through_zero_fm>
   void Render(
