@@ -120,6 +120,17 @@ inline float TerrainLookupWT(float x, float y, int bank) {
   return (xy[0] + (xy[1] - xy[0]) * wt_fractional) * value_scale;
 }
 
+// With positive phase and a power-of-two table size, scaling before
+// wrapping preserves the fractional cell position exactly.
+inline float TerrainSine(float phase) {
+  const float cell = phase * kSineLUTSize;
+  MAKE_INTEGRAL_FRACTIONAL(cell);
+  const int index = cell_integral & ((1 << kSineLUTBits) - 1);
+  const float a = lut_sine[index];
+  const float b = lut_sine[index + 1];
+  return a + (b - a) * cell_fractional;
+}
+
 inline float Squash(float x, float a) {
   x *= a;
   return x / (1.0f + __builtin_fabsf(x));
@@ -139,13 +150,15 @@ inline float WaveTerrainEngine::Terrain(float x, float y, int terrain_index) {
     case 1:
       {
         const float xy = x * y;
-        return Sine(k + Sine(k + (x + y) * 0.637f) / (0.2f + xy * xy) * 0.159f);
+        return TerrainSine(k + TerrainSine(k + (x + y) * 0.637f) /
+            (0.2f + xy * xy) * 0.159f);
       }
       break;
     case 2:
       {
         const float xy = x * y;
-        return Sine(k + Sine(k + 2.387f * xy) / (0.350f + xy * xy) * 0.159f);
+        return TerrainSine(k + TerrainSine(k + 2.387f * xy) /
+            (0.350f + xy * xy) * 0.159f);
       }
       break;
     case 3:
