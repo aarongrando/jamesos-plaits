@@ -314,6 +314,18 @@
 #error "FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS must be 0 or 1"
 #endif
 
+/* Hi-hat: run the clocked-noise mix and the VCA on local copies of the noise
+ * clock, the held noise sample, the envelope and the two decay coefficients,
+ * written back once per slice. Same float operations in the same order; only
+ * the per-sample reloads and stores of member variables go. Bit-identical
+ * output and state under IEEE evaluation order (tests/run_hihat_exact.py). */
+#ifndef FM1_PLAITS_HIHAT_LOCAL_STATE
+#define FM1_PLAITS_HIHAT_LOCAL_STATE 1
+#endif
+#if FM1_PLAITS_HIHAT_LOCAL_STATE != 0 && FM1_PLAITS_HIHAT_LOCAL_STATE != 1
+#error "FM1_PLAITS_HIHAT_LOCAL_STATE must be 0 or 1"
+#endif
+
 /* Keep rarely-used initialization routines small without changing steady
  * render code. This is an opt-in Clang-only experiment for the embedded build. */
 #ifndef FM1_PLAITS_COLD_INIT_SIZE
