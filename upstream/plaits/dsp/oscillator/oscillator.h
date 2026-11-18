@@ -250,6 +250,62 @@ class Oscillator {
   }
 #endif
 
+#if FM1_PLAITS_HIHAT_RINGMOD_PHASE_CLOSED_FORM
+  /* Exact closed form for n sequential float additions p <- fl(p + v) that
+   * stay inside one binade. Returns true with *phase = the value those n
+   * additions produce, and that value below limit; returns false (caller
+   * falls back to the additions themselves) whenever the closed form does
+   * not apply or the result would not be below limit.
+   *
+   * Let B = 2^e be the largest power of two <= p0, u = B * 2^-23 the float
+   * spacing in [B, 2B), and suppose 0 < v < B. Every float in [B, 2B) is a
+   * multiple of u. Write v = m * u + r with m an integer and |r| <= u / 2.
+   * If |r| < u / 2 and p_k, p_k + m * u both lie in [B, 2B), the exact sum
+   * p_k + v is within u / 2 of the float p_k + m * u, strictly, so
+   * round-to-nearest gives fl(p_k + v) = p_k + m * u: each addition adds
+   * exactly w = m * u, and p_n = p0 + n * w, an integer multiple of u, as
+   * long as p_n < 2B (the sums increase, so that covers every step).
+   *
+   * Float evaluation, each step exact:
+   *   w = fl(B + v) - B. B + v lies in [B, 2B), so fl rounds v to a
+   *       multiple of u, and the subtraction of B is exact (Sterbenz).
+   *   A tie (|r| = u / 2, where the rounding direction of a real step
+   *       depends on the parity of p_k) shows as |w - v| = u / 2 exactly
+   *       (w - v is a multiple of ulp(v) below 2^24 ulp(v): representable);
+   *       ties are refused.
+   *   n * w: if the true product is below B it is an integer below 2^23
+   *       times u, representable, so fl is exact; if not, fl(n * w) >= B
+   *       and the final test fails. p0 + n * w: a multiple of u; below 2B
+   *       it is representable, so fl is exact; otherwise fl >= 2B and the
+   *       final test fails.
+   * The two intermediates are kept opaque so a reassociating compiler
+   * cannot cancel (B + v) - B. */
+  static inline bool AccumulateInBinade(
+      float* phase, float v, float n, float limit) {
+    const float p0 = *phase;
+    uint32_t bits;
+    __builtin_memcpy(&bits, &p0, sizeof(bits));
+    bits &= 0x7f800000u;
+    float base;
+    __builtin_memcpy(&base, &bits, sizeof(base));
+    // Normal, positive binade with room for u / 2, and 0 < v < B.
+    if (!(base >= 1.0e-30f) || !(p0 >= base) || !(v > 0.0f) || !(v < base)) {
+      return false;
+    }
+    float sum = base + v;
+    __asm__ volatile("" : "+m"(sum) : : "memory");
+    float w = sum - base;
+    __asm__ volatile("" : "+m"(w) : : "memory");
+    const float half_spacing = base * 5.9604644775390625e-08f;  // B * 2^-24
+    if (__builtin_fabsf(w - v) == half_spacing) return false;
+    const float top = base + base;
+    const float end = p0 + n * w;
+    if (!(end < top) || !(end < limit)) return false;
+    *phase = end;
+    return true;
+  }
+#endif
+
 #if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE
   /* Exact shortcut for a SQUARE render whose output is one constant level.
    *
@@ -290,14 +346,21 @@ class Oscillator {
     float phase = phase_;
     if (high != (phase >= pw)) return false;
     if (next_sample_ != (high ? 1.0f : 0.0f)) return false;
-    for (size_t i = 0; i < size; ++i) {
-      phase += v;
-      // One rounded float addition per sample, as the render performs them:
-      // a compiler allowed to reassociate must not turn this into
-      // phase + size * v, which rounds differently.
-      __asm__ volatile("" : "+m"(phase) : : "memory");
+    const float limit = high ? 1.0f : pw;
+#if FM1_PLAITS_HIHAT_RINGMOD_PHASE_CLOSED_FORM
+    if (!AccumulateInBinade(&phase, v, n, limit))
+#endif
+    {
+      phase = phase_;
+      for (size_t i = 0; i < size; ++i) {
+        phase += v;
+        // One rounded float addition per sample, as the render performs
+        // them: a compiler allowed to reassociate must not turn this into
+        // phase + size * v, which rounds differently.
+        __asm__ volatile("" : "+m"(phase) : : "memory");
+      }
     }
-    if (!(phase < (high ? 1.0f : pw))) return false;
+    if (!(phase < limit)) return false;
     phase_ = phase;
     *level = high ? 1.0f : -1.0f;
     return true;

@@ -326,6 +326,19 @@
 #error "FM1_PLAITS_HIHAT_LOCAL_STATE must be 0 or 1"
 #endif
 
+/* Ring-mod hi-hat: advance the phase of a constant-level square for the whole
+ * slice with an exact closed form (Oscillator::AccumulateInBinade) instead of
+ * one float addition per sample; falls back to the additions when the phase
+ * leaves its binade or a rounding tie is possible. Bit-identical output and
+ * state (tests/run_hihat_exact.py). */
+#ifndef FM1_PLAITS_HIHAT_RINGMOD_PHASE_CLOSED_FORM
+#define FM1_PLAITS_HIHAT_RINGMOD_PHASE_CLOSED_FORM 1
+#endif
+#if FM1_PLAITS_HIHAT_RINGMOD_PHASE_CLOSED_FORM != 0 && \
+    FM1_PLAITS_HIHAT_RINGMOD_PHASE_CLOSED_FORM != 1
+#error "FM1_PLAITS_HIHAT_RINGMOD_PHASE_CLOSED_FORM must be 0 or 1"
+#endif
+
 /* Keep rarely-used initialization routines small without changing steady
  * render code. This is an opt-in Clang-only experiment for the embedded build. */
 #ifndef FM1_PLAITS_COLD_INIT_SIZE
