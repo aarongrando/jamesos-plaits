@@ -285,6 +285,22 @@
 #error "FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE must be 0 or 1"
 #endif
 
+/* Ring-mod hi-hat: render a saw whose frequency and pulse width are
+ * stationary with a loop that omits the two parameter-interpolator additions
+ * (proven to add nothing) and keeps the phase in a register. Bit-identical
+ * output and state (tests/run_hihat_exact.py); 0 keeps the original calls. */
+#ifndef FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
+#define FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW 1
+#endif
+#if FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW != 0 && \
+    FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW != 1
+#error "FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW must be 0 or 1"
+#endif
+#if FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW && \
+    !FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE
+#error "FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW builds on FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE"
+#endif
+
 /* Keep rarely-used initialization routines small without changing steady
  * render code. This is an opt-in Clang-only experiment for the embedded build. */
 #ifndef FM1_PLAITS_COLD_INIT_SIZE

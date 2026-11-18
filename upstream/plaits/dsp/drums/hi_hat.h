@@ -65,6 +65,7 @@ enum {
   HIHAT_STAT_RINGMOD_CHUNKS,
   HIHAT_STAT_RINGMOD_ALL_CONSTANT,
   HIHAT_STAT_RINGMOD_CONSTANT_PAIRS,
+  HIHAT_STAT_RINGMOD_STEADY_SAWS,
   HIHAT_STAT_COUNT
 };
 static uint32_t g_hihat_stats[HIHAT_STAT_COUNT];
@@ -255,7 +256,7 @@ class RingModNoise {
  private:
 #if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE && \
     FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
-  // The saw half of RenderPair, unchanged.
+  // The saw half of RenderPair.
   void RenderSaw(
       Oscillator* osc,
       float f,
@@ -264,6 +265,13 @@ class RingModNoise {
       bool use_fast_reciprocal,
       float* out,
       size_t size) {
+#if FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
+    if (osc->TrySteadySaw(f, 0.5f, inverse_f, inverse_block_size,
+                          use_fast_reciprocal, out, size)) {
+      FM1_HIHAT_STAT(HIHAT_STAT_RINGMOD_STEADY_SAWS, 1u);
+      return;
+    }
+#endif
     if (use_fast_reciprocal) {
       osc->RenderSteadyReciprocal<OSCILLATOR_SHAPE_SAW>(
           f, 0.5f, inverse_f, inverse_block_size, out, size);
@@ -285,7 +293,19 @@ class RingModNoise {
       float* temp_2,
       float* out,
       size_t size) {
-#if FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
+#if FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL && \
+    FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
+    // A square with an edge in this slice: rendered as before; its saw
+    // still takes the stationary loop when it qualifies.
+    if (use_fast_reciprocal) {
+      osc[0].RenderSteadyReciprocal<OSCILLATOR_SHAPE_SQUARE>(
+          f[0], 0.5f, inverse_f[0], inverse_block_size, temp_1, size);
+    } else {
+      osc[0].Render<OSCILLATOR_SHAPE_SQUARE>(f[0], 0.5f, temp_1, size);
+    }
+    RenderSaw(&osc[1], f[1], inverse_f[1], inverse_block_size,
+              use_fast_reciprocal, temp_2, size);
+#elif FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
     if (use_fast_reciprocal) {
       osc[0].RenderSteadyReciprocal<OSCILLATOR_SHAPE_SQUARE>(
           f[0], 0.5f, inverse_f[0], inverse_block_size, temp_1, size);

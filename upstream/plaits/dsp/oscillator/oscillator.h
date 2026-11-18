@@ -156,6 +156,100 @@ class Oscillator {
     pw_ = pw;
   }
 
+#if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE || \
+    FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
+  /* True only if fl(v + increment) == v, i.e. a ParameterInterpolator that
+   * starts at v > 0 with this increment returns v at every step and writes v
+   * back. increment must be the interpolator's own rounded increment toward
+   * target: fl((target - v) / n) or fl((target - v) * fl(1 / n)).
+   *
+   * Division-free sufficient test. Let v lie in [2^e, 2^(e+1)), so its float
+   * spacing is u = 2^(e-23). |increment| <= |target - v| / n * (1 + 2^-22)
+   * (two roundings). If |target - v| < n * v * 1.4e-8, then, since
+   * 1.4e-8 * (1 + 2^-22)^3 < 2^-26 = 1.4901e-8 (the product n * v * 1.4e-8
+   * is itself rounded twice), |increment| < v * 2^-26 < 2^(e+1) * 2^-26 =
+   * u / 4. Adding less than u / 4 to v rounds back to v in round-to-nearest
+   * (the nearest other float is u away above, and at least u / 2 below).
+   * Otherwise the sum is formed and compared, kept opaque so the comparison
+   * is made on the rounded float, as the interpolator makes it. */
+  static inline bool InterpolationIsStationary(
+      float v, float target, float n, float increment) {
+    if (v == target) return true;
+    if (__builtin_fabsf(target - v) < n * v * 1.4e-8f) return true;
+    float moved = v + increment;
+    __asm__ volatile("" : "+m"(moved) : : "memory");
+    return moved == v;
+  }
+#endif
+
+#if FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
+  /* Exact shortcut for a SAW render at a stationary frequency and pulse
+   * width: the same per-sample operations as Render<OSCILLATOR_SHAPE_SAW>
+   * (or the saw loop of RenderSteadyReciprocal, when that entry point would
+   * have used it) minus the two interpolator additions, which are proven to
+   * add nothing (InterpolationIsStationary; pw_ == pw gives a +0 increment),
+   * and with the phase held in a local. Returns false, changing nothing, if
+   * the frequency or pulse width is still moving; the caller then renders
+   * normally. reciprocal_entry says the caller would have entered through
+   * RenderSteadyReciprocal (the ring-mod hi-hat does for full slices). */
+  inline bool TrySteadySaw(
+      float frequency, float pw, float inverse_frequency,
+      float inverse_block_size, bool reciprocal_entry,
+      float* out, size_t size) {
+    if (!size) return false;
+    CONSTRAIN(frequency, kMinFrequency, kMaxFrequency);
+    CONSTRAIN(pw, __builtin_fabsf(frequency) * 2.0f,
+              1.0f - 2.0f * __builtin_fabsf(frequency))
+    if (pw_ != pw) return false;
+    const float n = static_cast<float>(size);
+    const float v = frequency_;
+    if (!(v > 0.0f)) return false;
+    // Mirror of RenderSteadyReciprocal's own fallback test.
+    const bool reciprocal = reciprocal_entry &&
+        !(__builtin_fabsf(v - frequency) > 1.0e-6f * frequency ||
+          frequency * n < 1.0f);
+    const float increment = reciprocal
+        ? (frequency - v) * inverse_block_size
+        : (frequency - v) / n;
+    if (!InterpolationIsStationary(v, frequency, n, increment)) return false;
+
+    float phase = phase_;
+    float next_sample = next_sample_;
+    if (reciprocal) {
+      while (size--) {
+        float this_sample = next_sample;
+        next_sample = 0.0f;
+        phase += v;
+        if (phase >= 1.0f) {
+          phase -= 1.0f;
+          const float t = phase * inverse_frequency;
+          this_sample -= stmlib::ThisBlepSample(t);
+          next_sample -= stmlib::NextBlepSample(t);
+        }
+        next_sample += phase;
+        *out++ = 2.0f * this_sample - 1.0f;
+      }
+    } else {
+      while (size--) {
+        float this_sample = next_sample;
+        next_sample = 0.0f;
+        phase += v;
+        if (phase >= 1.0f) {
+          phase -= 1.0f;
+          float t = phase / v;
+          this_sample -= stmlib::ThisBlepSample(t);
+          next_sample -= stmlib::NextBlepSample(t);
+        }
+        next_sample += phase;
+        *out++ = 2.0f * this_sample - 1.0f;
+      }
+    }
+    phase_ = phase;
+    next_sample_ = next_sample;
+    return true;
+  }
+#endif
+
 #if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE
   /* Exact shortcut for a SQUARE render whose output is one constant level.
    *
@@ -189,12 +283,8 @@ class Oscillator {
     if (!(frequency * n < 1.0f)) return false;
     const float v = frequency_;
     if (!(v > 0.0f)) return false;
-    if (v != frequency) {
-      // The interpolator's own increment and first step, kept opaque so the
-      // comparison is made on the rounded float sum, as the render makes it.
-      float moved = v + (frequency - v) / n;
-      __asm__ volatile("" : "+m"(moved) : : "memory");
-      if (moved != v) return false;
+    if (!InterpolationIsStationary(v, frequency, n, (frequency - v) / n)) {
+      return false;
     }
     const bool high = high_;
     float phase = phase_;
