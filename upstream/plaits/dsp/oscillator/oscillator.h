@@ -191,8 +191,9 @@ class Oscillator {
    * and with the phase held in a local. Returns false, changing nothing, if
    * the frequency or pulse width is still moving; the caller then renders
    * normally. reciprocal_entry says the caller would have entered through
-   * RenderSteadyReciprocal (the ring-mod hi-hat does for full slices). */
-  inline bool TrySteadySaw(
+   * RenderSteadyReciprocal (the ring-mod hi-hat does for full slices).
+   * Not inlined: one copy in flash serves the three saws. */
+  __attribute__((noinline)) bool TrySteadySaw(
       float frequency, float pw, float inverse_frequency,
       float inverse_block_size, bool reciprocal_entry,
       float* out, size_t size) {
@@ -327,8 +328,8 @@ class Oscillator {
    * caller renders normally. frequency * size < 1 is required so that both
    * entry points used by the ring-mod hi-hat (Render and
    * RenderSteadyReciprocal) would have run the plain Render loop mirrored
-   * here. */
-  inline bool TryConstantSquare(
+   * here. Not inlined: one copy in flash serves the three squares. */
+  __attribute__((noinline)) bool TryConstantSquare(
       float frequency, float pw, size_t size, float* level) {
     if (!size) return false;
     CONSTRAIN(frequency, kMinFrequency, kMaxFrequency);
