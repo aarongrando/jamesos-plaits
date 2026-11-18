@@ -143,6 +143,10 @@ class AdditiveSawOscillator {
       float level,
       float* out,
       size_t size) {
+    // At high pitch the phase wraps too often to amortize a whole-block test.
+    if (frequency < 0.0625f && TryNoWrap(frequency, level, out, size)) {
+      return;
+    }
     if (frequency >= kMaxFrequency) {
       frequency = kMaxFrequency;
     }
@@ -152,43 +156,58 @@ class AdditiveSawOscillator {
     float next_sample = next_sample_;
     float phase = phase_;
 
-    // At most 24 phase steps. The margin covers rounding in the interpolated
-    // frequency, its repeated addition to phase, and this upper-bound test.
-    const float high_frequency = frequency_ > frequency ? frequency_ : frequency;
-    if (size && size <= kMaxBlockSize &&
-        phase + static_cast<float>(size) * high_frequency < 0.9999f) {
-      *out++ += (2.0f * next_sample - 1.0f) * gain.Next();
-      phase += fm.Next();
-      // Relaxed FP can merge successive interpolation increments in an unroll.
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-      while (--size) {
-        *out++ += (2.0f * phase - 1.0f) * gain.Next();
-        phase += fm.Next();
+    while (size--) {
+      float this_sample = next_sample;
+      next_sample = 0.0f;
+
+      const float frequency = fm.Next();
+
+      phase += frequency;
+
+      if (phase >= 1.0f) {
+        phase -= 1.0f;
+        float t = phase / frequency;
+        this_sample -= stmlib::ThisBlepSample(t);
+        next_sample -= stmlib::NextBlepSample(t);
       }
-      next_sample = phase;
-    } else {
-      while (size--) {
-        float this_sample = next_sample;
-        next_sample = 0.0f;
-        const float frequency = fm.Next();
-        phase += frequency;
-        if (phase >= 1.0f) {
-          phase -= 1.0f;
-          float t = phase / frequency;
-          this_sample -= stmlib::ThisBlepSample(t);
-          next_sample -= stmlib::NextBlepSample(t);
-        }
-        next_sample += phase;
-        *out++ += (2.0f * this_sample - 1.0f) * gain.Next();
-      }
+
+      next_sample += phase;
+      *out++ += (2.0f * this_sample - 1.0f) * gain.Next();
     }
     phase_ = phase;
     next_sample_ = next_sample;
   }
 
  private:
+  // Keep the original BLEP loop in the caller on the frequent-wrap path.
+  __attribute__((noinline)) bool TryNoWrap(
+      float frequency, float level, float* out, size_t size) {
+    const float high_frequency = frequency_ > frequency ? frequency_ : frequency;
+    // With at most 24 steps, 0.0001 exceeds the combined rounding error in
+    // frequency interpolation, repeated phase additions and this bound.
+    if (!size || size > kMaxBlockSize ||
+        phase_ + static_cast<float>(size) * high_frequency >= 0.9999f) {
+      return false;
+    }
+
+    stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
+    stmlib::ParameterInterpolator gain(&gain_, level, size);
+    float phase = phase_;
+    *out++ += (2.0f * next_sample_ - 1.0f) * gain.Next();
+    phase += fm.Next();
+    // Relaxed FP can merge successive interpolation increments in an unroll.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    while (--size) {
+      *out++ += (2.0f * phase - 1.0f) * gain.Next();
+      phase += fm.Next();
+    }
+    phase_ = phase;
+    next_sample_ = phase;
+    return true;
+  }
+
   // Oscillator state.
   float phase_;
   float next_sample_;
