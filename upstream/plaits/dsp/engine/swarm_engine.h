@@ -152,23 +152,37 @@ class AdditiveSawOscillator {
     float next_sample = next_sample_;
     float phase = phase_;
 
-    while (size--) {
-      float this_sample = next_sample;
-      next_sample = 0.0f;
-
-      const float frequency = fm.Next();
-
-      phase += frequency;
-  
-      if (phase >= 1.0f) {
-        phase -= 1.0f;
-        float t = phase / frequency;
-        this_sample -= stmlib::ThisBlepSample(t);
-        next_sample -= stmlib::NextBlepSample(t);
+    // At most 24 phase steps. The margin covers rounding in the interpolated
+    // frequency, its repeated addition to phase, and this upper-bound test.
+    const float high_frequency = frequency_ > frequency ? frequency_ : frequency;
+    if (size && size <= kMaxBlockSize &&
+        phase + static_cast<float>(size) * high_frequency < 0.9999f) {
+      *out++ += (2.0f * next_sample - 1.0f) * gain.Next();
+      phase += fm.Next();
+      // Relaxed FP can merge successive interpolation increments in an unroll.
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+      while (--size) {
+        *out++ += (2.0f * phase - 1.0f) * gain.Next();
+        phase += fm.Next();
       }
-
-      next_sample += phase;
-      *out++ += (2.0f * this_sample - 1.0f) * gain.Next();
+      next_sample = phase;
+    } else {
+      while (size--) {
+        float this_sample = next_sample;
+        next_sample = 0.0f;
+        const float frequency = fm.Next();
+        phase += frequency;
+        if (phase >= 1.0f) {
+          phase -= 1.0f;
+          float t = phase / frequency;
+          this_sample -= stmlib::ThisBlepSample(t);
+          next_sample -= stmlib::NextBlepSample(t);
+        }
+        next_sample += phase;
+        *out++ += (2.0f * this_sample - 1.0f) * gain.Next();
+      }
     }
     phase_ = phase;
     next_sample_ = next_sample;
