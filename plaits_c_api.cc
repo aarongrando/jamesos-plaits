@@ -724,6 +724,18 @@ uint32_t plaits_quiet_long(const void* state) {
   return !s->gate && s->quiet_frames >= QuietFramesLong(s->model);
 }
 
+/* A block of n frames that the caller did not render because plaits_quiet(): keep counting the time since the
+ * release, so that plaits_quiet_long (today's window; the cold-start stagger decision) elapses exactly when it
+ * would have with the engine rendering. */
+void plaits_skip_frames(void* state, uint32_t n) {
+  if (!state) return;
+  PlaitsState* s = static_cast<PlaitsState*>(state);
+  if (!s->gate) {
+    s->quiet_frames += n;
+    if (s->quiet_frames > kQuietFrames) s->quiet_frames = kQuietFrames;
+  }
+}
+
 uint32_t plaits_quiet(const void* state) {
   if (!state) return 1u;
   const PlaitsState* s = static_cast<const PlaitsState*>(state);
