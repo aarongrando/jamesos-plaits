@@ -462,6 +462,8 @@ void Resonator::Process(
     MixMultirateOutputs(low_output, high_output, out, size, low_size);
 #else
 #if FM1_MODAL_CACHE_AOS && FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT
+    // Check the excitation once for all mode batches. If output can overwrite
+    // input, later batches must still read the values produced by earlier ones.
     const uintptr_t src = reinterpret_cast<uintptr_t>(process_input);
     const uintptr_t dst = reinterpret_cast<uintptr_t>(out);
     const bool disjoint = (src < dst ? dst - src : src - dst) >= size * sizeof(float);

@@ -1244,6 +1244,7 @@ class ResonatorSvf {
     const float input_last1 = size ? process_input[size - 1] : input_x1_;
     const float input_last2 = size > 1 ? process_input[size - 2] : input_x1_;
 
+    // A silent slice still has excitation if either delayed input is nonzero.
     uint32_t prev1_bits, prev2_bits;
     __builtin_memcpy(&prev1_bits, &input_x1_, sizeof(prev1_bits));
     __builtin_memcpy(&prev2_bits, &input_x2_, sizeof(prev2_bits));
@@ -1266,6 +1267,8 @@ class ResonatorSvf {
 #if defined(__clang__) && __clang_major__ >= 12
 #pragma clang fp reassociate(off)
 #endif
+        // All inputs and both lags are +0. Keep the rounded drive operand
+        // and the original subtraction and mix order, including signed zeros.
         const float drive_a = b0a * input_x1_;
         const float drive_b = b0b * input_x1_;
         for (size_t j = 0; j < size; ++j) {
