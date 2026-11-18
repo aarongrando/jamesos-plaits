@@ -393,8 +393,13 @@ class HiHat {
     // Apply BPF on the metallic noise.
     noise_coloration_svf_.set_f_q<stmlib::FREQUENCY_ACCURATE>(
         coefficients.cutoff, resonance ? 3.0f + 3.0f * tone : 1.0f);
+#if FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS
+    noise_coloration_svf_.ProcessLocalCoefficients<
+        stmlib::FILTER_MODE_BAND_PASS>(out, out, size);
+#else
     noise_coloration_svf_.Process<stmlib::FILTER_MODE_BAND_PASS>(
         out, out, size);
+#endif
     
     // This is not at all part of the 808 circuit! But to add more variety, we
     // add a variable amount of clocked noise to the output of the 6 schmitt
@@ -403,6 +408,42 @@ class HiHat {
     float noise_f = f0 * (16.0f + 16.0f * (1.0f - noisiness));
     CONSTRAIN(noise_f, 0.0f, 0.5f);
     
+#if FM1_PLAITS_HIHAT_LOCAL_STATE
+    {
+      float noise_clock = noise_clock_;
+      float noise_sample = noise_sample_;
+      for (size_t i = 0; i < size; ++i) {
+        noise_clock += noise_f;
+        if (noise_clock >= 1.0f) {
+          noise_clock -= 1.0f;
+          noise_sample = stmlib::Random::GetFloat() - 0.5f;
+        }
+        out[i] += noisiness * (noise_sample - out[i]);
+      }
+      noise_clock_ = noise_clock;
+      noise_sample_ = noise_sample;
+    }
+
+    // Apply VCA.
+    stmlib::ParameterInterpolator sustain_gain(
+        &sustain_gain_,
+        accent * decay,
+        size);
+    {
+      float envelope = envelope_;
+      const float envelope_decay = coefficients.envelope_decay;
+      const float cut_decay = coefficients.cut_decay;
+      for (size_t i = 0; i < size; ++i) {
+        VCA vca;
+        envelope *= envelope > 0.5f || !two_stage_envelope
+            ? envelope_decay
+            : cut_decay;
+        out[i] = vca(out[i], sustain ? sustain_gain.Next() : envelope);
+      }
+      envelope_ = envelope;
+    }
+
+#else
     for (size_t i = 0; i < size; ++i) {
       noise_clock_ += noise_f;
       if (noise_clock_ >= 1.0f) {
@@ -424,9 +465,15 @@ class HiHat {
           : coefficients.cut_decay;
       out[i] = vca(out[i], sustain ? sustain_gain.Next() : envelope_);
     }
+#endif
     
     hpf_.set_f_q<stmlib::FREQUENCY_ACCURATE>(coefficients.cutoff, 0.5f);
+#if FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS
+    hpf_.ProcessLocalCoefficients<stmlib::FILTER_MODE_HIGH_PASS>(
+        out, out, size);
+#else
     hpf_.Process<stmlib::FILTER_MODE_HIGH_PASS>(out, out, size);
+#endif
   }
 
  private:

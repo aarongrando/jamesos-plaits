@@ -301,6 +301,19 @@
 #error "FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW builds on FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE"
 #endif
 
+/* Hi-hat: the band-pass and high-pass passes read their three filter
+ * coefficients once per slice instead of reloading them for every sample
+ * (Svf::ProcessLocalCoefficients). Same float operations in the same order.
+ * Bit-identical output and state under IEEE evaluation order
+ * (tests/run_hihat_exact.py). */
+#ifndef FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS
+#define FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS 1
+#endif
+#if FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS != 0 && \
+    FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS != 1
+#error "FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS must be 0 or 1"
+#endif
+
 /* Keep rarely-used initialization routines small without changing steady
  * render code. This is an opt-in Clang-only experiment for the embedded build. */
 #ifndef FM1_PLAITS_COLD_INIT_SIZE
