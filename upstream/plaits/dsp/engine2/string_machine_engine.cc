@@ -116,15 +116,33 @@ void StringMachineEngine::Render(
   
   // Pass through VCF.
   const float cutoff = 2.2f * f0 * SemitonesToRatio(120.0f * parameters.timbre);
-  svf_[0].set_f_q<FREQUENCY_DIRTY>(cutoff, 1.0f);
-  svf_[1].set_f_q<FREQUENCY_DIRTY>(cutoff * 1.5f, 1.0f);
+  svf_[0].set_f_q(cutoff, 1.0f);
+  svf_[1].set_f_q(cutoff * 1.5f, 1.0f);
 
   // Mixdown.
-  for (size_t i = 0; i < size; ++i) {
-    const float l = svf_[0].Process<FILTER_MODE_LOW_PASS>(out[i]);
-    const float r = svf_[1].Process<FILTER_MODE_LOW_PASS>(aux[i]);
-    out[i] = 0.66f * l + 0.33f * r;
-    aux[i] = 0.66f * r + 0.33f * l;
+  {
+    const float f0_ = svf_[0].f_, d0 = svf_[0].damp_;
+    const float f1_ = svf_[1].f_, d1 = svf_[1].damp_;
+    float lp0 = svf_[0].lp_, bp0 = svf_[0].bp_;
+    float lp1 = svf_[1].lp_, bp1 = svf_[1].bp_;
+    for (size_t i = 0; i < size; ++i) {
+      const float in0 = out[i];
+      const float in1 = aux[i];
+      float bp_normalized = bp0 * d0;
+      float notch = in0 - bp_normalized;
+      lp0 += f0_ * bp0;
+      float hp = notch - lp0;
+      bp0 += f0_ * hp;
+      bp_normalized = bp1 * d1;
+      notch = in1 - bp_normalized;
+      lp1 += f1_ * bp1;
+      hp = notch - lp1;
+      bp1 += f1_ * hp;
+      out[i] = 0.66f * lp0 + 0.33f * lp1;
+      aux[i] = 0.66f * lp1 + 0.33f * lp0;
+    }
+    svf_[0].lp_ = lp0; svf_[0].bp_ = bp0;
+    svf_[1].lp_ = lp1; svf_[1].bp_ = bp1;
   }
 
   // Ensemble FX.
