@@ -118,6 +118,10 @@ class StringSynthOscillator {
     float phase = phase_;
     float next_sample = next_sample_;
     int segment = segment_;
+    // Float images of (segment & 4/6/7), refreshed only when the segment moves.
+    float seg_4 = static_cast<float>(segment & 4);
+    float seg_6 = static_cast<float>(segment & 6);
+    float seg_7 = static_cast<float>(segment & 7);
     while (size--) {
       float this_sample = next_sample;
       next_sample = 0.0f;
@@ -151,13 +155,16 @@ class StringSynthOscillator {
           this_sample += stmlib::ThisBlepSample(t) * discontinuity;
           next_sample += stmlib::NextBlepSample(t) * discontinuity;
         }
+        seg_4 = static_cast<float>(next_segment & 4);
+        seg_6 = static_cast<float>(next_segment & 6);
+        seg_7 = static_cast<float>(next_segment & 7);
+        segment = next_segment;
       }
-      segment = next_segment;
       
       next_sample += (phase - 4.0f) * saw_8_gain;
-      next_sample += (phase - float(segment & 4) - 2.0f) * saw_4_gain;
-      next_sample += (phase - float(segment & 6) - 1.0f) * saw_2_gain;
-      next_sample += (phase - float(segment & 7) - 0.5f) * saw_1_gain;
+      next_sample += (phase - seg_4 - 2.0f) * saw_4_gain;
+      next_sample += (phase - seg_6 - 1.0f) * saw_2_gain;
+      next_sample += (phase - seg_7 - 0.5f) * saw_1_gain;
       *out++ += this_sample;
     }
     next_sample_ = next_sample;
