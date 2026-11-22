@@ -181,7 +181,7 @@ class Envelope {
   
   inline float value(int stage, float phase, float start_level) {
    float from = start_level == PREVIOUS_LEVEL
-       ? level_[(stage - 1 + num_stages) % num_stages] : start_level;
+       ? level_[stage == 0 ? num_stages - 1 : stage - 1] : start_level;
    float to = level_[stage];
    
    if (reshape_ascending_segments && from < to) {

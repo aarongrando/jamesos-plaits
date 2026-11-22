@@ -273,6 +273,7 @@ class Voice {
 #endif  // FAST_LINEAR_AMPLITUDE_MODULATION
     }
     
+    const float render_scale = 1.0f / float(size);
     for (int i = 0; i < num_operators; ) {
       const typename Algorithms<num_operators>::RenderCall& call = \
           algorithms_->render_call(patch_->algorithm, i);
@@ -284,7 +285,8 @@ class Voice {
           patch_->feedback,
           buffers[call.input_index],
           buffers[call.output_index],
-          size);
+          size,
+          render_scale);
       i += call.n;
     }
   }
