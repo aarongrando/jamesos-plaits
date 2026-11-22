@@ -570,8 +570,8 @@ class VariableShapeOscillator {
           // add +0.0f and are dropped).
           float triangle_step = (slope_up + slope_down) * slave_frequency;
 
-          this_sample -= triangle_step * stmlib::ThisIntegratedBlepSample(t);
-          next_sample -= triangle_step * stmlib::NextIntegratedBlepSample(t);
+          this_sample -= triangle_step * PdThisIntegratedBlep(t);
+          next_sample -= triangle_step * PdNextIntegratedBlep(t);
           high = true;
         }
 
@@ -583,8 +583,8 @@ class VariableShapeOscillator {
           float t = slave_phase / slave_frequency;
           float triangle_step = (slope_up + slope_down) * slave_frequency;
 
-          this_sample += triangle_step * stmlib::ThisIntegratedBlepSample(t);
-          next_sample += triangle_step * stmlib::NextIntegratedBlepSample(t);
+          this_sample += triangle_step * PdThisIntegratedBlep(t);
+          next_sample += triangle_step * PdNextIntegratedBlep(t);
           high = false;
         }
       }
@@ -618,6 +618,23 @@ class VariableShapeOscillator {
     }
     high_ = high;
     next_sample_ = next_sample;
+  }
+
+  // Same expressions as stmlib::NextIntegratedBlepSample, with the constants
+  // opaque so the compiler materializes them where they are used instead of
+  // pinning registers for the whole sample loop.
+  static inline float PdOpaque(float c) {
+    __asm__ volatile("" : "+r"(c));
+    return c;
+  }
+  static inline float PdNextIntegratedBlep(float t) {
+    const float t1 = PdOpaque(0.5f) * t;
+    const float t2 = t1 * t1;
+    const float t4 = t2 * t2;
+    return PdOpaque(0.1875f) - t1 + PdOpaque(1.5f) * t2 - t4;
+  }
+  static inline float PdThisIntegratedBlep(float t) {
+    return PdNextIntegratedBlep(1.0f - t);
   }
 
   // ComputeNaiveSample with square_amount == 0 and triangle_amount == 1.
