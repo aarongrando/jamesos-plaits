@@ -68,8 +68,10 @@ class Envelope {
     Init(1.0f);
   }
   
+  // The scale is applied by Set(); it is not stored (the state budget of the
+  // engine is exact, the freed word holds the cached steady value).
   inline void Init(float scale) {
-    scale_ = scale;
+    (void)scale;
     stage_ = num_stages - 1;
     phase_ = 1.0f;
     start_ = 0.0f;
@@ -78,12 +80,14 @@ class Envelope {
       level_[i] = 1.0f / float(1 << i);
     }
     level_[num_stages - 1] = 0.0f;
+    steady_ = false;
   }
 
   // Directly copy the variables.
   void Set(const float increment[num_stages], const float level[num_stages]) {
     std::copy(&increment[0], &increment[num_stages], &increment_[0]);
     std::copy(&level[0], &level[num_stages], &level_[0]);
+    steady_ = false;
   }
   
   inline float RenderAtSample(float t, const float gate_duration) {
@@ -126,6 +130,17 @@ class Envelope {
       float rate,
       float ad_scale,
       float release_scale) {
+    // Held at the end of a segment (sustain or fully released): the phase is
+    // pinned at 1.0 and value() is constant, so skip the stage logic. The phase
+    // update is evaluated exactly as below; anything else takes the full path
+    // with untouched state.
+    if (steady_ && gate == steady_gate_) {
+      const float p = phase_ + increment_[stage_] * rate * \
+          (stage_ == num_stages - 1 ? release_scale : ad_scale);
+      if (p >= 1.0f) {
+        return steady_value_;
+      }
+    }
     if (gate) {
       if (stage_ == num_stages - 1) {
         start_ = value();
@@ -151,7 +166,12 @@ class Envelope {
       start_ = PREVIOUS_LEVEL;
     }
     
-    return value();
+    const float result = value();
+    steady_ = stage_ >= num_stages - 2 && phase_ == 1.0f && \
+        start_ == PREVIOUS_LEVEL;
+    steady_gate_ = gate;
+    steady_value_ = result;
+    return result;
   }
   
  private:
@@ -173,14 +193,20 @@ class Envelope {
    return phase * (to - from) + from;
   }
 
-  int stage_;
+  uint8_t stage_;
+  
+ protected:
+  bool steady_;
+  bool steady_gate_;
+  
+ private:
   float phase_;
   float start_;
   
  protected:
+  float steady_value_;
   float increment_[num_stages];
   float level_[num_stages];
-  float scale_;
   
   DISALLOW_COPY_AND_ASSIGN(Envelope);
 };
@@ -188,7 +214,7 @@ class Envelope {
 class OperatorEnvelope : public Envelope<4, true> {
  public:
   void Set(const uint8_t rate[NUM_STAGES], const uint8_t level[NUM_STAGES],
-           uint8_t global_level) {
+           uint8_t global_level, float scale) {
     // Configure levels.
     for (int i = 0; i < NUM_STAGES; ++i) {
       int level_scaled = OperatorLevel(level[i]);
@@ -223,14 +249,16 @@ class OperatorEnvelope : public Envelope<4, true> {
       } else {
         increment *= 1.0f / (from - to);
       }
-      increment_[i] = increment * scale_;
+      increment_[i] = increment * scale;
     }
+    steady_ = false;
   }
 };
 
 class PitchEnvelope : public Envelope<4, false> {
  public:
-  void Set(const uint8_t rate[NUM_STAGES], const uint8_t level[NUM_STAGES]) {
+  void Set(const uint8_t rate[NUM_STAGES], const uint8_t level[NUM_STAGES],
+           float scale) {
     // Configure levels.
     for (int i = 0; i < NUM_STAGES; ++i) {
       level_[i] = PitchEnvelopeLevel(level[i]);
@@ -246,8 +274,9 @@ class PitchEnvelope : public Envelope<4, false> {
       } else if (i != NUM_STAGES - 1) {
         increment = 0.2f;
       }
-      increment_[i] = increment * scale_;
+      increment_[i] = increment * scale;
     }
+    steady_ = false;
   }
 };
 
