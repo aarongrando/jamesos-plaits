@@ -150,6 +150,30 @@ class VariableShapeOscillator {
     static_assert(!hoist_constant_shape_controls ||
                       (!enable_sync && !output_phase),
                   "constant-shape hoist is only valid for free-running audio");
+    if (!enable_sync && !output_phase && !hoist_constant_shape_controls) {
+      // Free-running audio, the instantiation relocated to RAM with the Analog
+      // VCF: only the held-controls loop stays in RAM. The general loop is
+      // ordinary flash code, called through a pointer the compiler cannot see
+      // through because the relocated code cannot reach flash directly.
+      if (frequency >= kMaxFrequency) {
+        frequency = kMaxFrequency;
+      }
+      if (frequency >= 0.25f) {
+        pw = 0.5f;
+      } else {
+        CONSTRAIN(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
+      }
+      if (size && Holds(slave_frequency_, frequency, size) &&
+          Holds(pw_, pw, size) && Holds(waveshape_, waveshape, size)) {
+        RenderHeld<false>(out, size);
+        return;
+      }
+      void (*general)(VariableShapeOscillator*, float, float, float, float,
+                      float*, size_t) = &RenderFreeGeneral;
+      __asm__ volatile("" : "+r"(general));
+      general(this, master_frequency, frequency, pw, waveshape, out, size);
+      return;
+    }
     RenderImpl<enable_sync, output_phase, hoist_constant_shape_controls, false,
                (!output_phase && !hoist_constant_shape_controls)
                    ? kDetectHeld : kInterpolated>(
@@ -239,7 +263,8 @@ class VariableShapeOscillator {
   }
 
  private:
-  static inline bool Holds(float current, float target, size_t size) {
+  static __attribute__((always_inline)) inline bool Holds(
+      float current, float target, size_t size) {
     const float first = current + (target - current) / static_cast<float>(size);
     uint32_t a, b;
     __builtin_memcpy(&a, &current, sizeof(a));
@@ -249,6 +274,13 @@ class VariableShapeOscillator {
 
   enum SyncControlMode { kInterpolated, kDetectHeld, kHeld };
 
+
+  __attribute__((noinline)) static void RenderFreeGeneral(
+      VariableShapeOscillator* self, float master_frequency, float frequency,
+      float pw, float waveshape, float* out, size_t size) {
+    self->RenderImpl<false, false, false, false, kInterpolated>(
+        master_frequency, frequency, pw, waveshape, 0.0f, out, size);
+  }
 
   // The polyblep expressions of stmlib/dsp/polyblep.h with their constants made
   // opaque. The constants are only used at phase edges; left visible, the

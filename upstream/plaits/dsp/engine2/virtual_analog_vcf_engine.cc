@@ -202,13 +202,10 @@ void VirtualAnalogVCFEngine::Render(
       q_modulation.subsample(1.0f) == previous_q_;
   const size_t coefficient_frames = held_filter ? 1 : size;
 
-  // Filter coefficients and states live in locals for the block.
-  float g0 = stage_[0].g, r0 = stage_[0].r, h0 = stage_[0].h;
-  float g1 = stage_[1].g, r1 = stage_[1].r, h1 = stage_[1].h;
-  float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
-  float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
-
   if (held_filter && size != 0) {
+    float g0, r0, h0, g1, r1, h1;
+    float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
+    float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
     // Coefficients are fixed for the block. Split it into two passes so each
     // keeps its few live values in registers: stage 1 (input clip, first SVF,
     // highpass output) then stage 2 (second clip, second SVF, blend). The
@@ -251,7 +248,42 @@ void VirtualAnalogVCFEngine::Render(
       lp += stage2_gain * (VcfSoftClip(lp1) - lp);
       out[i] = lp;
     }
-  } else
+
+    stage_[0].g = g0; stage_[0].r = r0; stage_[0].h = h0;
+    stage_[1].g = g1; stage_[1].r = r1; stage_[1].h = h1;
+    stage_[0].state_1 = s0_1; stage_[0].state_2 = s0_2;
+    stage_[1].state_1 = s1_1; stage_[1].state_2 = s1_2;
+  } else {
+    // Moving cutoff or resonance: per-sample coefficients. This loop is out of
+    // line in ordinary flash code; it is reached through a pointer the
+    // compiler cannot see through, because the relocated render cannot reach
+    // flash with a direct call.
+    FusedArgs args = {out, aux, size, coefficient_frames, &sub_gain_modulation,
+                      &cutoff_modulation, &stage2_gain_modulation,
+                      &q_modulation, &gain_modulation};
+    void (*fused)(VirtualAnalogVCFEngine*, FusedArgs*) = &RenderFused;
+    __asm__ volatile("" : "+r"(fused));
+    fused(this, &args);
+  }
+}
+
+__attribute__((noinline)) void VirtualAnalogVCFEngine::RenderFused(
+    VirtualAnalogVCFEngine* self, FusedArgs* args) {
+  float* out = args->out;
+  float* aux = args->aux;
+  const size_t size = args->size;
+  const size_t coefficient_frames = args->coefficient_frames;
+  ParameterInterpolator& sub_gain_modulation = *args->sub_gain;
+  ParameterInterpolator& cutoff_modulation = *args->cutoff;
+  ParameterInterpolator& stage2_gain_modulation = *args->stage2_gain;
+  ParameterInterpolator& q_modulation = *args->q;
+  ParameterInterpolator& gain_modulation = *args->gain;
+  Stage* stage_ = self->stage_;
+  float g0 = stage_[0].g, r0 = stage_[0].r, h0 = stage_[0].h;
+  float g1 = stage_[1].g, r1 = stage_[1].r, h1 = stage_[1].h;
+  float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
+  float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
+
   for (size_t i = 0; i < size; ++i) {
     if (i < coefficient_frames) {
       const float cutoff = FM1_VCF_MIN(cutoff_modulation.Next(), 0.25f);
