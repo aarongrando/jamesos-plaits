@@ -44,6 +44,14 @@ void plaits_state_init(void *state, uint32_t seed);
  * the state; note_on and render safely reject such a change. */
 uint32_t plaits_compact_state_bytes(uint32_t model);
 int plaits_compact_state_init(void *state, uint32_t bytes, uint32_t model, uint32_t seed);
+/* A voice in two separate pieces: the fixed state (header, at most PLAITS_SPLIT_HEADER_BYTES) and the
+ * engines' working space (arena). Both aligned to PLAITS_STATE_ALIGN; the arena must hold the model's
+ * working space (plaits_compact_state_bytes minus the header: 8 KB, 16 KB for models 15, 18 and 19).
+ * The header pointer is the state for every other call. plaits_state_header_bytes is the real size. */
+#define PLAITS_SPLIT_HEADER_BYTES (PLAITS_STATE_BYTES - 16384u)   /* 6656 on the device */
+int plaits_split_state_init(void *header, uint32_t header_bytes, void *arena, uint32_t arena_bytes,
+                            uint32_t model, uint32_t seed);
+extern const uint32_t plaits_state_header_bytes;
 #endif
 /* Optionally allocate and initialize the selected engine before the first
  * note render. The default build leaves this as a no-op. */

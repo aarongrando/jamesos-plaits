@@ -666,6 +666,25 @@ BR_POLY_COLD int plaits_compact_state_init(void* state, uint32_t bytes, uint32_t
 #endif
 }
 
+#if BR_POLY_SUPPORT
+static_assert(((sizeof(PlaitsState) + 7u) & ~size_t(7u)) <= PLAITS_SPLIT_HEADER_BYTES,
+              "the split voice header no longer fits PLAITS_SPLIT_HEADER_BYTES");
+extern "C" const uint32_t plaits_state_header_bytes =
+    static_cast<uint32_t>((sizeof(PlaitsState) + 7u) & ~size_t(7u));
+
+BR_POLY_COLD int plaits_split_state_init(void* header, uint32_t header_bytes, void* arena, uint32_t arena_bytes,
+                                         uint32_t model, uint32_t seed) {
+  const size_t size = StateHeaderBytes();
+  if (!header || !arena || model >= PLAITS_MODEL_COUNT || header_bytes < size ||
+      arena_bytes < ArenaBytesForModel(model) || arena_bytes > 65535u ||
+      (reinterpret_cast<uintptr_t>(header) & 7u) || (reinterpret_cast<uintptr_t>(arena) & 7u)) return 0;
+  memset(header, 0, size);
+  memset(arena, 0, arena_bytes);
+  new (header) PlaitsState(seed, static_cast<uint8_t*>(arena), arena_bytes);
+  return 1;
+}
+#endif
+
 BR_POLY_COLD void plaits_prepare_model(void* state, uint32_t model) {
 #if FM1_PLAITS_PREWARM_MODEL
   if (!state) return;
