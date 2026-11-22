@@ -121,9 +121,12 @@ void RenderOperators(
   }
 
   OperatorRun r0, r1, r2;
-  r0.Load(&ops[0], f[0], a[0], scale);
-  if (n > 1) r1.Load(&ops[1], f[1], a[1], scale);
-  if (n > 2) r2.Load(&ops[2], f[2], a[2], scale);
+  // The 3-operator chain keeps its own divide: passing the value in costs it
+  // five loop instructions per sample through register allocation.
+  const float s = n == 3 ? 1.0f / float(size) : scale;
+  r0.Load(&ops[0], f[0], a[0], s);
+  if (n > 1) r1.Load(&ops[1], f[1], a[1], s);
+  if (n > 2) r2.Load(&ops[2], f[2], a[2], s);
   
   const float fb_scale = fb_amount ? float(1 << fb_amount) / 512.0f : 0.0f;
 
