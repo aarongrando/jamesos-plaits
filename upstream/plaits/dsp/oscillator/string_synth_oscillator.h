@@ -44,6 +44,8 @@
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
 
+#define STRING_SYNTH_ORDER(x) __asm__("" : "+r"(x))
+
 namespace plaits {
 
 class StringSynthOscillator {
@@ -163,6 +165,8 @@ class StringSynthOscillator {
       
       next_sample += (phase - 4.0f) * saw_8_gain;
       next_sample += (phase - seg_4 - 2.0f) * saw_4_gain;
+      // Pin the grouping the unscaled code was compiled to under relaxed FP.
+      STRING_SYNTH_ORDER(next_sample);
       next_sample += (phase - seg_6 - 1.0f) * saw_2_gain;
       next_sample += (phase - seg_7 - 0.5f) * saw_1_gain;
       *out++ += this_sample;
