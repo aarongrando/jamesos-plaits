@@ -71,6 +71,32 @@ __attribute__((always_inline)) inline float MinLikeStd(float a, float b) {
   return b < a ? b : a;
 }
 
+// Per-operator run state as scalar members so the compiler keeps phase and
+// amplitude in registers in the sample loop (the former local arrays stayed in
+// memory on the device). Same operations in the same order as before.
+struct OperatorRun {
+  __attribute__((always_inline)) inline void Load(Operator* op, float f, float a, float scale) {
+    frequency = static_cast<uint32_t>(MinLikeStd(f, 0.5f) * 4294967296.0f);
+    phase = op->phase;
+    amplitude = op->amplitude;
+    amplitude_increment = (MinLikeStd(a, 4.0f) - amplitude) * scale;
+  }
+  __attribute__((always_inline)) inline void Store(Operator* op) const {
+    op->phase = phase;
+    op->amplitude = amplitude;
+  }
+  __attribute__((always_inline)) inline float Step(float pm, bool keep_phase_word) {
+    phase += frequency;
+    pm = SinePM(phase, pm, keep_phase_word) * amplitude;
+    amplitude += amplitude_increment;
+    return pm;
+  }
+  uint32_t frequency;
+  uint32_t phase;
+  float amplitude;
+  float amplitude_increment;
+};
+
 template<int n, int modulation_source, bool additive>
 #if defined(FM1_DEVICE)
 __attribute__((section(".ram_audio.fm1_plaits")))
@@ -84,6 +110,7 @@ void RenderOperators(
     const float* modulation,
     float* out,
     size_t size) {
+  static_assert(n >= 1 && n <= 3, "RenderOperators supports 1 to 3 operators");
   float previous_0, previous_1;
   
   if (modulation_source >= Operator::MODULATION_SOURCE_FEEDBACK) {
@@ -91,18 +118,11 @@ void RenderOperators(
     previous_1 = fb_state[1];
   }
 
-  uint32_t frequency[n];
-  uint32_t phase[n];
-  float amplitude[n];
-  float amplitude_increment[n];
-
+  OperatorRun r0, r1, r2;
   const float scale = 1.0f / float(size);
-  for (int i = 0; i < n; ++i) {
-    frequency[i] = static_cast<uint32_t>(MinLikeStd(f[i], 0.5f) * 4294967296.0f);
-    phase[i] = ops[i].phase;
-    amplitude[i] = ops[i].amplitude;
-    amplitude_increment[i] = (MinLikeStd(a[i], 4.0f) - amplitude[i]) * scale;
-  }
+  r0.Load(&ops[0], f[0], a[0], scale);
+  if (n > 1) r1.Load(&ops[1], f[1], a[1], scale);
+  if (n > 2) r2.Load(&ops[2], f[2], a[2], scale);
   
   const float fb_scale = fb_amount ? float(1 << fb_amount) / 512.0f : 0.0f;
 
@@ -113,12 +133,21 @@ void RenderOperators(
     } else if (modulation_source == Operator::MODULATION_SOURCE_EXTERNAL) {
       pm = *modulation++;
     }
-    for (int i = 0; i < n; ++i) {
-      phase[i] += frequency[i];
-      pm = SinePM(phase[i], pm,
-          i != 0 || modulation_source != Operator::MODULATION_SOURCE_NONE) * amplitude[i];
-      amplitude[i] += amplitude_increment[i];
-      if (i == modulation_source) {
+    pm = r0.Step(pm, modulation_source != Operator::MODULATION_SOURCE_NONE);
+    if (modulation_source == 0) {
+      previous_1 = previous_0;
+      previous_0 = pm;
+    }
+    if (n > 1) {
+      pm = r1.Step(pm, true);
+      if (modulation_source == 1) {
+        previous_1 = previous_0;
+        previous_0 = pm;
+      }
+    }
+    if (n > 2) {
+      pm = r2.Step(pm, true);
+      if (modulation_source == 2) {
         previous_1 = previous_0;
         previous_0 = pm;
       }
@@ -130,16 +159,15 @@ void RenderOperators(
     }
   }
   
-  for (int i = 0; i < n; ++i) {
-    ops[i].phase = phase[i];
-    ops[i].amplitude = amplitude[i];
-  }
+  r0.Store(&ops[0]);
+  if (n > 1) r1.Store(&ops[1]);
+  if (n > 2) r2.Store(&ops[2]);
   
   if (modulation_source >= Operator::MODULATION_SOURCE_FEEDBACK) {
     fb_state[0] = previous_0;
     fb_state[1] = previous_1;
   }
-};
+}
 
 }  // namespace fm
   
