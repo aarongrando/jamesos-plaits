@@ -73,6 +73,12 @@ class VariableSawOscillator {
       CONSTRAIN(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
     }
 
+    if (size && Holds(frequency_, frequency, size) && Holds(pw_, pw, size) &&
+        Holds(waveshape_, waveshape, size)) {
+      RenderHeld(out, size);
+      return;
+    }
+
     stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
     stmlib::ParameterInterpolator pwm(&pw_, pw, size);
     stmlib::ParameterInterpolator waveshape_modulation(
@@ -130,6 +136,93 @@ class VariableSawOscillator {
     next_sample_ = next_sample;
   }
 
+
+  // True when the first interpolated step rounds back to `current`: the
+  // ramp then holds its stored bits for the whole call.
+  static inline bool Holds(float current, float target, size_t size) {
+    const float first = current + (target - current) / static_cast<float>(size);
+    uint32_t a, b;
+    __builtin_memcpy(&a, &current, sizeof(a));
+    __builtin_memcpy(&b, &first, sizeof(b));
+    return a == b;
+  }
+
+  // Render() for a block whose controls all hold their stored values: state in
+  // locals, slopes once, a short path for samples without an edge. Same
+  // operations as the general loop, except the constant output scaling is
+  // a multiply by the reciprocal (rounding level).
+  inline void RenderHeld(float* out, size_t size) {
+    const float frequency = frequency_;
+    const float pw = pw_;
+    const float triangle_amount = waveshape_;
+    const float notch_amount = 1.0f - waveshape_;
+    const float slope_up = 1.0f / (pw);
+    const float slope_down = 1.0f / (1.0f - pw);
+    const float scale = 1.0f / (1.0f + kVariableSawNotchDepth);
+    float phase = phase_;
+    float next_sample = next_sample_;
+    float previous_pw = previous_pw_;
+    bool high = high_;
+
+    while (size) {
+      const size_t run_start = size;
+      const float threshold = (high || pw >= 1.0f) ? 1.0f : pw;
+      while (size) {
+        const float next_phase = phase + frequency;
+        if (next_phase >= threshold) {
+          break;
+        }
+        phase = next_phase;
+        const float quiet_this_sample = next_sample;
+        next_sample = 0.0f + ComputeNaiveSample(
+            phase, pw, slope_up, slope_down, triangle_amount, notch_amount);
+        *out++ = (2.0f * quiet_this_sample - 1.0f) * scale;
+        --size;
+      }
+      if (size != run_start) {
+        previous_pw = pw;
+      }
+      if (!size) {
+        break;
+      }
+      --size;
+
+      float this_sample = next_sample;
+      next_sample = 0.0f;
+      phase += frequency;
+
+      if (!high && phase >= pw) {
+        const float triangle_step = (slope_up + slope_down) * frequency * triangle_amount;
+        const float notch = (kVariableSawNotchDepth + 1.0f - pw) * notch_amount;
+        const float t = (phase - pw) / (previous_pw - pw + frequency);
+        this_sample += notch * stmlib::ThisBlepSample(t);
+        next_sample += notch * stmlib::NextBlepSample(t);
+        this_sample -= triangle_step * stmlib::ThisIntegratedBlepSample(t);
+        next_sample -= triangle_step * stmlib::NextIntegratedBlepSample(t);
+        high = true;
+      } else if (phase >= 1.0f) {
+        phase -= 1.0f;
+        const float triangle_step = (slope_up + slope_down) * frequency * triangle_amount;
+        const float notch = (kVariableSawNotchDepth + 1.0f) * notch_amount;
+        const float t = phase / frequency;
+        this_sample -= notch * stmlib::ThisBlepSample(t);
+        next_sample -= notch * stmlib::NextBlepSample(t);
+        this_sample += triangle_step * stmlib::ThisIntegratedBlepSample(t);
+        next_sample += triangle_step * stmlib::NextIntegratedBlepSample(t);
+        high = false;
+      }
+
+      next_sample += ComputeNaiveSample(
+          phase, pw, slope_up, slope_down, triangle_amount, notch_amount);
+      previous_pw = pw;
+      *out++ = (2.0f * this_sample - 1.0f) * scale;
+    }
+
+    phase_ = phase;
+    next_sample_ = next_sample;
+    previous_pw_ = previous_pw;
+    high_ = high;
+  }
 
  private:
   inline float ComputeNaiveSample(
