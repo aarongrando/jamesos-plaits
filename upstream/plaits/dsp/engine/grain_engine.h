@@ -56,7 +56,22 @@ class GrainEngine : public Engine {
   GrainletOscillator grainlet_[2];
   // VOSIMOscillator vosim_oscillator_;
   ZOscillator z_oscillator_;
-  stmlib::OnePole dc_blocker_[2];
+  // Same arithmetic as stmlib::OnePole (high-pass), with the state exposed so
+  // the per-sample loops keep it in registers.
+  struct DcBlocker {
+    float g_;
+    float gi_;
+    float state_;
+    void Init() {
+      set_f(0.01f);
+      state_ = 0.0f;
+    }
+    inline void set_f(float f) {
+      g_ = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(f);
+      gi_ = stmlib::PositiveReciprocal(1.0f + g_);
+    }
+  };
+  DcBlocker dc_blocker_[2];
   
   float grain_balance_;
   

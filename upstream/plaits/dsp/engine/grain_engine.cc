@@ -68,9 +68,18 @@ void GrainEngine::Render(
   
   grainlet_[0].RenderPair(grainlet_[1], f0, f1, f1 * ratio,
                          carrier_shape, carrier_bleed_fixed, out, aux, size);
-  dc_blocker_[0].set_f<FREQUENCY_DIRTY>(0.3f * f0);
-  for (size_t i = 0; i < size; ++i) {
-    out[i] = dc_blocker_[0].Process<FILTER_MODE_HIGH_PASS>(out[i] + aux[i]);
+  dc_blocker_[0].set_f(0.3f * f0);
+  {
+    const float g = dc_blocker_[0].g_;
+    const float gi = dc_blocker_[0].gi_;
+    float state = dc_blocker_[0].state_;
+    for (size_t i = 0; i < size; ++i) {
+      const float in = out[i] + aux[i];
+      const float lp = (g * in + state) * gi;
+      state = g * (in - lp) + lp;
+      out[i] = in - lp;
+    }
+    dc_blocker_[0].state_ = state;
   }
 
   const float cutoff = NoteToFrequency(root + 96.0f * parameters.timbre);
@@ -82,8 +91,19 @@ void GrainEngine::Render(
       aux,
       size);
   
-  dc_blocker_[1].set_f<FREQUENCY_DIRTY>(0.3f * f0);
-  dc_blocker_[1].Process<FILTER_MODE_HIGH_PASS>(aux, size);
+  dc_blocker_[1].set_f(0.3f * f0);
+  {
+    const float g = dc_blocker_[1].g_;
+    const float gi = dc_blocker_[1].gi_;
+    float state = dc_blocker_[1].state_;
+    for (size_t i = 0; i < size; ++i) {
+      const float in = aux[i];
+      const float lp = (g * in + state) * gi;
+      state = g * (in - lp) + lp;
+      aux[i] = in - lp;
+    }
+    dc_blocker_[1].state_ = state;
+  }
 }
 
 }  // namespace plaits
