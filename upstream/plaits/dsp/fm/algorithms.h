@@ -80,9 +80,11 @@ class Algorithms {
   
   struct RenderCall {
     RenderFn render_fn;
-    int n;
-    int input_index;
-    int output_index;
+    uint8_t n;
+    uint8_t input_index;
+    uint8_t output_index;
+    uint8_t additive;  // Output is added to its buffer instead of written.
+    uint8_t feedback;  // The chain contains the feedback source.
   };
   
   inline void Init() {
@@ -167,6 +169,8 @@ class Algorithms {
           call->n = n;
           call->input_index = (opcode & SOURCE_MASK) >> 4;
           call->output_index = out_opcode & DESTINATION_MASK;
+          call->additive = additive ? 1 : 0;
+          call->feedback = modulation_source >= 0 ? 1 : 0;
           // printf("  Algo %02d. Op %d uses renderer (%d, %d, %d)\n",
           //        algorithm + 1,
           //        num_operators - i,
