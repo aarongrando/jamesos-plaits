@@ -439,7 +439,10 @@ class VariableShapeOscillator {
           slave_phase_ -= 1.0f;
           float t = slave_phase_ / slave_frequency;
           float triangle_step = (slope_up + slope_down) * slave_frequency;
+          triangle_step *= triangle_amount;
 
+          this_sample -= (1.0f - triangle_amount) * stmlib::ThisBlepSample(t);
+          next_sample -= (1.0f - triangle_amount) * stmlib::NextBlepSample(t);
           this_sample += triangle_step * stmlib::ThisIntegratedBlepSample(t);
           next_sample += triangle_step * stmlib::NextIntegratedBlepSample(t);
           high_ = false;
