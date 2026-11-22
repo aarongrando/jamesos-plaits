@@ -75,12 +75,15 @@ void PhaseDistortionEngine::Render(
       f0, modulator_f, pw, amount, free_running, 2 * size);
   
   for (size_t i = 0; i < size; ++i) {
-    // Naive 0.5x downsampling.
-    out[i] = 0.5f * Sine(*synced++ + 0.25f);
-    out[i] += 0.5f * Sine(*synced++ + 0.25f);
+    // Naive 0.5x downsampling. The partial sums stay in locals: out/aux may
+    // alias the scratch buffer as far as the compiler knows.
+    float out_sample = 0.5f * Sine(*synced++ + 0.25f);
+    out_sample += 0.5f * Sine(*synced++ + 0.25f);
+    out[i] = out_sample;
     
-    aux[i] = 0.5f * Sine(*free_running++ + 0.25f);
-    aux[i] += 0.5f * Sine(*free_running++ + 0.25f);
+    float aux_sample = 0.5f * Sine(*free_running++ + 0.25f);
+    aux_sample += 0.5f * Sine(*free_running++ + 0.25f);
+    aux[i] = aux_sample;
   }
 }
 
