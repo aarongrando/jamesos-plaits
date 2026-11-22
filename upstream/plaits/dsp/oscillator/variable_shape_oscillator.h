@@ -173,11 +173,10 @@ class VariableShapeOscillator {
     } else {
       CONSTRAIN(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
     }
-    // The waveshape control is always +0.0f and its stored value never
-    // changes, so its interpolator is a no-op and is omitted.
-    // Crossfade weights come from the stored value, as in RenderImpl.
-    const float square_amount = std::max(waveshape_ - 0.5f, 0.0f) * 2.0f;
-    const float triangle_amount = std::max(1.0f - waveshape_ * 2.0f, 0.0f);
+    // Precondition: this oscillator has only ever rendered through
+    // RenderPhaseDistortion, so waveshape_ is the +0.0f set by Init(). The
+    // crossfade weights are then square_amount == 0 and triangle_amount == 1
+    // exactly, and the waveshape interpolator is a no-op.
 
     // Every control holds its stored bits for the whole call when the first
     // interpolated step rounds back to the stored value.
@@ -190,8 +189,7 @@ class VariableShapeOscillator {
         Holds(phase_modulation_, phase_modulation_amount, size)) {
       RenderPhaseDistortionLoop<enable_sync, true>(
           nullptr, nullptr, nullptr, nullptr, 1.0f / pw_,
-          1.0f / (1.0f - pw_), true, square_amount, triangle_amount, out,
-          size);
+          1.0f / (1.0f - pw_), true, out, size);
       return;
     }
 
@@ -221,8 +219,7 @@ class VariableShapeOscillator {
     }
     RenderPhaseDistortionLoop<enable_sync, false>(
         &master_fm, &fm, &pwm, &phase_modulation, constant_slope_up,
-        constant_slope_down, constant_pw, square_amount, triangle_amount,
-        out, size);
+        constant_slope_down, constant_pw, out, size);
   }
 
   // Dual Wave runs three synced oscillators. A ramp whose next rounded
@@ -440,10 +437,7 @@ class VariableShapeOscillator {
           slave_phase_ -= 1.0f;
           float t = slave_phase_ / slave_frequency;
           float triangle_step = (slope_up + slope_down) * slave_frequency;
-          triangle_step *= triangle_amount;
 
-          this_sample -= (1.0f - triangle_amount) * stmlib::ThisBlepSample(t);
-          next_sample -= (1.0f - triangle_amount) * stmlib::NextBlepSample(t);
           this_sample += triangle_step * stmlib::ThisIntegratedBlepSample(t);
           next_sample += triangle_step * stmlib::NextIntegratedBlepSample(t);
           high_ = false;
@@ -493,8 +487,7 @@ class VariableShapeOscillator {
       stmlib::ParameterInterpolator* pwm_p,
       stmlib::ParameterInterpolator* phase_modulation_p,
       float constant_slope_up, float constant_slope_down,
-      bool constant_pw, float square_amount, float triangle_amount,
-      float* out, size_t size) {
+      bool constant_pw, float* out, size_t size) {
     float master_phase = master_phase_;
     float slave_phase = slave_phase_;
     float previous_pw = steady ? 0.0f : previous_pw_;
@@ -505,7 +498,8 @@ class VariableShapeOscillator {
     const float held_pw = pw_;
     const float held_phase_modulation = phase_modulation_;
 
-    while (size--) {
+    float* const end = out + size;
+    while (out != end) {
       bool reset = false;
       bool transition_during_reset = false;
       float reset_time = 0.0f;
@@ -545,13 +539,8 @@ class VariableShapeOscillator {
           if (!high && slave_phase_at_reset >= pw) {
             transition_during_reset = true;
           }
-          float value = ComputeNaiveSample(
-              slave_phase_at_reset,
-              pw,
-              slope_up,
-              slope_down,
-              triangle_amount,
-              square_amount);
+          float value = ComputeNaiveSamplePd(
+              slave_phase_at_reset, pw, slope_up, slope_down);
           this_sample -= value * stmlib::ThisBlepSample(reset_time);
           next_sample -= value * stmlib::NextBlepSample(reset_time);
         }
@@ -573,11 +562,10 @@ class VariableShapeOscillator {
           float t = (slave_phase - pw) /
               (steady ? slave_frequency
                       : (previous_pw - pw + slave_frequency));
+          // triangle_amount == 1 and square_amount == 0 (the square terms
+          // add +0.0f and are dropped).
           float triangle_step = (slope_up + slope_down) * slave_frequency;
-          triangle_step *= triangle_amount;
 
-          this_sample += square_amount * stmlib::ThisBlepSample(t);
-          next_sample += square_amount * stmlib::NextBlepSample(t);
           this_sample -= triangle_step * stmlib::ThisIntegratedBlepSample(t);
           next_sample -= triangle_step * stmlib::NextIntegratedBlepSample(t);
           high = true;
@@ -590,10 +578,7 @@ class VariableShapeOscillator {
           slave_phase -= 1.0f;
           float t = slave_phase / slave_frequency;
           float triangle_step = (slope_up + slope_down) * slave_frequency;
-          triangle_step *= triangle_amount;
 
-          this_sample -= (1.0f - triangle_amount) * stmlib::ThisBlepSample(t);
-          next_sample -= (1.0f - triangle_amount) * stmlib::NextBlepSample(t);
           this_sample += triangle_step * stmlib::ThisIntegratedBlepSample(t);
           next_sample += triangle_step * stmlib::NextIntegratedBlepSample(t);
           high = false;
@@ -605,13 +590,8 @@ class VariableShapeOscillator {
         high = false;
       }
 
-      next_sample += ComputeNaiveSample(
-          slave_phase,
-          pw,
-          slope_up,
-          slope_down,
-          triangle_amount,
-          square_amount);
+      next_sample += ComputeNaiveSamplePd(
+          slave_phase, pw, slope_up, slope_down);
       if (!steady) {
         previous_pw = pw;
       }
@@ -635,6 +615,15 @@ class VariableShapeOscillator {
     }
     high_ = high;
     next_sample_ = next_sample;
+  }
+
+  // ComputeNaiveSample with square_amount == 0 and triangle_amount == 1.
+  static inline float ComputeNaiveSamplePd(
+      float phase, float pw, float slope_up, float slope_down) {
+    float triangle = phase < pw
+        ? phase * slope_up
+        : 1.0f - (phase - pw) * slope_down;
+    return phase + (triangle - phase);
   }
 
   PLAITS_VSO_VCF_INLINE float ComputeNaiveSample(
