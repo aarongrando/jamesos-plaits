@@ -30,7 +30,6 @@
 #define PLAITS_DSP_ENGINE_VIRTUAL_ANALOG_VCF_ENGINE_H_
 
 #include "stmlib/dsp/filter.h"
-#include "stmlib/dsp/parameter_interpolator.h"
 
 #include "plaits/dsp/engine/engine.h"
 #include "plaits/dsp/oscillator/variable_saw_oscillator.h"
@@ -61,21 +60,6 @@ class VirtualAnalogVCFEngine : public Engine {
     float state_1, state_2;
   };
   Stage stage_[2];
-
-  // Arguments of the rarely used per-sample-coefficient loop, which lives in
-  // ordinary flash code outside the relocated render (RenderFused).
-  struct FusedArgs {
-    float* out;
-    float* aux;
-    size_t size;
-    size_t coefficient_frames;
-    stmlib::ParameterInterpolator* sub_gain;
-    stmlib::ParameterInterpolator* cutoff;
-    stmlib::ParameterInterpolator* stage2_gain;
-    stmlib::ParameterInterpolator* q;
-    stmlib::ParameterInterpolator* gain;
-  };
-  static void RenderFused(VirtualAnalogVCFEngine* self, FusedArgs* args);
   VariableShapeOscillator oscillator_;
   VariableShapeOscillator sub_oscillator_;
   
