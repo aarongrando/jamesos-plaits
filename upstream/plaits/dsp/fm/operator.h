@@ -63,8 +63,7 @@ typedef void (*RenderFn)(
     int fb_amount,
     const float* modulation,
     float* out,
-    size_t size,
-    float scale);
+    size_t size);
 
 // Keep the ordered-comparison behavior of std::min while ensuring this RAM
 // callback does not need an out-of-range direct call to its XIP template body.
@@ -110,8 +109,7 @@ void RenderOperators(
     int fb_amount,
     const float* modulation,
     float* out,
-    size_t size,
-    float scale) {  // scale = 1.0f / float(size), computed once per block
+    size_t size) {
   static_assert(n >= 1 && n <= 3, "RenderOperators supports 1 to 3 operators");
   float previous_0, previous_1;
   
@@ -121,9 +119,7 @@ void RenderOperators(
   }
 
   OperatorRun r0, r1, r2;
-  // The 3-operator chain keeps its own divide: passing the value in costs it
-  // five loop instructions per sample through register allocation.
-  const float s = n == 3 ? 1.0f / float(size) : scale;
+  const float s = 1.0f / float(size);
   r0.Load(&ops[0], f[0], a[0], s);
   if (n > 1) r1.Load(&ops[1], f[1], a[1], s);
   if (n > 2) r2.Load(&ops[2], f[2], a[2], s);
