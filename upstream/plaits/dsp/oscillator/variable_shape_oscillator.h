@@ -178,17 +178,19 @@ class VariableShapeOscillator {
     // crossfade weights are then square_amount == 0 and triangle_amount == 1
     // exactly, and the waveshape interpolator is a no-op.
 
-    // Every control holds its stored bits for the whole call when the first
+    // A control holds its stored bits for the whole call when the first
     // interpolated step rounds back to the stored value.
     uint32_t previous_pw_bits, pw_bits;
     __builtin_memcpy(&previous_pw_bits, &previous_pw_, sizeof(uint32_t));
     __builtin_memcpy(&pw_bits, &pw_, sizeof(uint32_t));
     if (size && previous_pw_bits == pw_bits &&
         Holds(master_frequency_, master_frequency, size) &&
-        Holds(slave_frequency_, frequency, size) && Holds(pw_, pw, size) &&
-        Holds(phase_modulation_, phase_modulation_amount, size)) {
+        Holds(slave_frequency_, frequency, size) && Holds(pw_, pw, size)) {
+      // The phase modulation amount may still move: it is interpolated.
+      stmlib::ParameterInterpolator phase_modulation(
+          &phase_modulation_, phase_modulation_amount, size);
       RenderPhaseDistortionLoop<enable_sync, true>(
-          nullptr, nullptr, nullptr, nullptr, 1.0f / pw_,
+          nullptr, nullptr, nullptr, &phase_modulation, 1.0f / pw_,
           1.0f / (1.0f - pw_), true, out, size);
       return;
     }
@@ -496,7 +498,6 @@ class VariableShapeOscillator {
     const float held_master_frequency = master_frequency_;
     const float held_slave_frequency = slave_frequency_;
     const float held_pw = pw_;
-    const float held_phase_modulation = phase_modulation_;
 
     float* const end = out + size;
     while (out != end) {
@@ -603,8 +604,7 @@ class VariableShapeOscillator {
         const float p2 = phasor * phasor;
         phasor += (p2 * p2 - phasor) * __builtin_fabsf(pw - 0.5f) * 2.0f;
       }
-      const float phase_modulation =
-          steady ? held_phase_modulation : phase_modulation_p->Next();
+      const float phase_modulation = phase_modulation_p->Next();
       *out++ = phasor + phase_modulation * this_sample;
     }
 
