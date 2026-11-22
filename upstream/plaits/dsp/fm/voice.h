@@ -42,10 +42,6 @@
 // is used, to match Dexed's output.
 // #define FAST_OP_LEVEL_MODULATION
 
-#ifdef FM_SKIP_STATS
-extern "C" unsigned long fm_skip_stats[2];
-#endif
-
 namespace plaits {
 
 namespace fm {
@@ -234,7 +230,6 @@ class Voice {
       scaling_dirty_ = false;
     }
 
-    bool any_quiet = false;
     // Compute frequencies and amplitudes.
     float f[num_operators];
     float a[num_operators];
@@ -276,41 +271,12 @@ class Voice {
           : 1.0f - Pow2Fast<2>(6.4f * (sensitivity * parameters.amp_mod - 1.0f));
       a[i] = Pow2Fast<2>(-14.0f + level * level_mod);
 #endif  // FAST_LINEAR_AMPLITUDE_MODULATION
-      any_quiet |= a[i] <= kSkipBudget;
-    }
-    
-    // Operators that are inaudible for the whole block are not rendered.
-    uint32_t skip_mask = 0;
-    if (any_quiet) {
-      skip_mask = QuietCalls(a, true);
-      if (!skip_mask) {
-        skip_mask = QuietCalls(a, false);
-      }
     }
     
     const float render_scale = 1.0f / float(size);
     for (int i = 0; i < num_operators; ) {
       const typename Algorithms<num_operators>::RenderCall& call = \
           algorithms_->render_call(patch_->algorithm, i);
-      if (skip_mask & (1u << i)) {
-#ifdef FM_SKIP_STATS
-        fm_skip_stats[0] += call.n;
-#endif
-        // Advance phase and amplitude exactly as a rendered block would.
-        for (int k = i; k < i + call.n; ++k) {
-          operator_[k].phase += static_cast<uint32_t>(
-              MinLikeStd(f[k], 0.5f) * 4294967296.0f) * static_cast<uint32_t>(size);
-          operator_[k].amplitude = MinLikeStd(a[k], 4.0f);
-        }
-        if (!call.additive) {
-          float* o = buffers[call.output_index];
-          for (size_t k = 0; k < size; ++k) {
-            o[k] = 0.0f;
-          }
-        }
-        i += call.n;
-        continue;
-      }
       (*call.render_fn)(
           &operator_[i],
           &f[i],
@@ -326,51 +292,6 @@ class Voice {
   }
   
  private:
-  // An operator whose amplitude stays at or below this bound can only change
-  // the output by about that much (a modulator changes the phase of its target
-  // by that many cycles). 9e-5 is about 0.74 LSB at the 16-bit output (x0.25 mix, x32768).
-#ifndef FM_SKIP_BUDGET
-#define FM_SKIP_BUDGET 9e-5f
-#endif
-  static constexpr float kSkipBudget = FM_SKIP_BUDGET;
-  static constexpr float kSineSlope = 6.3f;  // Max slope of the sine table, per cycle.
-
-  // Returns a mask (bit i set for the call starting at operator i) of calls
-  // that can be skipped with a total bounded error at the output of at most
-  // kSkipBudget, or 0.
-  inline uint32_t QuietCalls(const float* a, bool carriers_only) const {
-    float err[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t mask = 0;
-    for (int i = 0; i < num_operators; ) {
-      const typename Algorithms<num_operators>::RenderCall& call = \
-          algorithms_->render_call(patch_->algorithm, i);
-      const int last = i + call.n - 1;
-      const float amp = std::max(
-          operator_[last].amplitude, MinLikeStd(a[last], 4.0f));
-      float e;
-      if (amp <= kSkipBudget && \
-          (!carriers_only || (call.additive && call.output_index == 0))) {
-        mask |= 1u << i;
-        e = amp;
-      } else if (call.feedback) {
-        e = 0.0f;  // No external input.
-      } else if (call.n == 1) {
-        const float e_in = (call.input_index == 1 || call.input_index == 2)
-            ? err[call.input_index] : 0.0f;
-        e = e_in * kSineSlope * amp;
-      } else {
-        return 0;
-      }
-      if (call.additive) {
-        err[call.output_index] += e;
-      } else {
-        err[call.output_index] = e;
-      }
-      i += call.n;
-    }
-    return err[0] <= kSkipBudget ? mask : 0;
-  }
-
   const Algorithms<num_operators>* algorithms_;
   float sample_rate_;
   float one_hz_;
