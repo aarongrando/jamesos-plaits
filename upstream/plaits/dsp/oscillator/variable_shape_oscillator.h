@@ -640,10 +640,10 @@ class VariableShapeOscillator {
   // ComputeNaiveSample with square_amount == 0 and triangle_amount == 1.
   static inline float ComputeNaiveSamplePd(
       float phase, float pw, float slope_up, float slope_down) {
-    float triangle = phase < pw
+    // Exactly phase + (triangle - phase) up to one rounding of the sum.
+    return phase < pw
         ? phase * slope_up
         : 1.0f - (phase - pw) * slope_down;
-    return phase + (triangle - phase);
   }
 
   PLAITS_VSO_VCF_INLINE float ComputeNaiveSample(
