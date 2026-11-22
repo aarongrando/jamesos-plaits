@@ -92,13 +92,19 @@ class StringSynthOscillator {
         &registration[shift]);
     
     stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
+    // The gain state is kept pre-scaled by powers of two (saw_8 * 0.25,
+    // saw_4 * 0.5, saw_2 * 1, saw_1 * 2) so that the per-sample multiplications
+    // by 0.125, 0.25, 0.5 and the final 2.0 vanish. Scaling by a power of two
+    // commutes exactly with every rounded operation below (no change in output
+    // bits), including the interpolation increments.
     stmlib::ParameterInterpolator saw_8_gain_modulation(
         &saw_8_gain_,
-        (registration[0] + 2.0f * registration[1]) * gain,
+        (registration[0] + 2.0f * registration[1]) * gain * 0.25f,
         size);
     stmlib::ParameterInterpolator saw_4_gain_modulation(
         &saw_4_gain_,
-        (registration[2] - registration[1] + 2.0f * registration[3]) * gain,
+        (registration[2] - registration[1] + 2.0f * registration[3]) * gain
+            * 0.5f,
         size);
     stmlib::ParameterInterpolator saw_2_gain_modulation(
         &saw_2_gain_,
@@ -106,7 +112,7 @@ class StringSynthOscillator {
         size);
     stmlib::ParameterInterpolator saw_1_gain_modulation(
         &saw_1_gain_,
-        (registration[6] - registration[5]) * gain,
+        (registration[6] - registration[5]) * gain * 2.0f,
         size);
     
     float phase = phase_;
@@ -125,17 +131,18 @@ class StringSynthOscillator {
       phase += frequency;
       int next_segment = static_cast<int>(phase);
       if (next_segment != segment) {
+        // Discontinuity, in the doubled (scaled) domain.
         float discontinuity = 0.0f;
         if (next_segment == 8) {
           phase -= 8.0f;
           next_segment -= 8;
-          discontinuity -= saw_8_gain;
+          discontinuity -= saw_8_gain * 8.0f;
         }
         if ((next_segment & 3) == 0) {
-          discontinuity -= saw_4_gain;
+          discontinuity -= saw_4_gain * 4.0f;
         }
         if ((next_segment & 1) == 0) {
-          discontinuity -= saw_2_gain;
+          discontinuity -= saw_2_gain * 2.0f;
         }
         discontinuity -= saw_1_gain;
         if (discontinuity != 0.0f) {
@@ -147,11 +154,11 @@ class StringSynthOscillator {
       }
       segment = next_segment;
       
-      next_sample += (phase - 4.0f) * saw_8_gain * 0.125f;
-      next_sample += (phase - float(segment & 4) - 2.0f) * saw_4_gain * 0.25f;
-      next_sample += (phase - float(segment & 6) - 1.0f) * saw_2_gain * 0.5f;
+      next_sample += (phase - 4.0f) * saw_8_gain;
+      next_sample += (phase - float(segment & 4) - 2.0f) * saw_4_gain;
+      next_sample += (phase - float(segment & 6) - 1.0f) * saw_2_gain;
       next_sample += (phase - float(segment & 7) - 0.5f) * saw_1_gain;
-      *out++ += 2.0f * this_sample;
+      *out++ += this_sample;
     }
     next_sample_ = next_sample;
     phase_ = phase;
