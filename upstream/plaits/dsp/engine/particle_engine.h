@@ -54,7 +54,10 @@ class ParticleEngine : public Engine {
  private:
   Particle particle_[kNumParticles];
   Diffuser diffuser_;
+  // Coefficients only; the integrator states are kept in the two floats.
   stmlib::Svf post_filter_;
+  float post_state_1_;
+  float post_state_2_;
   
   DISALLOW_COPY_AND_ASSIGN(ParticleEngine);
 };

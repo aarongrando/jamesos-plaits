@@ -54,7 +54,10 @@ void String::Reset() {
   string_.Reset();
   stretch_.Reset();
   iir_damping_filter_.Init();
-  dc_blocker_.Init(1.0f - 20.0f / kSampleRate);
+  svf_state_1_ = svf_state_2_ = 0.0f;
+  dc_pole_ = 1.0f - 20.0f / kSampleRate;
+  dc_x_ = 0.0f;
+  dc_y_ = 0.0f;
   dispersion_noise_ = 0.0f;
   curved_bridge_ = 0.0f;
   out_sample_[0] = out_sample_[1] = 0.0f;
@@ -147,63 +150,117 @@ void String::ProcessInternal(
     return;
   }
 
-  // At the snapped rate (1 + 1) - 1 is exactly 1 on every frame.
-  // Use the stored phase operand to retain the rounded crossfade.
-  const float full_phase = src_phase_;
+  // The loop below keeps every piece of state in locals (written back after
+  // the loop) with the same arithmetic as the member versions.
+  // src_ratio == 1.0f only after the snap above, which also sets src_phase_
+  // to exactly 1.0f; the full-rate crossfade factor is therefore 1.0f.
+  float src_phase = src_phase_;
+  float out_1 = out_sample_[1];
+  float out_0 = out_sample_[0];
+  float curved_bridge = curved_bridge_;
+  float dispersion_noise = dispersion_noise_;
+  float s1 = svf_state_1_;
+  float s2 = svf_state_2_;
+  float dc_x = dc_x_;
+  float dc_y = dc_y_;
+  const float dc_pole = dc_pole_;
+  const float g = iir_damping_filter_.g();
+  const float r = iir_damping_filter_.r();
+  const float h = iir_damping_filter_.h();
+  float* const line = string_.line();
+  size_t write_ptr = string_.write_ptr();
+  float* const stretch_line = stretch_.line();
+  size_t stretch_write_ptr = stretch_.write_ptr();
+  uint32_t rng = 0;
+  if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
+    rng = Random::state();
+  }
+  typedef DelayLine<float, kDelayLineSize> StringLine;
+  typedef DelayLine<float, kDelayLineSize / 4> StretchLine;
   auto render = [&](bool full_rate) __attribute__((always_inline)) {
-    while (size--) {
-      if (!full_rate) src_phase_ += src_ratio;
-      if (full_rate || src_phase_ > 1.0f) {
-        if (!full_rate) src_phase_ -= 1.0f;
+    for (size_t n = 0; n < size; ++n) {
+      if (!full_rate) src_phase += src_ratio;
+      if (full_rate || src_phase > 1.0f) {
+        if (!full_rate) src_phase -= 1.0f;
 
         float delay = delay_modulation.Next();
         float s = 0.0f;
 
         if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
-          float noise = Random::GetFloat() - 0.5f;
-          ONE_POLE(dispersion_noise_, noise, noise_filter)
-          delay *= 1.0f + dispersion_noise_ * noise_amount;
+          rng = rng * 1664525L + 1013904223L;
+          float noise = static_cast<float>(rng) / 4294967296.0f - 0.5f;
+          ONE_POLE(dispersion_noise, noise, noise_filter)
+          delay *= 1.0f + dispersion_noise * noise_amount;
         } else {
-          delay *= 1.0f - curved_bridge_ * bridge_curving;
+          delay *= 1.0f - curved_bridge * bridge_curving;
         }
 
         if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
           float ap_delay = delay * stretch_point;
           float main_delay = delay - ap_delay * (0.408f - stretch_point * 0.308f) * stretch_correction;
           if (ap_delay >= 4.0f && main_delay >= 4.0f) {
-            s = string_.Read(main_delay);
-            s = stretch_.Allpass(s, ap_delay, ap_gain);
+            s = StringLine::ReadAt(line, write_ptr, main_delay);
+            s = StretchLine::AllpassAt(
+                stretch_line, stretch_write_ptr, s, ap_delay, ap_gain);
           } else {
-            s = string_.ReadHermite(delay);
+            s = StringLine::ReadHermiteAt(line, write_ptr, delay);
           }
         } else {
-          s = string_.ReadHermite(delay);
+          s = StringLine::ReadHermiteAt(line, write_ptr, delay);
         }
 
         if (non_linearity == STRING_NON_LINEARITY_CURVED_BRIDGE) {
           float value = __builtin_fabsf(s) - 0.025f;
           float sign = s > 0.0f ? 1.0f : -1.5f;
-          curved_bridge_ = (__builtin_fabsf(value) + value) * sign;
+          curved_bridge = (__builtin_fabsf(value) + value) * sign;
         }
 
-        s += *in;
+        s += in[n];
         CONSTRAIN(s, -20.0f, +20.0f);
 
-        dc_blocker_.Process(&s, 1);
-        s = iir_damping_filter_.Process<FILTER_MODE_LOW_PASS>(s);
-        string_.Write(s);
+        {
+          // DCBlocker::Process for one sample.
+          float old_x = dc_x;
+          dc_x = s;
+          s = dc_y = dc_y * dc_pole + dc_x - old_x;
+        }
+        {
+          // Svf::Process<FILTER_MODE_LOW_PASS>.
+          float hp, bp, lp;
+          hp = (s - r * s1 - g * s1 - s2) * h;
+          bp = g * hp + s1;
+          s1 = g * hp + bp;
+          lp = g * bp + s2;
+          s2 = g * bp + lp;
+          s = lp;
+        }
+        line[write_ptr] = s;
+        write_ptr = StringLine::Previous(write_ptr);
 
-        out_sample_[1] = out_sample_[0];
-        out_sample_[0] = s;
+        out_1 = out_0;
+        out_0 = s;
       }
-      *out++ += Crossfade(out_sample_[1], out_sample_[0], full_rate ? full_phase : src_phase_);
-      in++;
+      out[n] += Crossfade(out_1, out_0, full_rate ? 1.0f : src_phase);
     }
   };
   if (src_ratio == 1.0f) {
     render(true);
   } else {
     render(false);
+  }
+  src_phase_ = src_phase;
+  out_sample_[1] = out_1;
+  out_sample_[0] = out_0;
+  curved_bridge_ = curved_bridge;
+  dispersion_noise_ = dispersion_noise;
+  svf_state_1_ = s1;
+  svf_state_2_ = s2;
+  dc_x_ = dc_x;
+  dc_y_ = dc_y;
+  string_.set_write_ptr(write_ptr);
+  stretch_.set_write_ptr(stretch_write_ptr);
+  if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
+    Random::Seed(rng);
   }
 }
 

@@ -77,8 +77,14 @@ class String {
   DelayLine<float, kDelayLineSize> string_;
   DelayLine<float, kDelayLineSize / 4> stretch_;
   
+  // Coefficients come from the Svf; its state and the DC blocker's are kept
+  // here so the render loop can hold them in registers.
   stmlib::Svf iir_damping_filter_;
-  stmlib::DCBlocker dc_blocker_;
+  float svf_state_1_;
+  float svf_state_2_;
+  float dc_pole_;
+  float dc_x_;
+  float dc_y_;
   
   float delay_;
   float dispersion_noise_;

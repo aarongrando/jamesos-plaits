@@ -41,6 +41,7 @@ PLAITS_COLD_INIT_ATTR void ParticleEngine::Init(BufferAllocator* allocator) {
   }
   diffuser_.Init(allocator->Allocate<uint16_t>(8192));
   post_filter_.Init();
+  post_state_1_ = post_state_2_ = 0.0f;
 }
 
 PLAITS_COLD_INIT_ATTR void ParticleEngine::Reset() {
@@ -126,10 +127,32 @@ void ParticleEngine::Render(
   }
   
   post_filter_.set_f_q<FREQUENCY_DIRTY>(min(f0, 0.49f), 0.5f);
-  post_filter_.Process<FILTER_MODE_LOW_PASS>(out, out, size);
+  {
+    // Low-pass Svf on block-local coefficients and states: the members would
+    // be reloaded every sample because the output buffer may alias them.
+    const float g = post_filter_.g();
+    const float r = post_filter_.r();
+    const float h = post_filter_.h();
+    float state_1 = post_state_1_;
+    float state_2 = post_state_2_;
+    float* p = out;
+    size_t n = size;
+    while (n--) {
+      const float in = *p;
+      const float hp = (in - r * state_1 - g * state_1 - state_2) * h;
+      const float bp = g * hp + state_1;
+      state_1 = g * hp + bp;
+      const float lp = g * bp + state_2;
+      state_2 = g * bp + lp;
+      *p++ = lp;
+    }
 #if STMLIB_FLUSH_TINY_FILTER_STATES
-  post_filter_.FlushTinyState();
+    if (__builtin_fabsf(state_1) < 1.0e-20f) state_1 = 0.0f;
+    if (__builtin_fabsf(state_2) < 1.0e-20f) state_2 = 0.0f;
 #endif
+    post_state_1_ = state_1;
+    post_state_2_ = state_2;
+  }
   
   diffuser_.Process(
       0.8f * diffusion * diffusion,
