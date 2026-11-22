@@ -152,7 +152,7 @@ class VariableShapeOscillator {
                   "constant-shape hoist is only valid for free-running audio");
     RenderImpl<enable_sync, output_phase, hoist_constant_shape_controls, false,
                (!output_phase && !hoist_constant_shape_controls)
-                   ? kDetectHeld : kInterpolated>(
+                   ? (enable_sync ? kDetectHeld : kQuietRun) : kInterpolated>(
         master_frequency, frequency, pw, waveshape, phase_modulation_amount,
         out, size);
   }
@@ -247,7 +247,7 @@ class VariableShapeOscillator {
     return a == b;
   }
 
-  enum SyncControlMode { kInterpolated, kDetectHeld, kHeld };
+  enum SyncControlMode { kInterpolated, kDetectHeld, kHeld, kQuietRun };
 
 
   // The polyblep expressions of stmlib/dsp/polyblep.h with their constants made
@@ -539,7 +539,51 @@ class VariableShapeOscillator {
     const float held_pw = pw_;
     const float held_waveshape = waveshape_;
     
-    while (size--) {
+    // kQuietRun (free-running audio only): when the controls hold for the
+    // block, runs of samples without a slave edge take a short path ahead of
+    // the general loop body, which handles everything else. The general body
+    // sees the same held values through its interpolators.
+    bool quiet_held = false;
+    float quiet_slope_up = 0.0f;
+    float quiet_slope_down = 0.0f;
+    float quiet_square_amount = 0.0f;
+    float quiet_triangle_amount = 0.0f;
+    if (sync_control_mode == kQuietRun && size &&
+        Holds(slave_frequency_, frequency, size) && Holds(pw_, pw, size) &&
+        Holds(waveshape_, waveshape, size)) {
+      quiet_held = true;
+      quiet_slope_up = 1.0f / held_pw;
+      quiet_slope_down = 1.0f / (1.0f - held_pw);
+      quiet_square_amount = PLAITS_VSO_MAX(held_waveshape - 0.5f, 0.0f) * 2.0f;
+      quiet_triangle_amount =
+          PLAITS_VSO_MAX(1.0f - held_waveshape * 2.0f, 0.0f);
+    }
+
+    while (size) {
+      if (sync_control_mode == kQuietRun && quiet_held) {
+        const size_t run_start = size;
+        const float threshold = high ? 1.0f : held_pw;
+        while (size) {
+          const float next_slave_phase = slave_phase + held_slave_frequency;
+          if (next_slave_phase >= threshold) {
+            break;
+          }
+          slave_phase = next_slave_phase;
+          const float quiet_this_sample = next_sample;
+          next_sample = 0.0f + ComputeNaiveSample(
+              slave_phase, held_pw, quiet_slope_up, quiet_slope_down,
+              quiet_triangle_amount, quiet_square_amount);
+          *out++ = (2.0f * quiet_this_sample - 1.0f);
+          --size;
+        }
+        if (size != run_start) {
+          previous_pw = held_pw;
+        }
+        if (!size) {
+          break;
+        }
+      }
+      --size;
       bool reset = false;
       bool transition_during_reset = false;
       float reset_time = 0.0f;

@@ -208,50 +208,6 @@ void VirtualAnalogVCFEngine::Render(
   float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
   float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
 
-  if (held_filter && size != 0) {
-    // Coefficients are fixed for the block. Split it into two passes so each
-    // keeps its few live values in registers: stage 1 (input clip, first SVF,
-    // highpass output) then stage 2 (second clip, second SVF, blend). The
-    // per-sample arithmetic is unchanged; the lowpass of stage 1 goes through
-    // out[] between the passes.
-    {
-      const float cutoff = FM1_VCF_MIN(cutoff_modulation.Next(), 0.25f);
-      const float q = q_modulation.Next();
-      g0 = OnePole::tan<FREQUENCY_FAST>(cutoff);
-      r0 = VcfReciprocal(0.5f + q);
-      h0 = VcfReciprocal(1.0f + r0 * g0 + g0 * g0);
-      g1 = g0;
-      r1 = VcfReciprocal(0.5f + 0.025f * q);
-      h1 = VcfReciprocal(1.0f + r1 * g1 + g1 * g1);
-    }
-    ParameterInterpolator pass2_gain_modulation = gain_modulation;
-    for (size_t i = 0; i < size; ++i) {
-      const float gain = gain_modulation.Next();
-      const float input = VcfSoftClip(
-          (out[i] + aux[i] * sub_gain_modulation.Next()) * gain);
-      float lp, hp, bp;
-      hp = (input - r0 * s0_1 - g0 * s0_1 - s0_2) * h0;
-      bp = g0 * hp + s0_1;
-      s0_1 = g0 * hp + bp;
-      lp = g0 * bp + s0_2;
-      s0_2 = g0 * bp + lp;
-      out[i] = lp;
-      aux[i] = VcfSoftClip(hp * gain);
-    }
-    for (size_t i = 0; i < size; ++i) {
-      const float stage2_gain = stage2_gain_modulation.Next();
-      const float gain = pass2_gain_modulation.Next();
-      float lp = VcfSoftClip(out[i] * gain);
-      float hp1, bp1, lp1;
-      hp1 = (lp - r1 * s1_1 - g1 * s1_1 - s1_2) * h1;
-      bp1 = g1 * hp1 + s1_1;
-      s1_1 = g1 * hp1 + bp1;
-      lp1 = g1 * bp1 + s1_2;
-      s1_2 = g1 * bp1 + lp1;
-      lp += stage2_gain * (VcfSoftClip(lp1) - lp);
-      out[i] = lp;
-    }
-  } else
   for (size_t i = 0; i < size; ++i) {
     if (i < coefficient_frames) {
       const float cutoff = FM1_VCF_MIN(cutoff_modulation.Next(), 0.25f);
