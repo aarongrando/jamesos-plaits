@@ -38,6 +38,115 @@ namespace plaits {
 
 const int kChordNumHarmonics = 3;
 
+// Local copy of WavetableOscillator<128, 15>::RenderChord with the same
+// arithmetic, but the differentiator/low-pass state and the parameter ramps are
+// held in locals for the whole block (the shared class reloads and stores
+// differentiator_ through the object every sample).
+class ChordWavetableVoice {
+ public:
+  void Init() {
+    phase_ = 0.0f;
+    frequency_ = 0.0f;
+    amplitude_ = 0.0f;
+    waveform_ = 0.0f;
+    lp_ = 0.0f;
+    diff_lp_ = 0.0f;
+    diff_previous_ = 0.0f;
+  }
+
+  void RenderChord(
+      float frequency,
+      float amplitude,
+      float waveform,
+      const int16_t* const* wavetable,
+      float* __restrict out,
+      size_t size) {
+    if (waveform == 0.0f && waveform_ == 0.0f) {
+      RenderImpl<true>(frequency, amplitude, waveform, wavetable, out, size);
+    } else {
+      RenderImpl<false>(frequency, amplitude, waveform, wavetable, out, size);
+    }
+  }
+
+ private:
+  static const size_t kTableSize = 128;
+  static const size_t kNumWaves = 15;
+
+  template<bool first_wave_only>
+  __attribute__((always_inline)) inline void RenderImpl(
+      float frequency,
+      float amplitude,
+      float waveform,
+      const int16_t* const* wavetable,
+      float* __restrict out,
+      size_t size) {
+    CONSTRAIN(frequency, 0.0000001f, kMaxFrequency)
+    amplitude *= 1.0f - 2.0f * frequency;
+    amplitude *= 1.0f / (frequency * 131072.0f);
+
+    const float inv_size = static_cast<float>(size);
+    float f0 = frequency_;
+    const float f0_step = (frequency - f0) / inv_size;
+    float amp = amplitude_;
+    const float amp_step = (amplitude - amp) / inv_size;
+    float wave = waveform_;
+    const float wave_target = waveform * float(kNumWaves - 1.0001f);
+    const float wave_step = (wave_target - wave) / inv_size;
+
+    float lp = lp_;
+    float phase = phase_;
+    float d_lp = diff_lp_;
+    float d_prev = diff_previous_;
+    while (size--) {
+      f0 += f0_step;
+      const float cutoff = std::min(float(kTableSize) * f0, 1.0f);
+
+      phase += f0;
+      if (phase >= 1.0f) {
+        phase -= 1.0f;
+      }
+
+      const float p = phase * float(kTableSize);
+      MAKE_INTEGRAL_FRACTIONAL(p);
+
+      float sample;
+      if (first_wave_only) {
+        sample = InterpolateWave(wavetable[0], p_integral, p_fractional);
+      } else {
+        wave += wave_step;
+        float w = wave;
+        MAKE_INTEGRAL_FRACTIONAL(w);
+        const float x0 = InterpolateWave(
+            wavetable[w_integral], p_integral, p_fractional);
+        const float x1 = InterpolateWave(
+            wavetable[w_integral + 1], p_integral, p_fractional);
+        sample = x0 + (x1 - x0) * w_fractional;
+      }
+
+      d_lp += cutoff * ((sample - d_prev) - d_lp);
+      d_prev = sample;
+      lp += cutoff * (d_lp - lp);
+      amp += amp_step;
+      *out++ += amp * lp;
+    }
+    frequency_ = f0;
+    amplitude_ = amp;
+    waveform_ = wave;
+    lp_ = lp;
+    phase_ = phase;
+    diff_lp_ = d_lp;
+    diff_previous_ = d_prev;
+  }
+
+  float phase_;
+  float frequency_;
+  float amplitude_;
+  float waveform_;
+  float lp_;
+  float diff_lp_;
+  float diff_previous_;
+};
+
 class ChordEngine : public Engine {
  public:
   ChordEngine() { }
@@ -60,7 +169,7 @@ class ChordEngine : public Engine {
       float* amplitudes);
   
   StringSynthOscillator divide_down_voice_[kChordNumVoices];
-  WavetableOscillator<128, 15> wavetable_voice_[kChordNumVoices];
+  ChordWavetableVoice wavetable_voice_[kChordNumVoices];
   ChordBank chords_;
   
   float morph_lp_;
