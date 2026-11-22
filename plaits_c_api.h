@@ -48,7 +48,11 @@ int plaits_compact_state_init(void *state, uint32_t bytes, uint32_t model, uint3
  * engines' working space (arena). Both aligned to PLAITS_STATE_ALIGN; the arena must hold the model's
  * working space (plaits_compact_state_bytes minus the header: 8 KB, 16 KB for models 15, 18 and 19).
  * The header pointer is the state for every other call. plaits_state_header_bytes is the real size. */
-#define PLAITS_SPLIT_HEADER_BYTES (PLAITS_STATE_BYTES - 16384u)   /* 6656 on the device */
+#if defined(FM1_DEVICE) && defined(FM1_PATTERN_DEVICE_CANDIDATE) && FM1_PATTERN_DEVICE_CANDIDATE
+#define PLAITS_SPLIT_HEADER_BYTES 5632u    /* 5548 measured for 32-bit targets; plaits_c_api.cc asserts it fits */
+#else
+#define PLAITS_SPLIT_HEADER_BYTES (PLAITS_STATE_BYTES - 16384u)   /* host builds: 64-bit pointers */
+#endif
 int plaits_split_state_init(void *header, uint32_t header_bytes, void *arena, uint32_t arena_bytes,
                             uint32_t model, uint32_t seed);
 extern const uint32_t plaits_state_header_bytes;
