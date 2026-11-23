@@ -70,92 +70,180 @@ class ZOscillator {
       formant_frequency = kMaxFrequency;
     }
     
-    stmlib::ParameterInterpolator carrier_frequency_modulation(
-        &carrier_frequency_,
-        carrier_frequency,
-        size);
-    stmlib::ParameterInterpolator formant_frequency_modulation(
-        &formant_frequency_,
-        formant_frequency,
-        size);
-    stmlib::ParameterInterpolator carrier_shape_modulation(
-        &carrier_shape_,
-        carrier_shape,
-        size);
-    stmlib::ParameterInterpolator mode_modulation(
-        &mode_,
-        mode,
-        size);
-
+    // Phases and the pending sample live in locals for the whole block.
+    float carrier_phase = carrier_phase_;
+    float discontinuity_phase = discontinuity_phase_;
+    float formant_phase = formant_phase_;
     float next_sample = next_sample_;
-    
-    while (size--) {
-      bool reset = false;
-      float reset_time = 0.0f;
 
-      float this_sample = next_sample;
-      next_sample = 0.0f;
-    
-      const float f0 = carrier_frequency_modulation.Next();
-      const float f1 = formant_frequency_modulation.Next();
-    
-      discontinuity_phase_ += 2.0f * f0;
-      carrier_phase_ += f0;
-      reset = discontinuity_phase_ >= 1.0f;
-      
-      if (reset) {
-        discontinuity_phase_ -= 1.0f;
-        reset_time = discontinuity_phase_ / (2.0f * f0);
-        
-        float carrier_phase_before = carrier_phase_ >= 1.0f ? 1.0f : 0.5f;
-        float carrier_phase_after = carrier_phase_ >= 1.0f ? 0.0f : 0.5f;
-        float before = Z(
-            carrier_phase_before,
-            1.0f,
-            formant_phase_ + (1.0f - reset_time) * f1,
-            carrier_shape_modulation.subsample(1.0f - reset_time),
-            mode_modulation.subsample(1.0f - reset_time));
+    // A ramp that ends one rounding step short of its target leaves the state
+    // a few ulp away from it; treat that as steady (relative 3e-7).
+    const bool held = Near(carrier_frequency, carrier_frequency_) &&
+        Near(formant_frequency, formant_frequency_) &&
+        Near(carrier_shape, carrier_shape_) &&
+        Near(mode, mode_);
 
-        float after = Z(
-            carrier_phase_after,
-            0.0f,
-            0.0f,
-            carrier_shape_modulation.subsample(1.0f),
-            mode_modulation.subsample(1.0f));
-
-        float discontinuity = after - before;
-        this_sample += discontinuity * stmlib::ThisBlepSample(reset_time);
-        next_sample += discontinuity * stmlib::NextBlepSample(reset_time);
-        formant_phase_ = reset_time * f1;
-        
-        if (carrier_phase_ > 1.0f) {
-          carrier_phase_ = discontinuity_phase_ * 0.5f;
-        }
+    if (held) {
+      // Controls are steady: no ramps, and everything that depends only on
+      // mode and shape is computed once per block (from the current state).
+      const float f0 = carrier_frequency_;
+      const float f1 = formant_frequency_;
+      const float mode = mode_;
+      const float carrier_shape = carrier_shape_;
+      const float two_f0 = 2.0f * f0;
+      float offset;
+      float phase_shift;
+      if (mode < 0.333f) {
+        offset = 1.0f;
+        phase_shift = 0.25f + mode * 1.50f;
+      } else if (mode < 0.666f) {
+        phase_shift = 0.7495f - (mode - 0.33f) * 0.75f;
+        offset = -Sine(phase_shift);
       } else {
-        formant_phase_ += f1;
-        if (formant_phase_ >= 1.0f) {
-          formant_phase_ -= 1.0f;
+        phase_shift = 0.7495f - (mode - 0.33f) * 0.75f;
+        offset = 0.001f;
+      }
+      const bool shape_low = carrier_shape < 0.5f;
+      const float shape_2 = carrier_shape * 2.0f;
+      const float shape_half = carrier_shape * 0.5f;
+
+      while (size--) {
+        float this_sample = next_sample;
+        next_sample = 0.0f;
+
+        discontinuity_phase += two_f0;
+        carrier_phase += f0;
+
+        if (discontinuity_phase >= 1.0f) {
+          discontinuity_phase -= 1.0f;
+          const float reset_time = discontinuity_phase / two_f0;
+
+          float carrier_phase_before = carrier_phase >= 1.0f ? 1.0f : 0.5f;
+          float carrier_phase_after = carrier_phase >= 1.0f ? 0.0f : 0.5f;
+          float before = Z(
+              carrier_phase_before,
+              1.0f,
+              formant_phase + (1.0f - reset_time) * f1,
+              carrier_shape,
+              mode);
+          float after = Z(
+              carrier_phase_after, 0.0f, 0.0f, carrier_shape, mode);
+          float discontinuity = after - before;
+          this_sample += discontinuity * stmlib::ThisBlepSample(reset_time);
+          next_sample += discontinuity * stmlib::NextBlepSample(reset_time);
+          formant_phase = reset_time * f1;
+
+          if (carrier_phase > 1.0f) {
+            carrier_phase = discontinuity_phase * 0.5f;
+          }
+        } else {
+          formant_phase += f1;
+          if (formant_phase >= 1.0f) {
+            formant_phase -= 1.0f;
+          }
         }
+
+        if (carrier_phase >= 1.0f) {
+          carrier_phase -= 1.0f;
+        }
+
+        float ramp_down = 0.5f * (1.0f + Sine(0.5f * discontinuity_phase + 0.25f));
+        const float discontinuity = Sine(formant_phase + phase_shift);
+        float contour;
+        if (shape_low) {
+          if (carrier_phase >= 0.5f) {
+            ramp_down *= shape_2;
+          }
+          contour = 1.0f + (Sine(carrier_phase + 0.25f) - 1.0f) * shape_2;
+        } else {
+          contour = Sine(carrier_phase + shape_half);
+        }
+        next_sample += (ramp_down * (offset + discontinuity) - offset) * contour;
+        *out++ = this_sample;
       }
-      
-      if (carrier_phase_ >= 1.0f) {
-        carrier_phase_ -= 1.0f;
+    } else {
+      stmlib::ParameterInterpolator carrier_frequency_modulation(
+          &carrier_frequency_, carrier_frequency, size);
+      stmlib::ParameterInterpolator formant_frequency_modulation(
+          &formant_frequency_, formant_frequency, size);
+      stmlib::ParameterInterpolator carrier_shape_modulation(
+          &carrier_shape_, carrier_shape, size);
+      stmlib::ParameterInterpolator mode_modulation(
+          &mode_, mode, size);
+
+      while (size--) {
+        float this_sample = next_sample;
+        next_sample = 0.0f;
+
+        const float f0 = carrier_frequency_modulation.Next();
+        const float f1 = formant_frequency_modulation.Next();
+
+        discontinuity_phase += 2.0f * f0;
+        carrier_phase += f0;
+        const bool reset = discontinuity_phase >= 1.0f;
+
+        if (reset) {
+          discontinuity_phase -= 1.0f;
+          const float reset_time = discontinuity_phase / (2.0f * f0);
+
+          float carrier_phase_before = carrier_phase >= 1.0f ? 1.0f : 0.5f;
+          float carrier_phase_after = carrier_phase >= 1.0f ? 0.0f : 0.5f;
+          float before = Z(
+              carrier_phase_before,
+              1.0f,
+              formant_phase + (1.0f - reset_time) * f1,
+              carrier_shape_modulation.subsample(1.0f - reset_time),
+              mode_modulation.subsample(1.0f - reset_time));
+          float after = Z(
+              carrier_phase_after,
+              0.0f,
+              0.0f,
+              carrier_shape_modulation.subsample(1.0f),
+              mode_modulation.subsample(1.0f));
+          float discontinuity = after - before;
+          this_sample += discontinuity * stmlib::ThisBlepSample(reset_time);
+          next_sample += discontinuity * stmlib::NextBlepSample(reset_time);
+          formant_phase = reset_time * f1;
+
+          if (carrier_phase > 1.0f) {
+            carrier_phase = discontinuity_phase * 0.5f;
+          }
+        } else {
+          formant_phase += f1;
+          if (formant_phase >= 1.0f) {
+            formant_phase -= 1.0f;
+          }
+        }
+
+        if (carrier_phase >= 1.0f) {
+          carrier_phase -= 1.0f;
+        }
+
+        next_sample += Z(
+            carrier_phase,
+            discontinuity_phase,
+            formant_phase,
+            carrier_shape_modulation.Next(),
+            mode_modulation.Next());
+        *out++ = this_sample;
       }
-      
-      next_sample += Z(
-          carrier_phase_,
-          discontinuity_phase_,
-          formant_phase_,
-          carrier_shape_modulation.Next(),
-          mode_modulation.Next());
-      *out++ = this_sample;
     }
-    
+
+    carrier_phase_ = carrier_phase;
+    discontinuity_phase_ = discontinuity_phase;
+    formant_phase_ = formant_phase;
     next_sample_ = next_sample;
   }
 
+  static inline bool Near(float target, float state) {
+    float d = target - state;
+    if (d < 0.0f) d = -d;
+    float a = target < 0.0f ? -target : target;
+    return d <= 3.0e-7f * a + 1.0e-10f;
+  }
+
  private:
-  inline float Z(float c, float d, float f, float shape, float mode) {
+  __attribute__((noinline)) float Z(float c, float d, float f, float shape, float mode) {
     float ramp_down = 0.5f * (1.0f + Sine(0.5f * d + 0.25f));
     
     float offset;

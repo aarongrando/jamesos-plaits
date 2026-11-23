@@ -68,12 +68,30 @@ class GrainletOscillator {
       size_t size) {
     {
       const float max_carrier_frequency = kMaxFrequency * 0.5f;
+      const float carrier_target =
+          std::min(carrier_frequency, max_carrier_frequency);
+      const float formant_target = std::min(formant_frequency, kMaxFrequency);
+      const float other_target =
+          std::min(other_formant_frequency, kMaxFrequency);
+      // A ramp that ends a few ulp short of its target counts as steady.
+      if (Near(carrier_target, carrier_frequency_) &&
+          Near(formant_target, formant_frequency_) &&
+          Near(other_target, other.formant_frequency_) &&
+          Near(carrier_shape, carrier_shape_) &&
+          Near(carrier_bleed, carrier_bleed_)) {
+        RenderPairSteady(other, out, aux, size);
+        other.carrier_phase_ = carrier_phase_;
+        other.carrier_frequency_ = carrier_frequency_;
+        other.carrier_shape_ = carrier_shape_;
+        other.carrier_bleed_ = carrier_bleed_;
+        return;
+      }
       stmlib::ParameterInterpolator carrier_frequency_modulation(
-          &carrier_frequency_, std::min(carrier_frequency, max_carrier_frequency), size);
+          &carrier_frequency_, carrier_target, size);
       stmlib::ParameterInterpolator formant_frequency_modulation(
-          &formant_frequency_, std::min(formant_frequency, kMaxFrequency), size);
+          &formant_frequency_, formant_target, size);
       stmlib::ParameterInterpolator other_frequency_modulation(
-          &other.formant_frequency_, std::min(other_formant_frequency, kMaxFrequency), size);
+          &other.formant_frequency_, other_target, size);
       stmlib::ParameterInterpolator shape_modulation(&carrier_shape_, carrier_shape, size);
       stmlib::ParameterInterpolator bleed_modulation(&carrier_bleed_, carrier_bleed, size);
 
@@ -138,6 +156,108 @@ class GrainletOscillator {
   }
 
  private:
+  static inline bool Near(float target, float state) {
+    float d = target - state;
+    if (d < 0.0f) d = -d;
+    float a = target < 0.0f ? -target : target;
+    return d <= 3.0e-7f * a + 1.0e-10f;
+  }
+
+  // Block with steady controls: no ramps; the carrier shape curve and the
+  // grainlet normalisation are set up once per block from the current state.
+  void RenderPairSteady(
+      GrainletOscillator& other, float* out, float* aux, size_t size) {
+    const float f0 = carrier_frequency_;
+    const float f1 = formant_frequency_;
+    const float f2 = other.formant_frequency_;
+    const float shape = carrier_shape_;
+    const float bleed = carrier_bleed_;
+
+    float shape_scaled = shape * 3.0f;
+    MAKE_INTEGRAL_FRACTIONAL(shape_scaled);
+    const float t = 1.0f - shape_scaled_fractional;
+    const int mode = shape_scaled_integral == 0 ? 0
+        : (shape_scaled_integral == 1 ? 1 : 2);
+    float k0 = 0.0f, bp = 0.0f, k1a = 0.0f, k1b = 0.0f, k2 = 0.0f;
+    if (mode == 0) {
+      k0 = 1.0f + t * t * t * 15.0f;
+    } else if (mode == 1) {
+      bp = 0.001f + 0.499f * t * t * t;
+      k1a = 0.5f / bp;
+      k1b = 0.5f / (1.0f - bp);
+    } else {
+      const float t2 = 1.0f - t;
+      k2 = 0.5f + t2 * t2 * t2 * 14.5f;
+    }
+    const float inv_norm = 1.0f / (1.0f + bleed);
+
+    float phase = carrier_phase_;
+    float formant = formant_phase_;
+    float other_formant = other.formant_phase_;
+    float next = next_sample_;
+    float other_next = other.next_sample_;
+    while (size--) {
+      float sample = next;
+      float other_sample = other_next;
+      next = 0.0f;
+      other_next = 0.0f;
+      phase += f0;
+      if (phase >= 1.0f) {
+        phase -= 1.0f;
+        const float tt = phase / f0;
+        const float u = 1.0f - tt;
+        const float before_carrier = Carrier(1.0f, shape);
+        const float before = Grainlet(before_carrier, formant + u * f1, bleed);
+        const float other_before =
+            Grainlet(before_carrier, other_formant + u * f2, bleed);
+        const float after = Grainlet(Carrier(0.0f, shape), 0.0f, bleed);
+        const float step = after - before;
+        const float other_step = after - other_before;
+        const float blep = stmlib::ThisBlepSample(tt);
+        const float next_blep = stmlib::NextBlepSample(tt);
+        sample += step * blep;
+        other_sample += other_step * blep;
+        next += step * next_blep;
+        other_next += other_step * next_blep;
+        formant = tt * f1;
+        other_formant = tt * f2;
+      } else {
+        formant += f1;
+        if (formant >= 1.0f) formant -= 1.0f;
+        other_formant += f2;
+        if (other_formant >= 1.0f) other_formant -= 1.0f;
+      }
+      float p;
+      if (mode == 0) {
+        p = phase * k0;
+        if (p >= 1.0f) {
+          p = 1.0f;
+        }
+        p += 0.75f;
+      } else if (mode == 1) {
+        if (phase < bp) {
+          p = phase * k1a;
+        } else {
+          p = 0.5f + (phase - bp) * k1b;
+        }
+        p += 0.75f;
+      } else {
+        p = 0.25f + phase * k2;
+        if (p >= 0.75f) p = 0.75f;
+      }
+      const float carrier = (Sine(p) + 1.0f) * 0.25f;
+      next += carrier * (Sine(formant) + bleed) * inv_norm;
+      other_next += carrier * (Sine(other_formant) + bleed) * inv_norm;
+      *out++ = sample;
+      *aux++ = other_sample;
+    }
+    carrier_phase_ = phase;
+    formant_phase_ = formant;
+    other.formant_phase_ = other_formant;
+    next_sample_ = next;
+    other.next_sample_ = other_next;
+  }
+
   inline float Carrier(float phase, float shape) {
     shape *= 3.0f;
     MAKE_INTEGRAL_FRACTIONAL(shape);
