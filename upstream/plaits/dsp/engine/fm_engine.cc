@@ -37,6 +37,23 @@ namespace plaits {
 
 using namespace stmlib;
 
+
+// SinePM with the phase-modulation argument already scaled: `pm_arg` is
+// (pm + 32) * 2^26, i.e. what SinePM computes before converting to integer.
+// Scaling by a power of two is exact, so callers fold it into their
+// multiplicands (amount * 2^26 * modulator + 2^31 equals
+// (amount * modulator + 32) * 2^26 bit for bit).
+static inline __attribute__((always_inline)) float FmSine(
+    uint32_t phase, float pm_arg) {
+  phase += static_cast<uint32_t>(pm_arg) * 64u;
+  const uint32_t integral = phase >> (32 - kSineLUTBits);
+  const float fractional =
+      static_cast<float>(phase << kSineLUTBits) / 4294967296.0f;
+  const float a = lut_sine[integral];
+  const float b = lut_sine[integral + 1];
+  return a + (b - a) * fractional;
+}
+
 PLAITS_COLD_INIT_ATTR void FMEngine::Init(BufferAllocator* allocator) {
   carrier_phase_ = 0;
   modulator_phase_ = 0;
@@ -88,6 +105,14 @@ void FMEngine::Render(
   ParameterInterpolator feedback_modulation(
       &previous_feedback_, 2.0f * parameters.morph - 1.0f, size);
   
+  // Oscillator state in locals: stores through out/aux may alias the float
+  // member as far as the compiler knows, so keeping it in the object costs a
+  // load and store per oversample.
+  uint32_t carrier_phase = carrier_phase_;
+  uint32_t modulator_phase = modulator_phase_;
+  uint32_t sub_phase = sub_phase_;
+  float previous_sample = previous_sample_;
+
   float carrier_head = carrier_fir_, carrier_tail = 0.0f;
   float sub_head = sub_fir_, sub_tail = 0.0f;
   auto accumulate = [](float& head, float& tail, size_t j, float sample)
@@ -99,31 +124,65 @@ void FMEngine::Render(
     tail += sample * lut_4x_downsampler_fir[j];
   };
 
+  // Per-sample controls and everything derived from them. When all four ramps
+  // hold their stored bits for the block (the first interpolated step rounds
+  // back to the stored value) they are computed once; otherwise every sample.
+  const float max_uint32 = 4294967296.0f;
+  uint32_t carrier_increment = 0;
+  float modulator_step = 0.0f;
+  float amount_pm = 0.0f;       // amount * 2^26
+  float sub_pm = 0.0f;          // amount * 2^24
+  float phase_feedback = 0.0f;
+  float modulator_feedback_pm = 0.0f;  // modulator_feedback * 2^26
+  bool frequency_feedback_route = false;
+  auto set_controls = [&](float amount, float feedback, float carrier_f,
+                          float modulator_f) __attribute__((always_inline)) {
+    carrier_increment = static_cast<uint32_t>(max_uint32 * carrier_f);
+    modulator_step = max_uint32 * modulator_f;
+    amount_pm = amount * 67108864.0f;
+    sub_pm = amount * 16777216.0f;
+    phase_feedback = 0.5f * feedback * feedback;
+    modulator_feedback_pm = (0.25f * feedback * feedback) * 67108864.0f;
+    frequency_feedback_route = feedback < 0.0f;
+  };
+  const bool held = size != 0 &&
+      amount_modulation.subsample(1.0f) == previous_amount_ &&
+      feedback_modulation.subsample(1.0f) == previous_feedback_ &&
+      carrier_frequency.subsample(1.0f) == previous_carrier_frequency_ &&
+      modulator_frequency.subsample(1.0f) == previous_modulator_frequency_;
+  if (held) {
+    set_controls(previous_amount_, previous_feedback_,
+                 previous_carrier_frequency_, previous_modulator_frequency_);
+  }
+  const float kPmOffset = 2147483648.0f;  // 32 * 2^26
+
   while (size--) {
-    const float max_uint32 = 4294967296.0f;
-    const float amount = amount_modulation.Next();
-    const float feedback = feedback_modulation.Next();
-    const uint32_t carrier_increment = static_cast<uint32_t>(
-        max_uint32 * carrier_frequency.Next());
-    const float modulator_step = max_uint32 * modulator_frequency.Next();
+    if (!held) {
+      const float amount = amount_modulation.Next();
+      const float feedback = feedback_modulation.Next();
+      const float carrier_f = carrier_frequency.Next();
+      const float modulator_f = modulator_frequency.Next();
+      set_controls(amount, feedback, carrier_f, modulator_f);
+    }
 
     // The sign of this sample's interpolated feedback selects exactly one
     // feedback route. All four oversamples use the same sign and amount.
     auto render_four = [&](bool frequency_feedback) __attribute__((always_inline)) {
-      const float phase_feedback = 0.5f * feedback * feedback;
-      const float modulator_feedback = 0.25f * feedback * feedback;
       auto step = [&](size_t j) __attribute__((always_inline)) {
         const float increment = frequency_feedback
-            ? modulator_step * (1.0f + previous_sample_ * phase_feedback)
+            ? modulator_step * (1.0f + previous_sample * phase_feedback)
             : modulator_step;
-        modulator_phase_ += static_cast<uint32_t>(increment);
-        carrier_phase_ += carrier_increment;
-        sub_phase_ += carrier_increment >> 1;
-        const float modulator = SinePM(modulator_phase_,
-            frequency_feedback ? 0.0f : modulator_feedback * previous_sample_);
-        const float carrier = SinePM(carrier_phase_, amount * modulator);
-        const float sub = SinePM(sub_phase_, amount * carrier * 0.25f);
-        ONE_POLE(previous_sample_, carrier, 0.05f);
+        modulator_phase += static_cast<uint32_t>(increment);
+        carrier_phase += carrier_increment;
+        sub_phase += carrier_increment >> 1;
+        const float modulator = FmSine(modulator_phase,
+            frequency_feedback ? kPmOffset
+                               : modulator_feedback_pm * previous_sample +
+                                     kPmOffset);
+        const float carrier = FmSine(carrier_phase,
+                                     amount_pm * modulator + kPmOffset);
+        const float sub = FmSine(sub_phase, sub_pm * carrier + kPmOffset);
+        ONE_POLE(previous_sample, carrier, 0.05f);
         accumulate(carrier_head, carrier_tail, j, carrier);
         accumulate(sub_head, sub_tail, j, sub);
       };
@@ -133,7 +192,7 @@ void FMEngine::Render(
       step(2);
       step(3);
     };
-    if (feedback < 0.0f) {
+    if (frequency_feedback_route) {
       render_four(true);
     } else {
       render_four(false);
@@ -145,6 +204,10 @@ void FMEngine::Render(
     sub_head = sub_tail;
     carrier_tail = sub_tail = 0.0f;
   }
+  carrier_phase_ = carrier_phase;
+  modulator_phase_ = modulator_phase;
+  sub_phase_ = sub_phase;
+  previous_sample_ = previous_sample;
   carrier_fir_ = carrier_head;
   sub_fir_ = sub_head;
 }
