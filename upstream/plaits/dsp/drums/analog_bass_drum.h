@@ -190,15 +190,15 @@ class AnalogBassDrum {
         accent * decay,
         size);
 
-    // Keep all per-sample state in locals; they are written back after the
+    // Keep the per-sample state in locals; they are written back after the
     // loop. The arithmetic is the same as the member version, in the same
     // order. The resonator is an Svf whose coefficients are computed per
     // sample (with the same two-step or exact reciprocal) and whose state
-    // lives in res_state_1_/res_state_2_.
-    int pulse_remaining_samples = pulse_remaining_samples_;
-    int fm_pulse_remaining_samples = fm_pulse_remaining_samples_;
-    float pulse_state = pulse_;
+    // lives in res_state_1_/res_state_2_. The two trigger pulse counters stay
+    // in the object: they are only touched during the first samples after a
+    // trigger, which take a rarely used branch.
     const float pulse_height = pulse_height_;
+    float pulse_state = pulse_;
     float pulse_lp = pulse_lp_;
     float fm_pulse_lp = fm_pulse_lp_;
     float retrig_pulse = retrig_pulse_;
@@ -207,42 +207,42 @@ class AnalogBassDrum {
     float s1 = res_state_1_;
     float s2 = res_state_2_;
     
-    // The two pulses only run for the first samples after a trigger; once
-    // both are over (they never restart inside this call) the loop takes a
-    // simpler form with fewer live values.
-    auto render_sample = [&](bool tail) __attribute__((always_inline)) {
-      // Q39 / Q40
-      float pulse = 0.0f;
-      if (!tail && pulse_remaining_samples) {
-        --pulse_remaining_samples;
-        pulse = pulse_remaining_samples ? pulse_height : pulse_height - 1.0f;
-        pulse_state = pulse;
+    while (size--) {
+      // Q39 / Q40, Q41 / Q42
+      float pulse;
+      float fm_pulse = 0.0f;
+      if (__builtin_expect(
+              (pulse_remaining_samples_ | fm_pulse_remaining_samples_) != 0, 0)) {
+        if (pulse_remaining_samples_) {
+          --pulse_remaining_samples_;
+          pulse = pulse_remaining_samples_ ? pulse_height : pulse_height - 1.0f;
+          pulse_state = pulse;
+        } else {
+          pulse_state *= 1.0f - 1.0f / kPulseDecayTime;
+          pulse = pulse_state;
+        }
+        if (fm_pulse_remaining_samples_) {
+          --fm_pulse_remaining_samples_;
+          fm_pulse = 1.0f;
+          // C39 / C52
+          retrig_pulse = fm_pulse_remaining_samples_ ? 0.0f : -0.8f;
+        } else {
+          retrig_pulse *= 1.0f - 1.0f / kRetrigPulseDuration;
+        }
       } else {
         pulse_state *= 1.0f - 1.0f / kPulseDecayTime;
         pulse = pulse_state;
+        // C39 / R161
+        retrig_pulse *= 1.0f - 1.0f / kRetrigPulseDuration;
       }
       if (sustain) {
         pulse = 0.0f;
+        fm_pulse = 0.0f;
       }
       
       // C40 / R163 / R162 / D83
       ONE_POLE(pulse_lp, pulse, 1.0f / kPulseFilterTime);
       pulse = Diode((pulse - pulse_lp) + pulse * 0.044f);
-
-      // Q41 / Q42
-      float fm_pulse = 0.0f;
-      if (!tail && fm_pulse_remaining_samples) {
-        --fm_pulse_remaining_samples;
-        fm_pulse = 1.0f;
-        // C39 / C52
-        retrig_pulse = fm_pulse_remaining_samples ? 0.0f : -0.8f;
-      } else {
-        // C39 / R161
-        retrig_pulse *= 1.0f - 1.0f / kRetrigPulseDuration;
-      }
-      if (sustain) {
-        fm_pulse = 0.0f;
-      }
       ONE_POLE(fm_pulse_lp, fm_pulse, 1.0f / kPulseFilterTime);
 
       // Q43 and R170 leakage
@@ -284,16 +284,7 @@ class AnalogBassDrum {
       ONE_POLE(tone_lp, pulse * exciter_leak + resonator_out, tone_f);
       
       *out++ = tone_lp;
-    };
-    while (size && (pulse_remaining_samples || fm_pulse_remaining_samples)) {
-      render_sample(false);
-      --size;
     }
-    while (size--) {
-      render_sample(true);
-    }
-    pulse_remaining_samples_ = pulse_remaining_samples;
-    fm_pulse_remaining_samples_ = fm_pulse_remaining_samples;
     pulse_ = pulse_state;
     pulse_lp_ = pulse_lp;
     fm_pulse_lp_ = fm_pulse_lp;
