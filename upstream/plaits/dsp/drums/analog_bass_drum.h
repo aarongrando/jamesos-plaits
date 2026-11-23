@@ -91,6 +91,30 @@ class AnalogBassDrum {
     }
   }
   
+  // Per-call setup that touches only the object: the coefficient cache and
+  // the trigger. With the RAM loop this runs in the flash caller (before the
+  // call into RAM), so the RAM copy of the loop does not carry it.
+  inline void PrepareRender(bool trigger, float accent, float tone, float decay) {
+    const int kTriggerPulseDuration = 1.0e-3f * kSampleRate;
+    const int kFMPulseDuration = 6.0e-3f * kSampleRate;
+#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
+    if (!coefficient_cache_valid_ || cached_decay_ != decay ||
+        cached_tone_ != tone) {
+      cached_decay_ = decay;
+      cached_decay_ratio_ = stmlib::SemitonesToRatio(decay * 80.0f);
+      cached_tone_ = tone;
+      cached_tone_ratio_ = stmlib::SemitonesToRatio(tone * 108.0f);
+      coefficient_cache_valid_ = true;
+    }
+#endif
+    if (trigger) {
+      pulse_remaining_samples_ = kTriggerPulseDuration;
+      fm_pulse_remaining_samples_ = kFMPulseDuration;
+      pulse_height_ = 3.0f + 7.0f * accent;
+      lp_out_ = 0.0f;
+    }
+  }
+
 #if FM1_PLAITS_KICK_RAM_ACTIVE
   typedef void (AnalogBassDrum::*RenderRamFn)(
       bool, bool, float, float, float, float, float, float, float*, size_t);
@@ -106,6 +130,7 @@ class AnalogBassDrum {
       float self_fm_amount,
       float* out,
       size_t size) {
+    PrepareRender(trigger, accent, tone, decay);
     RenderRamFn volatile render = &AnalogBassDrum::RenderRam;
     const RenderRamFn render_fn = render;
     (this->*render_fn)(sustain, trigger, accent, f0, tone, decay,
@@ -150,22 +175,15 @@ class AnalogBassDrum {
     // unreachable sustain path here (plaits_config.h).
     sustain = false;
 #endif
-    const int kTriggerPulseDuration = 1.0e-3f * kSampleRate;
-    const int kFMPulseDuration = 6.0e-3f * kSampleRate;
     const float kPulseDecayTime = 0.2e-3f * kSampleRate;
     const float kPulseFilterTime = 0.1e-3f * kSampleRate;
     const float kRetrigPulseDuration = 0.05f * kSampleRate;
     
     const float scale = 0.001f / f0;
+#if !FM1_PLAITS_KICK_RAM_ACTIVE
+    PrepareRender(trigger, accent, tone, decay);
+#endif
 #if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
-    if (!coefficient_cache_valid_ || cached_decay_ != decay ||
-        cached_tone_ != tone) {
-      cached_decay_ = decay;
-      cached_decay_ratio_ = stmlib::SemitonesToRatio(decay * 80.0f);
-      cached_tone_ = tone;
-      cached_tone_ratio_ = stmlib::SemitonesToRatio(tone * 108.0f);
-      coefficient_cache_valid_ = true;
-    }
     const float q = 1500.0f * cached_decay_ratio_;
     const float tone_ratio = cached_tone_ratio_;
 #else
@@ -178,13 +196,6 @@ class AnalogBassDrum {
     const float exciter_leak = 0.08f * (tone + 0.25f);
       
 
-    if (trigger) {
-      pulse_remaining_samples_ = kTriggerPulseDuration;
-      fm_pulse_remaining_samples_ = kFMPulseDuration;
-      pulse_height_ = 3.0f + 7.0f * accent;
-      lp_out_ = 0.0f;
-    }
-    
     stmlib::ParameterInterpolator sustain_gain(
         &sustain_gain_,
         accent * decay,
