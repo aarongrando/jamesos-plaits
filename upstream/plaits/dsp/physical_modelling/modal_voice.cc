@@ -112,9 +112,12 @@ void ModalVoice::Render(
       temp[0] = amplitude * SemitonesToRatio(cutoff * cutoff * 24.0f) / cutoff;
     }
   }
-  const float one = 1.0f;
-  excitation_filter_.Process<FILTER_MODE_LOW_PASS, false>(
-      &cutoff, &q, &one, temp, temp, size);
+  // A click-free block into a filter at rest stays zero: skip the filter.
+  if (sustain || trigger || !excitation_filter_.IsZeroTptState()) {
+    const float one = 1.0f;
+    excitation_filter_.Process<FILTER_MODE_LOW_PASS, false>(
+        &cutoff, &q, &one, temp, temp, size);
+  }
 
 #if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
   if (profile) {

@@ -260,6 +260,15 @@ class ResonatorSvf {
 #endif
   }
 
+  // True when every integrator state is zero: with all-zero input the filter
+  // then outputs zeros and stays in this state (batch_size 1 callers only).
+  bool IsZeroTptState() const {
+    for (int i = 0; i < batch_size; ++i) {
+      if (state_1_[i] != 0.0f || state_2_[i] != 0.0f) return false;
+    }
+    return true;
+  }
+
   template<stmlib::FilterMode mode, bool add>
   void Process(
       const float* f,
