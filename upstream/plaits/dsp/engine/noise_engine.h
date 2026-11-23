@@ -53,8 +53,14 @@ class NoiseEngine : public Engine {
  private:
   ClockedNoise clocked_noise_[2];
   stmlib::Svf lp_hp_filter_;
-  stmlib::Svf bp_filter_[2];
+  stmlib::Svf bp_filter_;
   
+  // Integrator states; the Svf objects above only supply coefficients. The
+  // first band-pass filter always had the low-pass/high-pass filter's
+  // coefficients and input, so its state would equal this one: it is not kept.
+  float lp_hp_state_1_, lp_hp_state_2_;
+  float bp_state_1_, bp_state_2_;
+
   float previous_f0_;
   float previous_f1_;
   float previous_q_;
