@@ -225,6 +225,73 @@ inline Surface GetSurface(int index) {
   return surfaces[index];
 }
 
+// State of one block's render loop. The interpolators are kept as plain
+// values (same arithmetic as stmlib::ParameterInterpolator).
+struct BlockState {
+  float offset_value;
+  float offset_increment;
+  float terrain_value;
+  float terrain_increment;
+  size_t ij;
+};
+
+// Renders samples while the integral part of the terrain coordinate stays at
+// lo, evaluating the pair of surfaces lo and lo + 1 inline (no calls, no
+// struct returns, and the compiler can share x * y style terms between the
+// two surfaces). Returns the number of samples rendered; the sample that
+// crosses into the next pair is left for the generic path.
+template<int lo>
+size_t RenderPair(
+    BlockState* st,
+    const float* path_x,
+    const float* path_y,
+    const int8_t* user_terrain,
+    float* out,
+    float* aux,
+    size_t size) {
+  const float kScale = 0.5f;
+  float offset_value = st->offset_value;
+  const float offset_increment = st->offset_increment;
+  float terrain_value = st->terrain_value;
+  const float terrain_increment = st->terrain_increment;
+  size_t ij = st->ij;
+  size_t i = 0;
+  for (; i < size; ++i) {
+    const float z = terrain_value + terrain_increment;
+    if (static_cast<int32_t>(z) != lo) break;
+    terrain_value = z;
+    offset_value += offset_increment;
+    const float x_offset = offset_value;
+    const float z_fractional = z - static_cast<float>(lo);
+
+    const float x_scale = 1.0f - __builtin_fabsf(x_offset);
+    const float x0 = path_x[ij] * x_scale + x_offset;
+    const float x1 = path_x[ij + 1] * x_scale + x_offset;
+    const float y0 = path_y[ij];
+    const float y1 = path_y[ij + 1];
+    ij += 2;
+
+    const float low0 = Terrain<lo>(x0, y0, user_terrain);
+    const float low1 = Terrain<lo>(x1, y1, user_terrain);
+    const float high0 = Terrain<lo + 1>(x0, y0, user_terrain);
+    const float high1 = Terrain<lo + 1>(x1, y1, user_terrain);
+    float out_s = 0.0f;
+    float aux_s = 0.0f;
+    const float z0 = low0 + (high0 - low0) * z_fractional;
+    out_s += z0;
+    aux_s += y0 + z0;
+    const float z1 = low1 + (high1 - low1) * z_fractional;
+    out_s += z1;
+    aux_s += y1 + z1;
+    out[i] = kScale * out_s;
+    aux[i] = Sine(1.0f + 0.5f * kScale * aux_s);
+  }
+  st->offset_value = offset_value;
+  st->terrain_value = terrain_value;
+  st->ij = ij;
+  return i;
+}
+
 }  // namespace
 
 void WaveTerrainEngine::Render(
@@ -249,46 +316,66 @@ void WaveTerrainEngine::Render(
   path_.RenderQuadrature(
       f0 * kScale, radius, path_x, path_y, size * kOversampling);
   
-  ParameterInterpolator offset(&offset_, 1.9f * parameters.morph - 1.0f, size);
+  const float offset_target = 1.9f * parameters.morph - 1.0f;
   int num_terrains = user_terrain_ ? 9 : 8;
-  ParameterInterpolator terrain(
-      &terrain_,
-      min(parameters.harmonics * 1.05f, 1.0f) * float(num_terrains - 1.0001f),
-      size);
-  
-  size_t ij = 0;
-  for (size_t i = 0; i < size; ++i) {
-    const float x_offset = offset.Next();
-    
-    const float z = terrain.Next();
+  const float terrain_target =
+      min(parameters.harmonics * 1.05f, 1.0f) * float(num_terrains - 1.0001f);
+  BlockState st;
+  st.offset_value = offset_;
+  st.offset_increment = (offset_target - offset_) / static_cast<float>(size);
+  st.terrain_value = terrain_;
+  st.terrain_increment = (terrain_target - terrain_) / static_cast<float>(size);
+  st.ij = 0;
+
+#define PAIR(n) \
+  case n: done = RenderPair<n>(&st, path_x, path_y, user_terrain_, \
+                               out + i, aux + i, size - i); break;
+  size_t i = 0;
+  while (i < size) {
+    const int lo = static_cast<int32_t>(st.terrain_value + st.terrain_increment);
+    size_t done = 0;
+    switch (lo) {
+      PAIR(0) PAIR(1) PAIR(2) PAIR(3) PAIR(4) PAIR(5) PAIR(6) PAIR(7)
+      default: break;
+    }
+    i += done;
+    if (done) continue;
+    // One sample through the generic path (out-of-range pair).
+    st.offset_value += st.offset_increment;
+    const float x_offset = st.offset_value;
+    st.terrain_value += st.terrain_increment;
+    const float z = st.terrain_value;
     MAKE_INTEGRAL_FRACTIONAL(z);
 
     const float x_scale = 1.0f - __builtin_fabsf(x_offset);
-    const float x0 = path_x[ij] * x_scale + x_offset;
-    const float x1 = path_x[ij + 1] * x_scale + x_offset;
-    const float y0 = path_y[ij];
-    const float y1 = path_y[ij + 1];
-    ij += kOversampling;
+    const float x0 = path_x[st.ij] * x_scale + x_offset;
+    const float x1 = path_x[st.ij + 1] * x_scale + x_offset;
+    const float y0 = path_y[st.ij];
+    const float y1 = path_y[st.ij + 1];
+    st.ij += kOversampling;
 
-    // The two oversamples share the same pair of neighboring surfaces.
     const TerrainValues low =
         GetSurface(z_integral)(x0, y0, x1, y1, user_terrain_);
     const TerrainValues high =
         GetSurface(z_integral + 1)(x0, y0, x1, y1, user_terrain_);
-    // Keep the native per-oversample accumulation order under relaxed FP.
     const float lower[] = { low.first, low.second };
     const float upper[] = { high.first, high.second };
     const float ys[] = { y0, y1 };
     float out_s = 0.0f;
     float aux_s = 0.0f;
     for (size_t j = 0; j < kOversampling; ++j) {
-      const float z = lower[j] + (upper[j] - lower[j]) * z_fractional;
-      out_s += z;
-      aux_s += ys[j] + z;
+      const float zz = lower[j] + (upper[j] - lower[j]) * z_fractional;
+      out_s += zz;
+      aux_s += ys[j] + zz;
     }
     out[i] = kScale * out_s;
     aux[i] = Sine(1.0f + 0.5f * kScale * aux_s);
+    ++i;
   }
+#undef PAIR
+  offset_ = st.offset_value;
+  terrain_ = st.terrain_value;
 }
+
 
 }  // namespace plaits

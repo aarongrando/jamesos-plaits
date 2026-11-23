@@ -55,9 +55,14 @@ class ClockedNoise {
 
     float next_sample = next_sample_;
     float sample = sample_;
+    // Phase and RNG state are block-local: members and the shared RNG table
+    // would be loaded and stored every sample because the output may alias
+    // them. The LCG is Random::GetWord()'s, so the stream is unchanged.
+    float phase = phase_;
+    uint32_t random_state = stmlib::Random::state();
     
     if (sync) {
-      phase_ = 1.0f;
+      phase = 1.0f;
     }
 
     while (size--) {
@@ -65,15 +70,17 @@ class ClockedNoise {
       next_sample = 0.0f;
 
       const float frequency = fm.Next();
-      const float raw_sample = stmlib::Random::GetFloat() * 2.0f - 1.0f;
+      random_state = random_state * 1664525L + 1013904223L;
+      const float raw_sample =
+          static_cast<float>(random_state) / 4294967296.0f * 2.0f - 1.0f;
       float raw_amount = 4.0f * (frequency - 0.25f);
       CONSTRAIN(raw_amount, 0.0f, 1.0f);
       
-      phase_ += frequency;
+      phase += frequency;
       
-      if (phase_ >= 1.0f) {
-        phase_ -= 1.0f;
-        float t = phase_ / frequency;
+      if (phase >= 1.0f) {
+        phase -= 1.0f;
+        float t = phase / frequency;
         float new_sample = raw_sample;
         float discontinuity = new_sample - sample;
         this_sample += discontinuity * stmlib::ThisBlepSample(t);
@@ -85,6 +92,8 @@ class ClockedNoise {
     }
     next_sample_ = next_sample;
     sample_ = sample;
+    phase_ = phase;
+    stmlib::Random::Seed(random_state);
   }
   
  private:
