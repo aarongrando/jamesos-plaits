@@ -34,6 +34,7 @@
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/filter.h"
 #include "stmlib/dsp/parameter_interpolator.h"
+#include "stmlib/dsp/positive_reciprocal.h"
 #include "stmlib/dsp/units.h"
 
 #include "plaits/dsp/dsp.h"
@@ -76,7 +77,8 @@ class AnalogBassDrum {
     coefficient_cache_valid_ = false;
 #endif
 
-    resonator_.Init();
+    res_state_1_ = 0.0f;
+    res_state_2_ = 0.0f;
     oscillator_.Init();
   }
   
@@ -187,72 +189,119 @@ class AnalogBassDrum {
         &sustain_gain_,
         accent * decay,
         size);
+
+    // Keep all per-sample state in locals; they are written back after the
+    // loop. The arithmetic is the same as the member version, in the same
+    // order. The resonator is an Svf whose coefficients are computed per
+    // sample (with the same two-step or exact reciprocal) and whose state
+    // lives in res_state_1_/res_state_2_.
+    int pulse_remaining_samples = pulse_remaining_samples_;
+    int fm_pulse_remaining_samples = fm_pulse_remaining_samples_;
+    float pulse_state = pulse_;
+    const float pulse_height = pulse_height_;
+    float pulse_lp = pulse_lp_;
+    float fm_pulse_lp = fm_pulse_lp_;
+    float retrig_pulse = retrig_pulse_;
+    float lp_out = lp_out_;
+    float tone_lp = tone_lp_;
+    float s1 = res_state_1_;
+    float s2 = res_state_2_;
     
-    while (size--) {
+    // The two pulses only run for the first samples after a trigger; once
+    // both are over (they never restart inside this call) the loop takes a
+    // simpler form with fewer live values.
+    auto render_sample = [&](bool tail) __attribute__((always_inline)) {
       // Q39 / Q40
       float pulse = 0.0f;
-      if (pulse_remaining_samples_) {
-        --pulse_remaining_samples_;
-        pulse = pulse_remaining_samples_ ? pulse_height_ : pulse_height_ - 1.0f;
-        pulse_ = pulse;
+      if (!tail && pulse_remaining_samples) {
+        --pulse_remaining_samples;
+        pulse = pulse_remaining_samples ? pulse_height : pulse_height - 1.0f;
+        pulse_state = pulse;
       } else {
-        pulse_ *= 1.0f - 1.0f / kPulseDecayTime;
-        pulse = pulse_;
+        pulse_state *= 1.0f - 1.0f / kPulseDecayTime;
+        pulse = pulse_state;
       }
       if (sustain) {
         pulse = 0.0f;
       }
       
       // C40 / R163 / R162 / D83
-      ONE_POLE(pulse_lp_, pulse, 1.0f / kPulseFilterTime);
-      pulse = Diode((pulse - pulse_lp_) + pulse * 0.044f);
+      ONE_POLE(pulse_lp, pulse, 1.0f / kPulseFilterTime);
+      pulse = Diode((pulse - pulse_lp) + pulse * 0.044f);
 
       // Q41 / Q42
       float fm_pulse = 0.0f;
-      if (fm_pulse_remaining_samples_) {
-        --fm_pulse_remaining_samples_;
+      if (!tail && fm_pulse_remaining_samples) {
+        --fm_pulse_remaining_samples;
         fm_pulse = 1.0f;
         // C39 / C52
-        retrig_pulse_ = fm_pulse_remaining_samples_ ? 0.0f : -0.8f;
+        retrig_pulse = fm_pulse_remaining_samples ? 0.0f : -0.8f;
       } else {
         // C39 / R161
-        retrig_pulse_ *= 1.0f - 1.0f / kRetrigPulseDuration;
+        retrig_pulse *= 1.0f - 1.0f / kRetrigPulseDuration;
       }
       if (sustain) {
         fm_pulse = 0.0f;
       }
-      ONE_POLE(fm_pulse_lp_, fm_pulse, 1.0f / kPulseFilterTime);
+      ONE_POLE(fm_pulse_lp, fm_pulse, 1.0f / kPulseFilterTime);
 
       // Q43 and R170 leakage
-      float punch = 0.7f + Diode(10.0f * lp_out_ - 1.0f);
+      float punch = 0.7f + Diode(10.0f * lp_out - 1.0f);
 
       // Q43 / R165
-      float attack_fm = fm_pulse_lp_ * 1.7f * attack_fm_amount;
+      float attack_fm = fm_pulse_lp * 1.7f * attack_fm_amount;
       float self_fm = punch * 0.08f * self_fm_amount;
       float f = f0 * (1.0f + attack_fm + self_fm);
       CONSTRAIN(f, 0.0f, 0.4f);
 
       float resonator_out;
       if (sustain) {
-        oscillator_.Next(f, sustain_gain.Next(), &resonator_out, &lp_out_);
+        oscillator_.Next(f, sustain_gain.Next(), &resonator_out, &lp_out);
       } else {
+        // Svf::set_f_q_uncached[_two_step]<FREQUENCY_DIRTY>(f, 1.0f + q * f)
+        const float resonance = 1.0f + q * f;
+        const float g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(f);
 #if BR_PLAITS_KIT_KICK_FAST_COEFFICIENT_RECIP
-        resonator_.set_f_q_uncached_two_step<stmlib::FREQUENCY_DIRTY>(
-            f, 1.0f + q * f);
+        const float r = stmlib::PositiveReciprocalTwoStep(resonance);
+        const float h =
+            stmlib::PositiveReciprocalTwoStep(1.0f + r * g + g * g);
 #else
-        resonator_.set_f_q_uncached<stmlib::FREQUENCY_DIRTY>(f, 1.0f + q * f);
+        const float r = stmlib::PositiveReciprocal(resonance);
+        const float h = stmlib::PositiveReciprocal(1.0f + r * g + g * g);
 #endif
-        resonator_.Process<stmlib::FILTER_MODE_BAND_PASS,
-                           stmlib::FILTER_MODE_LOW_PASS>(
-            (pulse - retrig_pulse_ * 0.2f) * scale,
-            &resonator_out,
-            &lp_out_);
+        // Svf::Process<FILTER_MODE_BAND_PASS, FILTER_MODE_LOW_PASS>
+        const float in = (pulse - retrig_pulse * 0.2f) * scale;
+        float hp, bp, lp;
+        hp = (in - r * s1 - g * s1 - s2) * h;
+        bp = g * hp + s1;
+        s1 = g * hp + bp;
+        lp = g * bp + s2;
+        s2 = g * bp + lp;
+        resonator_out = bp;
+        lp_out = lp;
       }
       
-      ONE_POLE(tone_lp_, pulse * exciter_leak + resonator_out, tone_f);
+      ONE_POLE(tone_lp, pulse * exciter_leak + resonator_out, tone_f);
       
-      *out++ = tone_lp_;
+      *out++ = tone_lp;
+    };
+    while (size && (pulse_remaining_samples || fm_pulse_remaining_samples)) {
+      render_sample(false);
+      --size;
     }
+    while (size--) {
+      render_sample(true);
+    }
+    pulse_remaining_samples_ = pulse_remaining_samples;
+    fm_pulse_remaining_samples_ = fm_pulse_remaining_samples;
+    pulse_ = pulse_state;
+    pulse_lp_ = pulse_lp;
+    fm_pulse_lp_ = fm_pulse_lp;
+    retrig_pulse_ = retrig_pulse;
+    lp_out_ = lp_out;
+    tone_lp_ = tone_lp;
+    res_state_1_ = s1;
+    res_state_2_ = s2;
   }
 
  private:
@@ -274,7 +323,9 @@ class AnalogBassDrum {
   bool coefficient_cache_valid_;
 #endif
   
-  stmlib::Svf resonator_;
+  // Resonator (Svf) state; its coefficients are recomputed every sample.
+  float res_state_1_;
+  float res_state_2_;
   
   // Replace the resonator in "free running" (sustain) mode.
   SineOscillator oscillator_;
