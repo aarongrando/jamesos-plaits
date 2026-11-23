@@ -75,12 +75,17 @@ void PhaseDistortionEngine::Render(
       f0, modulator_f, pw, amount, free_running, 2 * size);
   
   for (size_t i = 0; i < size; ++i) {
-    // Naive 0.5x downsampling.
-    out[i] = 0.5f * Sine(*synced++ + 0.25f);
-    out[i] += 0.5f * Sine(*synced++ + 0.25f);
+    // Naive 0.5x downsampling. The partial sums stay in locals: out/aux may
+    // alias the scratch buffer as far as the compiler knows.
+    // 0.5f * a + 0.5f * b == 0.5f * (a + b) exactly: the scaling is a power
+    // of two and the table values are far from the subnormal range.
+    const float b0 = Sine(*synced++ + 0.25f);
+    const float b1 = Sine(*synced++ + 0.25f);
+    out[i] = 0.5f * (b0 + b1);
     
-    aux[i] = 0.5f * Sine(*free_running++ + 0.25f);
-    aux[i] += 0.5f * Sine(*free_running++ + 0.25f);
+    const float a0 = Sine(*free_running++ + 0.25f);
+    const float a1 = Sine(*free_running++ + 0.25f);
+    aux[i] = 0.5f * (a0 + a1);
   }
 }
 

@@ -40,6 +40,8 @@
 
 namespace plaits {
 
+class SyntheticBassDrum;
+
 class SyntheticBassDrumClick {
  public:
   SyntheticBassDrumClick() { }
@@ -48,8 +50,25 @@ class SyntheticBassDrumClick {
   void Init() {
     lp_ = 0.0f;
     hp_ = 0.0f;
+    state_1_ = 0.0f;
+    state_2_ = 0.0f;
     filter_.Init();
     filter_.set_f_q<stmlib::FREQUENCY_FAST>(5000.0f / kSampleRate, 2.0f);
+  }
+
+  // Svf low-pass step with the coefficients of filter_ and the state kept
+  // here (same arithmetic as stmlib::Svf::Process<FILTER_MODE_LOW_PASS>).
+  inline float FilterLowPass(float in) {
+    const float g = filter_.g();
+    const float r = filter_.r();
+    const float h = filter_.h();
+    float hp, bp, lp;
+    hp = (in - r * state_1_ - g * state_1_ - state_2_) * h;
+    bp = g * hp + state_1_;
+    state_1_ = g * hp + bp;
+    lp = g * bp + state_2_;
+    state_2_ = g * bp + lp;
+    return lp;
   }
 
 #if BR_PLAITS_KIT_KICK_SYNTH_RATE2
@@ -65,20 +84,23 @@ class SyntheticBassDrumClick {
   float Process(float in) {
     SLOPE(lp_, in, 0.5f, 0.1f);
     ONE_POLE(hp_, lp_, 0.04f);
-    return filter_.Process<stmlib::FILTER_MODE_LOW_PASS>(lp_ - hp_);
+    return FilterLowPass(lp_ - hp_);
   }
 
 #if BR_PLAITS_KIT_KICK_SYNTH_RATE2
   float ProcessRate2(float in) {
     SLOPE(lp_, in, 0.75f, 0.19f);
     ONE_POLE(hp_, lp_, 0.0784f);
-    return filter_.Process<stmlib::FILTER_MODE_LOW_PASS>(lp_ - hp_);
+    return FilterLowPass(lp_ - hp_);
   }
 #endif
   
  private:
+  friend class SyntheticBassDrum;
   float lp_;
   float hp_;
+  float state_1_;
+  float state_2_;
   stmlib::Svf filter_;
   
   DISALLOW_COPY_AND_ASSIGN(SyntheticBassDrumClick);
@@ -115,6 +137,7 @@ class SyntheticBassDrumAttackNoise {
 #endif
   
  private:
+  friend class SyntheticBassDrum;
   float lp_;
   float hp_;
   
@@ -334,9 +357,28 @@ class SyntheticBassDrum {
 #endif
 
 #if BR_PLAITS_KIT_KICK_SYNTH_RATE2 && BR_PLAITS_KIT_KICK_SHARED_KERNEL
+  // rate2 is a template parameter so the per-sample loop carries no
+  // run-time rate tests; RenderShared dispatches.
   template <bool local_random>
   void RenderShared(
       bool rate2,
+      bool sustain, bool trigger, float accent, float f0, float tone,
+      float decay, float dirtiness, float fm_envelope_amount,
+      float fm_envelope_decay, float* out, size_t size,
+      uint32_t* local_random_state) {
+    if (rate2) {
+      RenderSharedImpl<local_random, true>(sustain, trigger, accent, f0, tone,
+          decay, dirtiness, fm_envelope_amount, fm_envelope_decay, out, size,
+          local_random_state);
+    } else {
+      RenderSharedImpl<local_random, false>(sustain, trigger, accent, f0, tone,
+          decay, dirtiness, fm_envelope_amount, fm_envelope_decay, out, size,
+          local_random_state);
+    }
+  }
+
+  template <bool local_random, bool rate2>
+  void RenderSharedImpl(
       bool sustain,
       bool trigger,
       float accent,
@@ -495,88 +537,163 @@ class SyntheticBassDrum {
         static_cast<float>(updates);
     if (rate2) click_.SetRate2(); else click_.SetFullRate();
 
+    // All per-sample state lives in locals and is written back below. The
+    // arithmetic and its order are those of the member version.
     float previous_output = rate2_previous_output_;
-    for (size_t i = 0; i < updates; ++i) {
+    float phase = phase_;
+    float phase_noise = phase_noise_;
+    float fm_state = fm_;
+    float fm_lp = fm_lp_;
+    float body_env = body_env_;
+    float body_env_lp = body_env_lp_;
+    float transient_env = transient_env_;
+    float transient_env_lp = transient_env_lp_;
+    float tone_lp = tone_lp_;
+    int body_pulse_width = body_env_pulse_width_;
+    int fm_pulse_width = fm_pulse_width_;
+    uint32_t rng = local_random ? *local_random_state : 0u;
+    float click_lp = click_.lp_;
+    float click_hp = click_.hp_;
+    float click_s1 = click_.state_1_;
+    float click_s2 = click_.state_2_;
+    const float click_g = click_.filter_.g();
+    const float click_r = click_.filter_.r();
+    const float click_h = click_.filter_.h();
+    float noise_lp = noise_.lp_;
+    float noise_hp = noise_.hp_;
+
+    auto render_update = [&](bool tail) __attribute__((always_inline)) {
       if (rate2) {
-        const float random_a = KitRandomFloat<local_random>(local_random_state);
-        const float random_b = KitRandomFloat<local_random>(local_random_state);
+        const float random_a = KitRandomFloat<local_random>(&rng);
+        const float random_b = KitRandomFloat<local_random>(&rng);
         const float phase_noise_input = 0.5f * (random_a + random_b) - 0.5f;
-        ONE_POLE(phase_noise_, phase_noise_input, 0.003996f);
+        ONE_POLE(phase_noise, phase_noise_input, 0.003996f);
       } else {
-        ONE_POLE(phase_noise_,
-            KitRandomFloat<local_random>(local_random_state) - 0.5f, 0.002f);
+        ONE_POLE(phase_noise,
+            KitRandomFloat<local_random>(&rng) - 0.5f, 0.002f);
       }
 
       float mix = 0.0f;
       if (rate2) f0_value += f0_increment;
       if (sustain) {
         if (!rate2) f0_value += f0_increment;
-        phase_ += f0_value;
-        if (phase_ >= 1.0f) {
-          phase_ -= 1.0f;
+        phase += f0_value;
+        if (phase >= 1.0f) {
+          phase -= 1.0f;
         }
-        const float body = DistortedSine(phase_, phase_noise_, dirtiness);
+        const float body = DistortedSine(phase, phase_noise, dirtiness);
         gain_value += gain_increment;
         mix -= TransistorVCA(body, gain_value);
       } else {
-        float phase_midpoint = phase_;
-        if (fm_pulse_width_) {
+        float phase_midpoint = phase;
+        if (!tail && fm_pulse_width) {
           if (rate2) {
-            fm_pulse_width_ = fm_pulse_width_ > 2
-                ? fm_pulse_width_ - 2 : 0;
+            fm_pulse_width = fm_pulse_width > 2 ? fm_pulse_width - 2 : 0;
           } else {
-            --fm_pulse_width_;
+            --fm_pulse_width;
           }
-          phase_ = phase_midpoint = 0.25f;
+          phase = phase_midpoint = 0.25f;
         } else {
           if (!rate2) f0_value += f0_increment;
-          fm_ *= rate2 ? fm_decay_rate2 : fm_decay;
-          const float fm = 1.0f + fm_envelope_amount * 3.5f * fm_lp_;
+          fm_state *= rate2 ? fm_decay_rate2 : fm_decay;
+          const float fm = 1.0f + fm_envelope_amount * 3.5f * fm_lp;
           const float step = std::min(f0_value * fm, rate2 ? 1.0f : 0.5f);
           phase_midpoint += rate2 ? 0.5f * step : step;
           if (phase_midpoint >= 1.0f) phase_midpoint -= 1.0f;
-          phase_ += step;
-          if (phase_ >= 1.0f) phase_ -= 1.0f;
+          phase += step;
+          if (phase >= 1.0f) phase -= 1.0f;
         }
 
-        if (body_env_pulse_width_) {
+        if (!tail && body_pulse_width) {
           if (rate2) {
-            body_env_pulse_width_ = body_env_pulse_width_ > 2
-                ? body_env_pulse_width_ - 2 : 0;
+            body_pulse_width = body_pulse_width > 2 ? body_pulse_width - 2 : 0;
           } else {
-            --body_env_pulse_width_;
+            --body_pulse_width;
           }
         } else {
-          body_env_ *= rate2 ? body_env_decay_rate2 : body_env_decay;
-          transient_env_ *= rate2 ? transient_env_decay_rate2 : transient_env_decay;
+          body_env *= rate2 ? body_env_decay_rate2 : body_env_decay;
+          transient_env *= rate2 ? transient_env_decay_rate2 : transient_env_decay;
         }
 
         const float envelope_lp_f = rate2 ? 0.19f : 0.1f;
-        ONE_POLE(body_env_lp_, body_env_, envelope_lp_f);
-        ONE_POLE(transient_env_lp_, transient_env_, envelope_lp_f);
-        ONE_POLE(fm_lp_, fm_, envelope_lp_f);
+        ONE_POLE(body_env_lp, body_env, envelope_lp_f);
+        ONE_POLE(transient_env_lp, transient_env, envelope_lp_f);
+        ONE_POLE(fm_lp, fm_state, envelope_lp_f);
 
-        const float body = DistortedSine(
-            phase_midpoint, phase_noise_, dirtiness);
-        const float transient = rate2
-            ? click_.ProcessRate2(body_env_pulse_width_ ? 0.0f : 1.0f) +
-                noise_.RenderRate2<local_random>(local_random_state)
-            : click_.Process(body_env_pulse_width_ ? 0.0f : 1.0f) +
-                noise_.Render<local_random>(local_random_state);
-        mix -= TransistorVCA(body, body_env_lp_);
-        mix -= transient * transient_env_lp_ * transient_level;
+        const float body = DistortedSine(phase_midpoint, phase_noise, dirtiness);
+        const float click_in = (!tail && body_pulse_width) ? 0.0f : 1.0f;
+        float click_out;
+        float noise_out;
+        if (rate2) {
+          SLOPE(click_lp, click_in, 0.75f, 0.19f);
+          ONE_POLE(click_hp, click_lp, 0.0784f);
+        } else {
+          SLOPE(click_lp, click_in, 0.5f, 0.1f);
+          ONE_POLE(click_hp, click_lp, 0.04f);
+        }
+        {
+          const float in = click_lp - click_hp;
+          float hp, bp, lp;
+          hp = (in - click_r * click_s1 - click_g * click_s1 - click_s2) * click_h;
+          bp = click_g * hp + click_s1;
+          click_s1 = click_g * hp + bp;
+          lp = click_g * bp + click_s2;
+          click_s2 = click_g * bp + lp;
+          click_out = lp;
+        }
+        if (rate2) {
+          const float sample = 0.5f * (
+              KitRandomFloat<local_random>(&rng) +
+              KitRandomFloat<local_random>(&rng));
+          ONE_POLE(noise_lp, sample, 0.0975f);
+          ONE_POLE(noise_hp, noise_lp, 0.009975f);
+        } else {
+          const float sample = KitRandomFloat<local_random>(&rng);
+          ONE_POLE(noise_lp, sample, 0.05f);
+          ONE_POLE(noise_hp, noise_lp, 0.005f);
+        }
+        noise_out = noise_lp - noise_hp;
+        const float transient = click_out + noise_out;
+        mix -= TransistorVCA(body, body_env_lp);
+        mix -= transient * transient_env_lp * transient_level;
       }
 
-      ONE_POLE(tone_lp_, mix, rate2 ? tone_f_rate2 : tone_f);
+      ONE_POLE(tone_lp, mix, rate2 ? tone_f_rate2 : tone_f);
       if (rate2) {
-        const float current_output = tone_lp_;
+        const float current_output = tone_lp;
         *out++ = previous_output + 0.25f * (current_output - previous_output);
         *out++ = previous_output + 0.75f * (current_output - previous_output);
         previous_output = current_output;
       } else {
-        *out++ = tone_lp_;
+        *out++ = tone_lp;
       }
+    };
+    size_t i = 0;
+    // Trigger pulses (about 1 ms) first, then the pulse-free tail.
+    for (; i < updates && (fm_pulse_width || body_pulse_width); ++i) {
+      render_update(false);
     }
+    for (; i < updates; ++i) {
+      render_update(true);
+    }
+    phase_ = phase;
+    phase_noise_ = phase_noise;
+    fm_ = fm_state;
+    fm_lp_ = fm_lp;
+    body_env_ = body_env;
+    body_env_lp_ = body_env_lp;
+    transient_env_ = transient_env;
+    transient_env_lp_ = transient_env_lp;
+    tone_lp_ = tone_lp;
+    body_env_pulse_width_ = body_pulse_width;
+    fm_pulse_width_ = fm_pulse_width;
+    if (local_random) *local_random_state = rng;
+    click_.lp_ = click_lp;
+    click_.hp_ = click_hp;
+    click_.state_1_ = click_s1;
+    click_.state_2_ = click_s2;
+    noise_.lp_ = noise_lp;
+    noise_.hp_ = noise_hp;
     sustain_gain_ = gain_value;
     f0_ = rate2 ? f0 : f0_value;
     rate2_previous_output_ = rate2 ? previous_output : rate2_previous_output_;

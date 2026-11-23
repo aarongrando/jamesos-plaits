@@ -72,6 +72,11 @@
 #error "FM1_PARTICLE_FAST_BANDPASS must be 0 or 1"
 #endif
 
+#if !FM1_PARTICLE_FAST_BANDPASS || !FM1_PLAITS_PARTICLE_LOCAL_RNG || \
+    !FM1_PARTICLE_FAST_RANDOM_GATE || !FM1_PARTICLE_SHARED_GATE
+#error "Particle block-local state requires the fast band-pass, local RNG and shared gate paths"
+#endif
+
 namespace plaits {
 
 #if FM1_PARTICLE_FAST_RANDOM_FLOAT
@@ -203,6 +208,7 @@ class Particle {
   inline void Init() {
     pre_gain_ = 0.0f;
     filter_.Init();
+    state_1_ = state_2_ = 0.0f;
   }
   
   inline void Render(
@@ -273,28 +279,50 @@ class Particle {
     float bp_r_plus_g = filter_.r() + filter_.g();
     float bp_two_g = 2.0f * filter_.g();
 #endif
-#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_SHARED_GATE && \
-    FM1_PLAITS_PARTICLE_LOCAL_RNG && FM1_PARTICLE_FAST_BANDPASS && \
-    FM1_PARTICLE_SKIP_SILENT && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
-    // Consume samples before the first impulse in their original RNG order.
-    // Even a silent final frame must draw the next word.
-    if (!force_first_event && !density_always_triggers) {
-      const size_t frames = size;
-      if (pre_gain_ != 0.0f) {
-        size = RenderTailUntilEvent(out, size, bp_r_plus_g, bp_two_g, random_gate,
-                                    local_random_state, &random_word);
-      } else {
-        while (size && random_word > density_threshold) {
-          random_word = ParticleRandomWord(local_random_state) | density_gate_disable;
-          --size;
+    // Block-local copies: the filter integrators, pre-gain, filter divisor and
+    // random state stay in registers for the sample loop. Writing them
+    // through members would be reloaded and stored every sample because the
+    // output pointers may alias them.
+    float state_1 = state_1_;
+    float state_2 = state_2_;
+    float pre_gain = pre_gain_;
+    float filter_h = filter_.h();
+    uint32_t rng = *local_random_state;
+    while (size) {
+#if FM1_PARTICLE_SKIP_SILENT && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
+      // Samples without an impulse, in their original RNG order: run them in
+      // a tight loop that needs no event bookkeeping. Even a silent final
+      // frame must draw the next word.
+      if (!force_first_event && !density_always_triggers &&
+          random_word > density_threshold) {
+        *local_random_state = rng;
+        state_1_ = state_1;
+        state_2_ = state_2;
+        const size_t frames = size;
+        if (pre_gain != 0.0f) {
+          size = RenderTailUntilEvent(out, size, bp_r_plus_g, bp_two_g,
+                                      random_gate, local_random_state,
+                                      &random_word);
+        } else {
+          rng = *local_random_state;
+          while (size && random_word > density_threshold) {
+            random_word = ParticleRandomWord(&rng) | density_gate_disable;
+            --size;
+          }
+          *local_random_state = rng;
+        }
+        const size_t quiet = frames - size;
+        out += quiet;
+        aux += quiet;
+        rng = *local_random_state;
+        state_1 = state_1_;
+        state_2 = state_2_;
+        if (!size) {
+          break;
         }
       }
-      const size_t quiet = frames - size;
-      out += quiet;
-      aux += quiet;
-    }
 #endif
-    while (size--) {
+      --size;
       float s = 0.0f;
 #if FM1_PARTICLE_FAST_RANDOM_GATE
       const bool event = force_first_event || density_always_triggers ||
@@ -308,7 +336,7 @@ class Particle {
         s = u * gain;
         if (can_radomize_frequency) {
 #if FM1_PLAITS_PARTICLE_LOCAL_RNG
-          const float u = 2.0f * ParticleRandomFloat(local_random_state) - 1.0f;
+          const float u = 2.0f * ParticleRandomFloat(&rng) - 1.0f;
 #else
           const float u = 2.0f * ParticleRandomFloat() - 1.0f;
 #endif
@@ -319,12 +347,13 @@ class Particle {
             *density_sqrt_cache = stmlib::Sqrt(density);
             *density_sqrt_ready = true;
           }
-          pre_gain_ = ParticleInverseSqrtGain(
+          pre_gain = ParticleInverseSqrtGain(
               q * f * *density_sqrt_cache);
           filter_.set_f_q<stmlib::FREQUENCY_DIRTY>(f, q);
 #if FM1_PARTICLE_FAST_BANDPASS
           bp_r_plus_g = filter_.r() + filter_.g();
           bp_two_g = 2.0f * filter_.g();
+          filter_h = filter_.h();
 #endif
           // Keep the cutoff constant for this whole block.
           can_radomize_frequency = false;
@@ -332,13 +361,9 @@ class Particle {
       }
       *aux++ += s;
 #if FM1_PARTICLE_SKIP_SILENT
-      if (pre_gain_ != 0.0f) {
-#if FM1_PARTICLE_FAST_BANDPASS
-        *out += filter_.ProcessBandPassReduced(
-            pre_gain_ * s, bp_r_plus_g, bp_two_g);
-#else
-        *out += filter_.Process<stmlib::FILTER_MODE_BAND_PASS>(pre_gain_ * s);
-#endif
+      if (pre_gain != 0.0f) {
+        *out += BandPassReduced(pre_gain * s, bp_r_plus_g, bp_two_g, filter_h,
+                                &state_1, &state_2);
       }
       ++out;
 #else
@@ -352,7 +377,7 @@ class Particle {
 #if FM1_PARTICLE_FAST_RANDOM_GATE
       force_first_event = false;
 #if FM1_PLAITS_PARTICLE_LOCAL_RNG
-      random_word = ParticleRandomWord(local_random_state);
+      random_word = ParticleRandomWord(&rng);
 #else
       random_word = stmlib::Random::GetWord();
 #endif
@@ -367,12 +392,18 @@ class Particle {
 #endif
 #endif
     }
+    *local_random_state = rng;
+    pre_gain_ = pre_gain;
 #if STMLIB_FLUSH_TINY_FILTER_STATES
-    filter_.FlushTinyState();
+    if (__builtin_fabsf(state_1) < 1.0e-20f) state_1 = 0.0f;
+    if (__builtin_fabsf(state_2) < 1.0e-20f) state_2 = 0.0f;
 #endif
+    state_1_ = state_1;
+    state_2_ = state_2;
 #if FM1_PARTICLE_SKIP_SILENT
-    if (pre_gain_ != 0.0f && filter_.IsTinyState()) {
-      filter_.Reset();
+    if (pre_gain_ != 0.0f && __builtin_fabsf(state_1_) < 1.0e-20f &&
+        __builtin_fabsf(state_2_) < 1.0e-20f) {
+      state_1_ = state_2_ = 0.0f;
       pre_gain_ = 0.0f;
     }
 #endif
@@ -392,19 +423,42 @@ class Particle {
     const float zero_input = silence;
     uint32_t word = *next_word;
     uint32_t state = *rng;
+    float state_1 = state_1_;
+    float state_2 = state_2_;
+    const float filter_h = filter_.h();
     while (size && word > gate.threshold) {
-      *out++ += filter_.ProcessBandPassReduced(zero_input, r_plus_g, two_g);
+      *out++ += BandPassReduced(zero_input, r_plus_g, two_g, filter_h,
+                                &state_1, &state_2);
       word = ParticleRandomWord(&state) | gate.disable;
       --size;
     }
     *rng = state;
+    state_1_ = state_1;
+    state_2_ = state_2;
     *next_word = word;
     return size;
   }
 #endif
 
+  // Svf::ProcessBandPassReduced on caller-held integrator states.
+  static inline float BandPassReduced(
+      float in, float r_plus_g, float two_g, float h,
+      float* state_1_io, float* state_2_io) {
+    const float state_1 = *state_1_io;
+    const float state_2 = *state_2_io;
+    const float hp = (in - r_plus_g * state_1 - state_2) * h;
+    const float twice_ghp = two_g * hp;
+    const float bp = 0.5f * twice_ghp + state_1;
+    *state_1_io = state_1 + twice_ghp;
+    *state_2_io = state_2 + two_g * bp;
+    return bp;
+  }
+
   float pre_gain_;
+  // Coefficients only; the integrator states are state_1_ and state_2_.
   stmlib::Svf filter_;
+  float state_1_;
+  float state_2_;
   
   DISALLOW_COPY_AND_ASSIGN(Particle);
 };

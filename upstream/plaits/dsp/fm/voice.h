@@ -49,6 +49,8 @@ namespace fm {
 template<int num_operators>
 class Voice {
  public:
+  static constexpr float kLegacySampleRate = 44100.0f;
+
   Voice() { }
   ~Voice() { }
   
@@ -72,8 +74,7 @@ class Voice {
     one_hz_ = 1.0f / sample_rate;
     a0_ = 55.0f / sample_rate;
 
-    const float native_sr = 44100.0f;  // Legacy sample rate.
-    const float envelope_scale = native_sr * one_hz_;
+    const float envelope_scale = kLegacySampleRate * one_hz_;
 
     for (int i = 0; i < num_operators; ++i) {
       operator_[i].Reset();
@@ -107,12 +108,14 @@ class Voice {
     
     pitch_envelope_.Set(
         patch_->pitch_envelope.rate,
-        patch_->pitch_envelope.level);
+        patch_->pitch_envelope.level,
+        kLegacySampleRate * one_hz_);
     for (int i = 0; i < num_operators; ++i) {
       const Patch::Operator& op = patch_->op[i];
 
       int level = OperatorLevel(op.level);
-      operator_envelope_[i].Set(op.envelope.rate, op.envelope.level, level);
+      operator_envelope_[i].Set(op.envelope.rate, op.envelope.level, level,
+          kLegacySampleRate * one_hz_);
     
       // The level increase caused by keyboard scaling plus velocity
       // scaling should not exceed this number - otherwise it would be

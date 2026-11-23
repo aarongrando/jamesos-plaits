@@ -79,12 +79,43 @@ void VariableShapeOscillator::Render<false, false, false>(
     size_t size);
 #endif
 
+/* stmlib::PositiveReciprocal with forced inlining: the filter coefficient
+ * setup below runs in the relocated render, which cannot call the XIP copy. */
+static __attribute__((always_inline)) inline float VcfReciprocal(float x) {
+#if STMLIB_FAST_POSITIVE_RECIPROCAL
+  uint32_t input_bits;
+  __builtin_memcpy(&input_bits, &x, sizeof(input_bits));
+  if (input_bits >= 0x33800000u && input_bits <= 0x4b800000u) {
+    uint32_t reciprocal_bits = 0x7ef311c3u - input_bits;
+    float reciprocal;
+    __builtin_memcpy(&reciprocal, &reciprocal_bits, sizeof(reciprocal));
+    reciprocal *= 2.0f - x * reciprocal;
+#if STMLIB_FAST_POSITIVE_RECIPROCAL_NEWTON_STEPS == 2
+    reciprocal *= 2.0f - x * reciprocal;
+#endif
+    return reciprocal;
+  }
+#endif
+  return 1.0f / x;
+}
+
+/* stmlib::SoftClip without branches. SoftLimit(+-3) is exactly +-1 in float
+ * (3 * 36 and 27 + 9 * 9 are both 108), so clamping the argument first gives
+ * the same values as the two range tests. */
+static __attribute__((always_inline)) inline float VcfSoftClip(float x) {
+  x = __builtin_fminf(__builtin_fmaxf(x, -3.0f), 3.0f);
+  return x * (27.0f + x * x) / (27.0f + 9.0f * x * x);
+}
+
 PLAITS_COLD_INIT_ATTR void VirtualAnalogVCFEngine::Init(BufferAllocator* allocator) {
   oscillator_.Init();
   sub_oscillator_.Init();
   
-  svf_[0].Init();
-  svf_[1].Init();
+  // Coefficients are always prepared on the first frame of a block.
+  for (int i = 0; i < 2; ++i) {
+    stage_[i].g = stage_[i].r = stage_[i].h = 0.0f;
+    stage_[i].state_1 = stage_[i].state_2 = 0.0f;
+  }
   
   previous_sub_gain_ = 0.0f;
   previous_cutoff_ = 0.0f;
@@ -170,29 +201,53 @@ void VirtualAnalogVCFEngine::Render(
       cutoff_modulation.subsample(1.0f) == previous_cutoff_ &&
       q_modulation.subsample(1.0f) == previous_q_;
   const size_t coefficient_frames = held_filter ? 1 : size;
+
+  // Filter coefficients and states live in locals for the block.
+  float g0 = stage_[0].g, r0 = stage_[0].r, h0 = stage_[0].h;
+  float g1 = stage_[1].g, r1 = stage_[1].r, h1 = stage_[1].h;
+  float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
+  float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
+
   for (size_t i = 0; i < size; ++i) {
     if (i < coefficient_frames) {
       const float cutoff = FM1_VCF_MIN(cutoff_modulation.Next(), 0.25f);
       const float q = q_modulation.Next();
-      svf_[0].set_f_q<FREQUENCY_FAST>(cutoff, 0.5f + q);
-      svf_[1].set_f_q<FREQUENCY_FAST>(cutoff, 0.5f + 0.025f * q);
+      g0 = OnePole::tan<FREQUENCY_FAST>(cutoff);
+      r0 = VcfReciprocal(0.5f + q);
+      h0 = VcfReciprocal(1.0f + r0 * g0 + g0 * g0);
+      g1 = g0;
+      r1 = VcfReciprocal(0.5f + 0.025f * q);
+      h1 = VcfReciprocal(1.0f + r1 * g1 + g1 * g1);
     }
     const float stage2_gain = stage2_gain_modulation.Next();
     const float gain = gain_modulation.Next();
-    const float input = SoftClip(
+    const float input = VcfSoftClip(
         (out[i] + aux[i] * sub_gain_modulation.Next()) * gain);
-    
-    float lp, hp;
-    svf_[0].Process<FILTER_MODE_LOW_PASS, FILTER_MODE_HIGH_PASS>(
-        input, &lp, &hp);
 
-    lp = SoftClip(lp * gain);
-    lp += stage2_gain * \
-        (SoftClip(svf_[1].Process<FILTER_MODE_LOW_PASS>(lp)) - lp);
-    
+    float lp, hp, bp;
+    hp = (input - r0 * s0_1 - g0 * s0_1 - s0_2) * h0;
+    bp = g0 * hp + s0_1;
+    s0_1 = g0 * hp + bp;
+    lp = g0 * bp + s0_2;
+    s0_2 = g0 * bp + lp;
+
+    lp = VcfSoftClip(lp * gain);
+    float hp1, bp1, lp1;
+    hp1 = (lp - r1 * s1_1 - g1 * s1_1 - s1_2) * h1;
+    bp1 = g1 * hp1 + s1_1;
+    s1_1 = g1 * hp1 + bp1;
+    lp1 = g1 * bp1 + s1_2;
+    s1_2 = g1 * bp1 + lp1;
+    lp += stage2_gain * (VcfSoftClip(lp1) - lp);
+
     out[i] = lp;
-    aux[i] = SoftClip(hp * gain);
+    aux[i] = VcfSoftClip(hp * gain);
   }
+
+  stage_[0].g = g0; stage_[0].r = r0; stage_[0].h = h0;
+  stage_[1].g = g1; stage_[1].r = r1; stage_[1].h = h1;
+  stage_[0].state_1 = s0_1; stage_[0].state_2 = s0_2;
+  stage_[1].state_1 = s1_1; stage_[1].state_2 = s1_2;
 }
 
 #undef FM1_VCF_MIN

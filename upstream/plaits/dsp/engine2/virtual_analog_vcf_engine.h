@@ -52,7 +52,14 @@ class VirtualAnalogVCFEngine : public Engine {
       bool* already_enveloped);
   
  private:
-  stmlib::Svf svf_[2];
+  // Two state variable filter stages (the arithmetic of stmlib::Svf with
+  // FREQUENCY_FAST coefficients), kept as plain data so the render loop can hold
+  // coefficients and integrator states in registers.
+  struct Stage {
+    float g, r, h;
+    float state_1, state_2;
+  };
+  Stage stage_[2];
   VariableShapeOscillator oscillator_;
   VariableShapeOscillator sub_oscillator_;
   

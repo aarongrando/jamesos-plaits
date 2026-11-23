@@ -56,6 +56,14 @@
 #error "FM1_MODAL_STREAMED_INPUT_HISTORY must be 0 or 1"
 #endif
 
+// Direct-form states below this magnitude are flushed on the cached path.
+// A mode this small contributes under 1e-10 of full scale to the output, far
+// below one 16-bit step, and flushed modes cost nothing while excitation is
+// silent.
+#ifndef FM1_MODAL_DIRECT_DEAD_STATE
+#define FM1_MODAL_DIRECT_DEAD_STATE 1.0e-12f
+#endif
+
 #ifndef FM1_MODAL_CUBIC_TAN_MAX_HZ
 #define FM1_MODAL_CUBIC_TAN_MAX_HZ 4000
 #endif
@@ -250,6 +258,15 @@ class ResonatorSvf {
     rate_state_valid_ = false;
     last_low_rate_ = false;
 #endif
+  }
+
+  // True when every integrator state is zero: with all-zero input the filter
+  // then outputs zeros and stays in this state (batch_size 1 callers only).
+  bool IsZeroTptState() const {
+    for (int i = 0; i < batch_size; ++i) {
+      if (state_1_[i] != 0.0f || state_2_[i] != 0.0f) return false;
+    }
+    return true;
   }
 
   template<stmlib::FilterMode mode, bool add>
@@ -1264,23 +1281,43 @@ class ResonatorSvf {
       float y1b = direct_y1_[i + 1];
       float y2b = direct_y2_[i + 1];
       if (silent_input) {
-#if defined(__clang__) && __clang_major__ >= 12
-#pragma clang fp reassociate(off)
-#endif
-        // All inputs and both lags are +0. Keep the rounded drive operand
-        // and the original subtraction and mix order, including signed zeros.
-        const float drive_a = b0a * input_x1_;
-        const float drive_b = b0b * input_x1_;
-        for (size_t j = 0; j < size; ++j) {
-          const float ya = drive_a - a1a * y1a - a2a * y2a;
-          if (add || i > 0) out[j] += gain_a * ya;
-          else out[j] = gain_a * ya;
-          const float yb = drive_b - a1b * y1b - a2b * y2b;
-          out[j] += gain_b * yb;
-          y2a = y1a;
-          y1a = ya;
-          y2b = y1b;
-          y1b = yb;
+        // Silent excitation: both modes decay freely, y = -a1*y1 - a2*y2. The
+        // zero drive term is dropped (it only ever contributed a signed zero).
+        if (y1a == 0.0f && y2a == 0.0f && y1b == 0.0f && y2b == 0.0f) {
+          // Both modes are dead: every contribution is zero.
+          if (!(add || i > 0)) {
+            for (size_t j = 0; j < size; ++j) out[j] = 0.0f;
+          }
+          continue;
+        }
+        const float na1a = -a1a, na2a = -a2a, na1b = -a1b, na2b = -a2b;
+        float* po = out;
+        float* const po_end = out + (size & ~static_cast<size_t>(1));
+        // Two samples per iteration: the delay line rotates without moves.
+        for (; po != po_end; po += 2) {
+          const float ya0 = na1a * y1a + na2a * y2a;
+          const float ya1 = na1a * ya0 + na2a * y1a;
+          const float yb0 = na1b * y1b + na2b * y2b;
+          const float yb1 = na1b * yb0 + na2b * y1b;
+          float o0 = (add || i > 0) ? po[0] + gain_a * ya0 : gain_a * ya0;
+          float o1 = (add || i > 0) ? po[1] + gain_a * ya1
+                                    : gain_a * ya1;
+          o0 += gain_b * yb0;
+          o1 += gain_b * yb1;
+          po[0] = o0;
+          po[1] = o1;
+          y2a = ya0; y1a = ya1;
+          y2b = yb0; y1b = yb1;
+        }
+        if (size & 1) {
+          float* const pl = po;
+          const float ya = na1a * y1a + na2a * y2a;
+          const float yb = na1b * y1b + na2b * y2b;
+          float o = (add || i > 0) ? pl[0] + gain_a * ya : gain_a * ya;
+          o += gain_b * yb;
+          pl[0] = o;
+          y2a = y1a; y1a = ya;
+          y2b = y1b; y1b = yb;
         }
       } else {
 #if FM1_MODAL_STREAMED_INPUT_HISTORY
@@ -1312,10 +1349,10 @@ class ResonatorSvf {
         }
       }
 #if STMLIB_FLUSH_TINY_FILTER_STATES
-      y1a = __builtin_fabsf(y1a) < 1.0e-20f ? 0.0f : y1a;
-      y2a = __builtin_fabsf(y2a) < 1.0e-20f ? 0.0f : y2a;
-      y1b = __builtin_fabsf(y1b) < 1.0e-20f ? 0.0f : y1b;
-      y2b = __builtin_fabsf(y2b) < 1.0e-20f ? 0.0f : y2b;
+      y1a = __builtin_fabsf(y1a) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y1a;
+      y2a = __builtin_fabsf(y2a) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y2a;
+      y1b = __builtin_fabsf(y1b) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y1b;
+      y2b = __builtin_fabsf(y2b) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y2b;
 #endif
       direct_y1_[i] = y1a;
       direct_y2_[i] = y2a;

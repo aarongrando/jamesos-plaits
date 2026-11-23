@@ -91,6 +91,52 @@ class DelayLine {
     return (((a * f) - b_neg) * f + c) * f + x0;
   }
 
+  // Raw access for render loops that keep the write pointer in a register.
+  // The same index arithmetic as Write()/Read()/ReadHermite()/Allpass().
+  inline T* line() const { return line_; }
+  inline size_t write_ptr() const { return write_ptr_; }
+  inline void set_write_ptr(size_t write_ptr) { write_ptr_ = write_ptr; }
+
+  static inline size_t Previous(size_t write_ptr) {
+    return (write_ptr - 1 + max_delay) % max_delay;
+  }
+
+  static inline const T ReadHermiteAt(
+      const T* line, size_t write_ptr, float delay) {
+    MAKE_INTEGRAL_FRACTIONAL(delay)
+    int32_t t = (write_ptr + delay_integral + max_delay);
+    const T xm1 = line[(t - 1) % max_delay];
+    const T x0 = line[(t) % max_delay];
+    const T x1 = line[(t + 1) % max_delay];
+    const T x2 = line[(t + 2) % max_delay];
+    const T c = (x1 - xm1) * 0.5f;
+    const T v = x0 - x1;
+    const T w = c + v;
+    const T a = w + v + (x2 - x0) * 0.5f;
+    const T b_neg = w + a;
+    const T f = delay_fractional;
+    return (((a * f) - b_neg) * f + c) * f + x0;
+  }
+
+  static inline const T ReadAt(
+      const T* line, size_t write_ptr, float delay) {
+    MAKE_INTEGRAL_FRACTIONAL(delay)
+    const T a = line[(write_ptr + delay_integral) % max_delay];
+    const T b = line[(write_ptr + delay_integral + 1) % max_delay];
+    return a + (b - a) * T(delay_fractional);
+  }
+
+  // Allpass with an external write pointer; advances it like Write().
+  static inline const T AllpassAt(
+      T* line, size_t& write_ptr, const T sample, size_t delay,
+      const T coefficient) {
+    T read = line[(write_ptr + delay) % max_delay];
+    T write = sample + coefficient * read;
+    line[write_ptr] = write;
+    write_ptr = (write_ptr - 1 + max_delay) % max_delay;
+    return -write * coefficient + read;
+  }
+
  private:
   size_t write_ptr_;
   T* line_;

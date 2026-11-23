@@ -41,63 +41,136 @@ class Diffuser {
   ~Diffuser() { }
   
   void Init(uint16_t* buffer) {
-    engine_.Init(buffer);
-    engine_.SetLFOFrequency(LFO_1, 0.3f / kSampleRate);
+    buffer_ = buffer;
+    write_ptr_ = 0;
+    lfo_.Init<stmlib::COSINE_OSCILLATOR_APPROXIMATE>(
+        (0.3f / kSampleRate) * 32.0f);
     lp_decay_ = 0.0f;
   }
   
   void Reset() {
-    engine_.Clear();
+    std::fill(&buffer_[0], &buffer_[kSize], 0);
+    write_ptr_ = 0;
   }
   
+  // The same arithmetic as the FxEngine program it replaces (reads, writes
+  // and interpolation in the same order), with the write pointer, the LFO and
+  // the low-pass state held in locals for the whole block: the float member
+  // state would otherwise be reloaded every sample because the output buffer
+  // may alias it.
   void Process(float amount, float rt, float* in_out, size_t size) {
-    typedef E::Reserve<126,
-      E::Reserve<180,
-      E::Reserve<269,
-      E::Reserve<444,
-      E::Reserve<1653,
-      E::Reserve<2010,
-      E::Reserve<3411> > > > > > > Memory;
-    E::DelayLine<Memory, 0> ap1;
-    E::DelayLine<Memory, 1> ap2;
-    E::DelayLine<Memory, 2> ap3;
-    E::DelayLine<Memory, 3> ap4;
-    E::DelayLine<Memory, 4> dapa;
-    E::DelayLine<Memory, 5> dapb;
-    E::DelayLine<Memory, 6> del;
-    E::Context c;
+    typedef DataType<FORMAT_12_BIT> D12;
+    // Delay line bases: each line starts after the previous one (+ 1).
+    enum {
+      kAp1Base = 0, kAp1Len = 126,
+      kAp2Base = kAp1Base + kAp1Len + 1, kAp2Len = 180,
+      kAp3Base = kAp2Base + kAp2Len + 1, kAp3Len = 269,
+      kAp4Base = kAp3Base + kAp3Len + 1, kAp4Len = 444,
+      kDapaBase = kAp4Base + kAp4Len + 1, kDapaLen = 1653,
+      kDapbBase = kDapaBase + kDapaLen + 1, kDapbLen = 2010,
+      kDelBase = kDapbBase + kDapbLen + 1, kDelLen = 3411
+    };
+    static_assert(kDelBase + kDelLen <= kSize, "diffuser memory full");
+    const int32_t mask = kSize - 1;
+    uint16_t* __restrict buf = buffer_;
     const float kap = 0.625f;
     const float klp = 0.75f;
     float lp = lp_decay_;
+    int32_t wp = write_ptr_;
+    float lfo_value = lfo_.value();
     while (size--) {
-      float wet;
-      engine_.Start(&c);
-      c.Read(*in_out);
-      c.Read(ap1 TAIL, kap);
-      c.WriteAllPass(ap1, -kap);
-      c.Read(ap2 TAIL, kap);
-      c.WriteAllPass(ap2, -kap);
-      c.Read(ap3 TAIL, kap);
-      c.WriteAllPass(ap3, -kap);
-      c.Interpolate(ap4, 400.0f, LFO_1, 43.0f, kap);
-      c.WriteAllPass(ap4, -kap);
-      c.Interpolate(del, 3070.0f, LFO_1, 340.0f, rt);
-      c.Lp(lp, klp);
-      c.Read(dapa TAIL, -kap);
-      c.WriteAllPass(dapa, kap);
-      c.Read(dapb TAIL, kap);
-      c.WriteAllPass(dapb, -kap);
-      c.Write(del, 2.0f);
-      c.Write(wet, 0.0f);
+      --wp;
+      if (wp < 0) {
+        wp += kSize;
+      }
+      if ((wp & 31) == 0) {
+        lfo_value = lfo_.Next();
+      }
+      float acc = 0.0f;
+      float prev = 0.0f;
+      float in = *in_out;
+      acc += in;
+
+      // ap1
+      float r = D12::Decompress(buf[(wp + kAp1Base + kAp1Len - 1) & mask]);
+      prev = r;
+      acc += r * kap;
+      buf[(wp + kAp1Base) & mask] = D12::Compress(acc);
+      acc *= -kap;
+      acc += prev;
+      // ap2
+      r = D12::Decompress(buf[(wp + kAp2Base + kAp2Len - 1) & mask]);
+      prev = r;
+      acc += r * kap;
+      buf[(wp + kAp2Base) & mask] = D12::Compress(acc);
+      acc *= -kap;
+      acc += prev;
+      // ap3
+      r = D12::Decompress(buf[(wp + kAp3Base + kAp3Len - 1) & mask]);
+      prev = r;
+      acc += r * kap;
+      buf[(wp + kAp3Base) & mask] = D12::Compress(acc);
+      acc *= -kap;
+      acc += prev;
+      // ap4, modulated read
+      {
+        float offset = 400.0f;
+        offset += 43.0f * lfo_value;
+        MAKE_INTEGRAL_FRACTIONAL(offset);
+        float a = D12::Decompress(buf[(wp + offset_integral + kAp4Base) & mask]);
+        float b = D12::Decompress(
+            buf[(wp + offset_integral + kAp4Base + 1) & mask]);
+        float x = a + (b - a) * offset_fractional;
+        prev = x;
+        acc += x * kap;
+      }
+      buf[(wp + kAp4Base) & mask] = D12::Compress(acc);
+      acc *= -kap;
+      acc += prev;
+      // del, modulated read
+      {
+        float offset = 3070.0f;
+        offset += 340.0f * lfo_value;
+        MAKE_INTEGRAL_FRACTIONAL(offset);
+        float a = D12::Decompress(buf[(wp + offset_integral + kDelBase) & mask]);
+        float b = D12::Decompress(
+            buf[(wp + offset_integral + kDelBase + 1) & mask]);
+        float x = a + (b - a) * offset_fractional;
+        prev = x;
+        acc += x * rt;
+      }
+      lp += klp * (acc - lp);
+      acc = lp;
+      // dapa
+      r = D12::Decompress(buf[(wp + kDapaBase + kDapaLen - 1) & mask]);
+      prev = r;
+      acc += r * -kap;
+      buf[(wp + kDapaBase) & mask] = D12::Compress(acc);
+      acc *= kap;
+      acc += prev;
+      // dapb
+      r = D12::Decompress(buf[(wp + kDapbBase + kDapbLen - 1) & mask]);
+      prev = r;
+      acc += r * kap;
+      buf[(wp + kDapbBase) & mask] = D12::Compress(acc);
+      acc *= -kap;
+      acc += prev;
+      // del write, wet
+      buf[(wp + kDelBase) & mask] = D12::Compress(acc);
+      acc *= 2.0f;
+      const float wet = acc;
       *in_out += amount * (wet - *in_out);
       ++in_out;
     }
     lp_decay_ = lp;
+    write_ptr_ = wp;
   }
   
  private:
-  typedef FxEngine<8192, FORMAT_12_BIT> E;
-  E engine_;
+  enum { kSize = 8192 };
+  uint16_t* buffer_;
+  int32_t write_ptr_;
+  stmlib::CosineOscillator lfo_;
   float lp_decay_;
   
   DISALLOW_COPY_AND_ASSIGN(Diffuser);
