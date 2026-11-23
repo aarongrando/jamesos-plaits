@@ -37,6 +37,10 @@
 #include "plaits/dsp/fx/fx_engine.h"
 #include "plaits/resources.h"
 
+// Keeps the compiler from hoisting all the delay-line loads ahead of the
+// arithmetic that consumes them (which makes it spill); emits no instruction.
+#define ENSEMBLE_SEQUENCE() __asm__ volatile("" ::: "memory")
+
 namespace plaits {
 
 class Ensemble {
@@ -47,22 +51,28 @@ class Ensemble {
   ~Ensemble() { }
   
   void Init(E::T* buffer) {
-    engine_.Init(buffer);
+    buffer_ = buffer;
+    write_ptr_ = 0;
     phase_1_ = 0;
     phase_2_ = 0;
   }
   
   void Reset() {
-    engine_.Clear();
+    std::fill(&buffer_[0], &buffer_[kSize], 0);
+    write_ptr_ = 0;
   }
   
   void Process(float* left, float* right, size_t size) {
-    typedef E::Reserve<511, E::Reserve<511> > Memory;
-    E::DelayLine<Memory, 0> line_l;
-    E::DelayLine<Memory, 1> line_r;
-    E::Context c;
+    // Two 511-sample delay lines in one 1024-sample ring: left at base 0,
+    // right at base 512. Same arithmetic, in the same order, as the
+    // FxEngine/Context formulation (including the multiplications by 0.0f that
+    // fix the sign of zero), without the unused LFO stepping.
+    float* const buffer = buffer_;
+    uint32_t write_ptr = static_cast<uint32_t>(write_ptr_);
     
-    const float dry_amount = 1.0f - amount_ * 0.5f;
+    const float amount = amount_;
+    const float dry_amount = 1.0f - amount * 0.5f;
+    const float wet_gain = 0.33f * amount;
     const float a = depth_ * 160.0f;
     const float b = depth_ * 16.0f;
     while (size) {
@@ -76,9 +86,15 @@ class Ensemble {
       float slow_120 = SineRaw(phase_1_ + kOneThird);
       float slow_240 = SineRaw(phase_1_ + kTwoThirds);
       
-      float mod_1 = slow_0 * a + fast_0 * b;
-      float mod_2 = slow_120 * a + fast_120 * b;
-      float mod_3 = slow_240 * a + fast_240 * b;
+      const float offset_1 = (slow_0 * a + fast_0 * b) + 192;
+      const float offset_2 = (slow_120 * a + fast_120 * b) + 192;
+      const float offset_3 = (slow_240 * a + fast_240 * b) + 192;
+      const int32_t int_1 = static_cast<int32_t>(offset_1);
+      const int32_t int_2 = static_cast<int32_t>(offset_2);
+      const int32_t int_3 = static_cast<int32_t>(offset_3);
+      const float frac_1 = offset_1 - static_cast<float>(int_1);
+      const float frac_2 = offset_2 - static_cast<float>(int_2);
+      const float frac_3 = offset_3 - static_cast<float>(int_3);
     
       // SineRaw reads a single table cell. Hold the three offsets for exactly
       // as long as all six lookups select their current cells.
@@ -89,30 +105,42 @@ class Ensemble {
       phase_1_ += (run - 1) * kSlowStep;
       phase_2_ += (run - 1) * kFastStep;
       for (size_t i = 0; i < run; ++i) {
-        engine_.Start(&c);
-        float wet = 0.0f;
+        write_ptr = (write_ptr - 1) & kMask;
 
         // Sum L & R channel to send to chorus line.
-        c.Read(*left, 1.0f);
-        c.Write(line_l, 0.0f);
-        c.Read(*right, 1.0f);
-        c.Write(line_r, 0.0f);
+        buffer[write_ptr] = *left;
+        buffer[(write_ptr + 512) & kMask] = *right;
+        ENSEMBLE_SEQUENCE();
 
-        c.Interpolate(line_l, mod_1 + 192, 0.33f);
-        c.Interpolate(line_l, mod_2 + 192, 0.33f);
-        c.Interpolate(line_r, mod_3 + 192, 0.33f);
-        c.Write(wet, 0.0f);
-        *left = wet * amount_ + *left * dry_amount;
+        // One offset at a time, both lines: (p & mask) and ((p + 1) & mask) are
+        // shared and the right line is the left one XOR 512. The three taps of
+        // each output are summed first and scaled once. The barriers keep the
+        // compiler from issuing all twelve loads up front (which forces it to
+        // spill them); the inputs are read again at the end instead of being
+        // kept (or spilled) across the taps.
+        const uint32_t p1 = write_ptr + int_1;
+        const uint32_t a1 = p1 & kMask, b1 = (p1 + 1) & kMask;
+        float sum_l = Lerp(buffer[a1], buffer[b1], frac_1);
+        float sum_r = Lerp(buffer[a1 ^ 512], buffer[b1 ^ 512], frac_1);
+        ENSEMBLE_SEQUENCE();
+        const uint32_t p2 = write_ptr + int_2;
+        const uint32_t a2 = p2 & kMask, b2 = (p2 + 1) & kMask;
+        sum_l += Lerp(buffer[a2], buffer[b2], frac_2);
+        sum_r += Lerp(buffer[a2 ^ 512], buffer[b2 ^ 512], frac_2);
+        ENSEMBLE_SEQUENCE();
+        const uint32_t p3 = write_ptr + int_3;
+        const uint32_t a3 = p3 & kMask, b3 = (p3 + 1) & kMask;
+        sum_l += Lerp(buffer[a3 ^ 512], buffer[b3 ^ 512], frac_3);
+        sum_r += Lerp(buffer[a3], buffer[b3], frac_3);
+        ENSEMBLE_SEQUENCE();
 
-        c.Interpolate(line_r, mod_1 + 192, 0.33f);
-        c.Interpolate(line_r, mod_2 + 192, 0.33f);
-        c.Interpolate(line_l, mod_3 + 192, 0.33f);
-        c.Write(wet, 0.0f);
-        *right = wet * amount_ + *right * dry_amount;
+        *left = sum_l * wet_gain + *left * dry_amount;
+        *right = sum_r * wet_gain + *right * dry_amount;
         left++;
         right++;
       }
     }
+    write_ptr_ = static_cast<int32_t>(write_ptr);
   }
   
   inline void set_amount(float amount) {
@@ -142,7 +170,14 @@ class Ensemble {
     return (end - 1 - fraction) / step;
   }
 
-  E engine_;
+  enum { kSize = 1024, kMask = kSize - 1 };
+
+  static inline float Lerp(float a, float b, float fractional) {
+    return a + (b - a) * fractional;
+  }
+
+  float* buffer_;
+  int32_t write_ptr_;
   
   float amount_;
   float depth_;

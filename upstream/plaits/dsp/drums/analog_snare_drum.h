@@ -67,6 +67,10 @@ class AnalogSnareDrum {
       oscillator_[i].Init();
     }
     noise_filter_.Init();
+    for (int i = 0; i < kNumModes; ++i) {
+      resonator_state_1_[i] = resonator_state_2_[i] = 0.0f;
+    }
+    noise_state_1_ = noise_state_2_ = 0.0f;
   }
   
   void Render(
@@ -226,6 +230,108 @@ class AnalogSnareDrum {
         accent * decay,
         size);
     
+    if (!sustain) {
+      // Same per-sample arithmetic as the loop below, split into passes over a
+      // chunk so that each pass keeps its own filter's coefficients and two
+      // integrator states in registers: with everything in one loop the five
+      // resonators and the noise filter were reloaded and stored through
+      // members every sample. Terms are summed in resonator order, as before.
+#if FM1_PLAITS_RATE_TIME_CALIBRATION
+#if PLAITS_INTERNAL_SAMPLE_RATE == 32000
+      const float pulse_lp_coefficient = 0.85199170f;
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
+      const float pulse_lp_coefficient = 0.72019377f;
+#else
+      const float pulse_lp_coefficient = 0.79649657f;
+#endif
+#else
+      const float pulse_lp_coefficient = 0.75f;
+#endif
+      uint32_t random_state = local_random
+          ? *local_random_state : stmlib::Random::state();
+      float noise_envelope = noise_envelope_;
+      float noise_1 = noise_state_1_, noise_2 = noise_state_2_;
+      const float noise_g = noise_filter_.g(), noise_r = noise_filter_.r(),
+          noise_h = noise_filter_.h();
+      const float pulse_decay = 1.0f - 1.0f / kPulseDecayTime;
+      while (size) {
+        const size_t n = size < kMaxBlockSize ? size : kMaxBlockSize;
+        float pulse_buffer[kMaxBlockSize];
+        float lp_buffer[kMaxBlockSize];
+        float shell_buffer[kMaxBlockSize];
+        {
+          int remaining = pulse_remaining_samples_;
+          float pulse_state = pulse_;
+          float pulse_lp = pulse_lp_;
+          for (size_t k = 0; k < n; ++k) {
+            float pulse = 0.0f;
+            if (remaining) {
+              --remaining;
+              pulse = remaining ? pulse_height_ : pulse_height_ - 1.0f;
+              pulse_state = pulse;
+            } else {
+              pulse_state *= pulse_decay;
+              pulse = pulse_state;
+            }
+            pulse_lp += pulse_lp_coefficient * (pulse - pulse_lp);
+            pulse_buffer[k] = pulse;
+            lp_buffer[k] = pulse_lp;
+          }
+          pulse_remaining_samples_ = remaining;
+          pulse_ = pulse_state;
+          pulse_lp_ = pulse_lp;
+        }
+        for (int i = 0; i < kNumModes; ++i) {
+          float state_1 = resonator_state_1_[i];
+          float state_2 = resonator_state_2_[i];
+          const float g = resonator_[i].g();
+          const float r = resonator_[i].r();
+          const float h = resonator_[i].h();
+          const float mode_gain = gain[i];
+          for (size_t k = 0; k < n; ++k) {
+            const float pulse = pulse_buffer[k];
+            const float excitation = i == 0
+                ? (pulse - lp_buffer[k]) + 0.006f * pulse
+                : 0.026f * pulse;
+            const float hp = (excitation - r * state_1 - g * state_1 - state_2) * h;
+            const float bp = g * hp + state_1;
+            state_1 = g * hp + bp;
+            const float lp = g * bp + state_2;
+            state_2 = g * bp + lp;
+            const float term = mode_gain * (bp + excitation * exciter_leak);
+            shell_buffer[k] = i == 0 ? 0.0f + term : shell_buffer[k] + term;
+          }
+          resonator_state_1_[i] = state_1;
+          resonator_state_2_[i] = state_2;
+        }
+        for (size_t k = 0; k < n; ++k) {
+          const float shell = stmlib::SoftClip(shell_buffer[k]);
+          random_state = random_state * 1664525L + 1013904223L;
+          float noise = 2.0f * (static_cast<float>(random_state) / 4294967296.0f) - 1.0f;
+          if (noise < 0.0f) noise = 0.0f;
+          noise_envelope *= noise_envelope_decay;
+          noise *= noise_envelope * snappy * 2.0f;
+          const float hp = (noise - noise_r * noise_1 - noise_g * noise_1 - noise_2) * noise_h;
+          const float bp = noise_g * hp + noise_1;
+          noise_1 = noise_g * hp + bp;
+          const float lp = noise_g * bp + noise_2;
+          noise_2 = noise_g * bp + lp;
+          out[k] = bp + shell * (1.0f - snappy);
+        }
+        out += n;
+        size -= n;
+      }
+      noise_envelope_ = noise_envelope;
+      noise_state_1_ = noise_1;
+      noise_state_2_ = noise_2;
+      if (local_random) {
+        *local_random_state = random_state;
+      } else {
+        stmlib::Random::Seed(random_state);
+      }
+      return;
+    }
+    
     while (size--) {
       // Q45 / Q46
       float pulse = 0.0f;
@@ -260,8 +366,17 @@ class AnalogSnareDrum {
             : 0.026f * pulse;
         shell += gain[i] * (sustain
             ? oscillator_[i].Next(f[i]) * sustain_gain_value * 0.25f
-            : resonator_[i].Process<stmlib::FILTER_MODE_BAND_PASS>(
-                  excitation) + excitation * exciter_leak);
+            : [&] {
+                const float g = resonator_[i].g(), r = resonator_[i].r(),
+                    h = resonator_[i].h();
+                const float hp = (excitation - r * resonator_state_1_[i] -
+                    g * resonator_state_1_[i] - resonator_state_2_[i]) * h;
+                const float bp = g * hp + resonator_state_1_[i];
+                resonator_state_1_[i] = g * hp + bp;
+                const float lp = g * bp + resonator_state_2_[i];
+                resonator_state_2_[i] = g * bp + lp;
+                return bp;
+              }() + excitation * exciter_leak);
       }
       shell = stmlib::SoftClip(shell);
       
@@ -272,7 +387,19 @@ class AnalogSnareDrum {
       noise *= (sustain ? sustain_gain_value : noise_envelope_) * snappy * 2.0f;
 
       // C66 / R201 / C67 / R202 / R203 / Q49
-      noise = noise_filter_.Process<stmlib::FILTER_MODE_BAND_PASS>(noise);
+      {
+        // The noise filter's integrators are the members used by the block
+        // passes above (the Svf only supplies coefficients).
+        const float g = noise_filter_.g(), r = noise_filter_.r(),
+            h = noise_filter_.h();
+        const float hp = (noise - r * noise_state_1_ - g * noise_state_1_ -
+                          noise_state_2_) * h;
+        const float bp = g * hp + noise_state_1_;
+        noise_state_1_ = g * hp + bp;
+        const float lp = g * bp + noise_state_2_;
+        noise_state_2_ = g * bp + lp;
+        noise = bp;
+      }
       
       // IC13
       *out++ = noise + shell * (1.0f - snappy);
@@ -299,8 +426,12 @@ class AnalogSnareDrum {
 #endif
   bool filter_key_valid_;
   
+  // Coefficients only; the integrator states are kept below.
   stmlib::Svf resonator_[kNumModes];
   stmlib::Svf noise_filter_;
+  float resonator_state_1_[kNumModes];
+  float resonator_state_2_[kNumModes];
+  float noise_state_1_, noise_state_2_;
 
   // Replace the resonators in "free running" (sustain) mode.
   SineOscillator oscillator_[kNumModes];
