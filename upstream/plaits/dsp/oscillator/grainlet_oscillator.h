@@ -160,7 +160,7 @@ class GrainletOscillator {
     float d = target - state;
     if (d < 0.0f) d = -d;
     float a = target < 0.0f ? -target : target;
-    return d <= 1.0e-6f * a + 1.0e-10f;
+    return d <= 3.0e-7f * a + 1.0e-10f;
   }
 
   // Block with steady controls: no ramps; the carrier shape curve and the

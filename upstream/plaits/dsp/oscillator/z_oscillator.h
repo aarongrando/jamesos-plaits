@@ -77,7 +77,7 @@ class ZOscillator {
     float next_sample = next_sample_;
 
     // A ramp that ends one rounding step short of its target leaves the state
-    // a few ulp away from it; treat that as steady (relative 1e-6).
+    // a few ulp away from it; treat that as steady (relative 3e-7).
     const bool held = Near(carrier_frequency, carrier_frequency_) &&
         Near(formant_frequency, formant_frequency_) &&
         Near(carrier_shape, carrier_shape_) &&
@@ -239,7 +239,7 @@ class ZOscillator {
     float d = target - state;
     if (d < 0.0f) d = -d;
     float a = target < 0.0f ? -target : target;
-    return d <= 1.0e-6f * a + 1.0e-10f;
+    return d <= 3.0e-7f * a + 1.0e-10f;
   }
 
  private:
