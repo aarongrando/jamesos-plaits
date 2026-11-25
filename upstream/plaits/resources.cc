@@ -10635,6 +10635,22 @@ static_assert(sizeof(float) == sizeof(uint32_t) &&
               "sine pack requires IEEE-754 float32");
 static_assert(LUT_SINE_SIZE == 641, "sine pack payload is for 641 samples");
 
+#if FM1_SIX_OP_SINE_SLOPE_TABLE
+#if FM1_SIX_OP_SINE_SLOPE_TEST
+uint32_t fm1_sine_slopes_test_enabled = 1u;
+#endif
+#if defined(FM1_DEVICE)
+float fm1_sine_slopes[512] __attribute__((section(".bss.fm1_sine_slopes"), aligned(4), used));
+#else
+float fm1_sine_slopes[512];
+#endif
+/* Match SinePM's existing float subtraction; no changed interpolation. */
+static FM1_PLAITS_RESOURCE_INIT_ATTR void fm1_lut_sine_slopes_init() {
+  for (uint32_t i = 0u; i < 512u; ++i)
+    fm1_sine_slopes[i] = lut_sine[i + 1u] - lut_sine[i];
+}
+#endif
+
 static FM1_PLAITS_RESOURCE_INIT_ATTR uint32_t fm1_lut_sine_word(
     uint32_t index) {
   /* The 641-entry source is one 512-sample cycle plus a 128-sample guard. */
@@ -10797,6 +10813,9 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
 #endif
 #if FM1_PLAITS_PACK_SINE
   if (!plaits::fm1_lut_sine_init()) return 0;
+#if FM1_SIX_OP_SINE_SLOPE_TABLE
+  plaits::fm1_lut_sine_slopes_init();
+#endif
 #endif
 #if FM1_BRAIDS_PACK_WT_WAVES
   if (!fm1_braids_wt_waves_init()) return 0;

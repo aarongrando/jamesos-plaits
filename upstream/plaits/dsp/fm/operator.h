@@ -169,6 +169,38 @@ void RenderOperators(
   }
 }
 
+#ifndef FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+#define FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH 0
+#endif
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+/* This helper is valid only for the SixOp engine's internally allocated,
+ * disjoint operator/output/state buffers and its overwrite renderer.
+ * Unusual block sizes and states take the original callback. */
+inline bool FeedbackZeroMagnitudeAtMost(float value, uint32_t limit) {
+  uint32_t bits;
+  __builtin_memcpy(&bits, &value, sizeof bits);
+  return (bits & 0x7fffffffu) <= limit;
+}
+inline bool TryRenderFeedbackZero(Operator* op, const float* f, const float* a,
+                                  float* feedback, float* out, size_t size) {
+  uint32_t frequency_bits;
+  __builtin_memcpy(&frequency_bits, f, sizeof frequency_bits);
+  if (size != 24u || frequency_bits > 0x3f000000u ||
+      !FeedbackZeroMagnitudeAtMost(feedback[0], 0x40800000u) ||
+      !FeedbackZeroMagnitudeAtMost(feedback[1], 0x40800000u) ||
+      !FeedbackZeroMagnitudeAtMost(op->amplitude, 0x40800000u) ||
+      !FeedbackZeroMagnitudeAtMost(*a, 0x40800000u)) return false;
+  /* This call crosses the target XIP/RAM boundary; a volatile function
+   * pointer forces an absolute indirect call on PI32V2. */
+  RenderFn volatile no_mod = &RenderOperators<1, Operator::MODULATION_SOURCE_NONE, false>;
+  no_mod(op, f, a, feedback, 0, NULL, out, size);
+  /* This is the unadded pm value, exactly what the feedback renderer saves. */
+  feedback[0] = out[size - 1u];
+  feedback[1] = out[size - 2u];
+  return true;
+}
+#endif
+
 }  // namespace fm
   
 }  // namespace plaits

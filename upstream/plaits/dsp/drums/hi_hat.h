@@ -31,6 +31,15 @@
 #ifndef PLAITS_DSP_DRUMS_HI_HAT_H_
 #define PLAITS_DSP_DRUMS_HI_HAT_H_
 
+/* Target-experiment only: exact binary32 results of the existing square-noise
+ * sum conversion, multiply by 0.33f, then subtract 1.0f. */
+#ifndef FM1_PLAITS_SQUARE_SUM_TABLE
+#define FM1_PLAITS_SQUARE_SUM_TABLE 0
+#endif
+#if FM1_PLAITS_SQUARE_SUM_TABLE
+#include "../../../../../target/include/fm1_fast_const.h"
+#endif
+
 #include <algorithm>
 
 #include "stmlib/dsp/dsp.h"
@@ -140,7 +149,17 @@ class SquareNoise {
       noise += (phase[3] >> 31);
       noise += (phase[4] >> 31);
       noise += (phase[5] >> 31);
+#if FM1_PLAITS_SQUARE_SUM_TABLE
+      static const uint32_t kSquareSumBits[7] FM1_FAST_CONST = {
+          0xbf800000u, 0xbf2b851eu, 0xbeae147au, 0xbc23d700u,
+          0x3ea3d70cu, 0x3f266668u, 0x3f7ae148u
+      };
+      float value;
+      __builtin_memcpy(&value, &kSquareSumBits[noise], sizeof(value));
+      *out++ = value;
+#else
       *out++ = 0.33f * static_cast<float>(noise) - 1.0f;
+#endif
     }
   
     for (int i = 0; i < 6; ++i) {

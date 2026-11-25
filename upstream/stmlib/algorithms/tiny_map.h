@@ -42,6 +42,7 @@ template<
     uint8_t capacity,
     uint8_t EMPTY = 0xff>
 class TinyMap {
+  static_assert(capacity > 0, "TinyMap requires at least one slot");
  public:
   struct Entry {
     Key key;
@@ -74,7 +75,7 @@ class TinyMap {
     }
   }
   
-  const Entry* Find(uint8_t key) {
+  const Entry* Find(Key key) {
     return Search(key);
   }
 

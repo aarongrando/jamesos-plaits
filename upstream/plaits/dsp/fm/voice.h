@@ -46,6 +46,19 @@ namespace plaits {
 
 namespace fm {
 
+#ifndef FM1_SIX_OP_SCALING_REUSE
+#define FM1_SIX_OP_SCALING_REUSE 0
+#endif
+#ifndef FM1_SIX_OP_SCALING_REUSE_TEST
+#define FM1_SIX_OP_SCALING_REUSE_TEST 0
+#endif
+#if FM1_SIX_OP_SCALING_REUSE_TEST && !FM1_SIX_OP_SCALING_REUSE
+#error "scaling reuse test instrumentation requires the candidate"
+#endif
+#if FM1_SIX_OP_SCALING_REUSE_TEST
+extern uint32_t fm1_six_op_scaling_reuse_hits;
+#endif
+
 template<int num_operators>
 class Voice {
  public:
@@ -161,10 +174,21 @@ class Voice {
     Render(parameters, buffers, size);
   }
 
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+  /* Only SixOp's own allocator supplies the disjoint scratch contract. */
+  inline void RenderSixOp(const Parameters& parameters, float* temp, size_t size) {
+    float* buffers[4] = { temp, temp + size, temp + 2 * size, temp + 2 * size };
+    Render(parameters, buffers, size, true);
+  }
+#endif
   inline void Render(
       const Parameters& parameters,
       float* buffers[4],
-      size_t size) {
+      size_t size
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+      , bool internal_disjoint = false
+#endif
+      ) {
 #if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
     // SixOpEngine (the only user) sets sustain only for an unpatched trigger,
     // which this firmware never produces (plaits_config.h).
@@ -206,9 +230,28 @@ class Voice {
     const bool note_on = parameters.gate && !gate_;
     gate_ = parameters.gate;
     if (note_on || sustain) {
+#if FM1_SIX_OP_SCALING_REUSE
+      const float velocity = NormalizeVelocity(parameters.velocity);
+      uint32_t old_velocity_bits, velocity_bits, old_note_bits, note_bits;
+      __builtin_memcpy(&old_velocity_bits, &normalized_velocity_, sizeof old_velocity_bits);
+      __builtin_memcpy(&velocity_bits, &velocity, sizeof velocity_bits);
+      __builtin_memcpy(&old_note_bits, &note_, sizeof old_note_bits);
+      __builtin_memcpy(&note_bits, &parameters.note, sizeof note_bits);
+      const bool same = old_velocity_bits == velocity_bits && old_note_bits == note_bits &&
+          (velocity_bits & 0x7f800000u) != 0x7f800000u &&
+          (note_bits & 0x7f800000u) != 0x7f800000u;
+      normalized_velocity_ = velocity;
+      note_ = parameters.note;
+#if FM1_SIX_OP_SCALING_REUSE_TEST
+      if (same && !scaling_dirty_) ++fm1_six_op_scaling_reuse_hits;
+#endif
+      /* Keep pre-existing patch/setup dirtiness even for identical keys. */
+      if (!same) scaling_dirty_ = true;
+#else
       normalized_velocity_ = NormalizeVelocity(parameters.velocity);
       note_ = parameters.note;
       scaling_dirty_ = true;
+#endif
     }
     
     // Reset operator phase if a note on is detected & if the patch requires it.
@@ -276,6 +319,15 @@ class Voice {
     for (int i = 0; i < num_operators; ) {
       const typename Algorithms<num_operators>::RenderCall& call = \
           algorithms_->render_call(patch_->algorithm, i);
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+      if (internal_disjoint && num_operators == 6 && patch_->feedback == 0 &&
+          call.n == 1 && call.render_fn == &RenderOperators<1, 0, false> &&
+          TryRenderFeedbackZero(&operator_[i], &f[i], &a[i], feedback_state_,
+                                buffers[call.output_index], size)) {
+        i += call.n;
+        continue;
+      }
+#endif
       (*call.render_fn)(
           &operator_[i],
           &f[i],

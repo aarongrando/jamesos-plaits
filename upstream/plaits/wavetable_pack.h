@@ -14,6 +14,23 @@
 #define FM1_PLAITS_PACK_SINE 1
 #endif
 
+/* Experimental exact FM sine segment slopes, initialized once before CPU1. */
+#ifndef FM1_SIX_OP_SINE_SLOPE_TABLE
+#define FM1_SIX_OP_SINE_SLOPE_TABLE 0
+#endif
+#if FM1_SIX_OP_SINE_SLOPE_TABLE != 0 && FM1_SIX_OP_SINE_SLOPE_TABLE != 1
+#error "FM sine slope selector must be 0 or 1"
+#endif
+#ifndef FM1_SIX_OP_SINE_SLOPE_TEST
+#define FM1_SIX_OP_SINE_SLOPE_TEST 0
+#endif
+#if FM1_SIX_OP_SINE_SLOPE_TEST && (!defined(TEST) || !FM1_SIX_OP_SINE_SLOPE_TABLE)
+#error "FM sine slope instrumentation is host-test only and requires the table"
+#endif
+#if FM1_SIX_OP_SINE_SLOPE_TABLE && (!FM1_PLAITS_PACK_SINE || !FM1_PLAITS_PACK_WAVES)
+#error "FM sine slopes require packed sine boot initialization"
+#endif
+
 /* Reconstruct FM SysEx banks in their original direct-access symbols at boot.
  * Off since 16 Nov 2026: the three banks are read from flash as const data,
  * which returns 12,288 B of .bss for about 3 KB of flash (flash has room on

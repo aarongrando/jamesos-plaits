@@ -65,6 +65,13 @@
 #include "plaits/dsp/fx/low_pass_gate.h"
 #include <new>
 
+#ifndef FM1_PLAITS_VOICE_LEVEL_CACHE
+#define FM1_PLAITS_VOICE_LEVEL_CACHE 0
+#endif
+#ifndef FM1_PLAITS_VOICE_DECAY_CACHE
+#define FM1_PLAITS_VOICE_DECAY_CACHE 0
+#endif
+
 namespace plaits {
 
 const int kMaxEngines = 24;
@@ -268,6 +275,17 @@ class Voice {
   
   float previous_note_;
   bool trigger_state_;
+#if FM1_PLAITS_VOICE_LEVEL_CACHE
+  uint32_t level_cache_key_;
+  float level_cache_value_;
+  bool level_cache_valid_;
+#endif
+#if FM1_PLAITS_VOICE_DECAY_CACHE
+  uint32_t decay_cache_key_;
+  size_t decay_cache_size_;
+  float decay_cache_value_;
+  bool decay_cache_valid_;
+#endif
   
   DecayEnvelope decay_envelope_;
   LPGEnvelope lpg_envelope_;

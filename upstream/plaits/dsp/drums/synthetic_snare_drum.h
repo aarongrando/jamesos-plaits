@@ -189,7 +189,9 @@ class SyntheticSnareDrum {
     const float snare_f_max = std::min(35.0f * f0, 0.5f);
 
 #if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
-    if (!filter_frequency_cached_ || cached_filter_f0_ != f0) {
+    const bool update_filter_frequency =
+        !filter_frequency_cached_ || cached_filter_f0_ != f0;
+    if (update_filter_frequency) {
       cached_filter_f0_ = f0;
       snare_hp_.set_f<stmlib::FREQUENCY_FAST>(snare_f_min);
       drum_lp_.set_f<stmlib::FREQUENCY_FAST>(3.0f * f0);
@@ -197,6 +199,11 @@ class SyntheticSnareDrum {
     }
 #else
     snare_hp_.set_f<stmlib::FREQUENCY_FAST>(snare_f_min);
+#endif
+    // The private low-pass coefficients depend only on f0 and snappy.
+    // Reuse the existing cache keys, including the first-call invalidation.
+#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
+    if (update_filter_frequency || update_cached_coefficients)
 #endif
     snare_lp_.set_f_q<stmlib::FREQUENCY_FAST>(snare_f_max,
         0.5f + 2.0f * snappy);

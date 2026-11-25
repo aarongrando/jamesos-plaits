@@ -103,8 +103,8 @@ const int16_t* const wavetable[] = {
 
 void ChordEngine::Render(
     const EngineParameters& parameters,
-    float* out,
-    float* aux,
+    float* __restrict out,
+    float* __restrict aux,
     size_t size,
     bool* already_enveloped) {
   ONE_POLE(morph_lp_, parameters.morph, 0.1f);

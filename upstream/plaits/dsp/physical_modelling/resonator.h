@@ -47,7 +47,6 @@
 
 // Keep the two prior input samples in scalar registers in the persistent
 // cache-hit loop, avoiding its per-sample lag-history branch and second load.
-// The default preserves the original indexed-history path.
 #ifndef FM1_MODAL_STREAMED_INPUT_HISTORY
 #define FM1_MODAL_STREAMED_INPUT_HISTORY 1
 #endif
@@ -77,7 +76,7 @@
 #endif
 
 // Experimental alternative: square the full-rate poles, then solve for the
-// equivalent half-rate TPT coefficients. The default retains tan doubling.
+// equivalent half-rate TPT coefficients.
 #ifndef FM1_MODAL_RATE2_EXACT_POLES
 #define FM1_MODAL_RATE2_EXACT_POLES 1
 #endif

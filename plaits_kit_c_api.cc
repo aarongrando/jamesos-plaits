@@ -15,8 +15,7 @@
 #include "stmlib/utils/random.h"
 #include "stmlib/utils/buffer_allocator.h"
 
-/* Keep these independently switchable while measuring the wrapper changes.
- * Experimental paths remain off pending repeatable hardware timing benefit. */
+/* Keep these independently switchable while measuring the wrapper changes. */
 #ifndef BR_PLAITS_KIT_GAIN3_FOLD
 #define BR_PLAITS_KIT_GAIN3_FOLD 0
 #endif

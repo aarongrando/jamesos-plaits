@@ -26,7 +26,10 @@
 //
 // Main synthesis voice.
 
+#include "../../../plaits_c_api.h"
 #include "plaits/dsp/voice.h"
+
+extern "C" void PLAITS_STATE_ABI_VOICE_SYMBOL(void) {}
 #include "plaits/resources.h"
 
 namespace plaits {
@@ -71,6 +74,12 @@ PLAITS_COLD_INIT_ATTR void Voice::Init(BufferAllocator* allocator) {
   
   trigger_state_ = false;
   previous_note_ = 0.0f;
+#if FM1_PLAITS_VOICE_LEVEL_CACHE
+  level_cache_valid_ = false;
+#endif
+#if FM1_PLAITS_VOICE_DECAY_CACHE
+  decay_cache_valid_ = false;
+#endif
   
   trigger_delay_.Init(trigger_delay_line_);
 }
@@ -278,8 +287,22 @@ void Voice::Render(
     p.trigger = TRIGGER_UNPATCHED;
   }
   
+#if FM1_PLAITS_VOICE_DECAY_CACHE
+  uint32_t decay_bits;
+  __builtin_memcpy(&decay_bits, &decay, sizeof(decay_bits));
+  if (!decay_cache_valid_ || decay_cache_key_ != decay_bits ||
+      decay_cache_size_ != size) {
+    decay_cache_value_ = (200.0f * control_step_frames) / kSampleRate *
+        SemitonesToRatio(-96.0f * decay);
+    decay_cache_key_ = decay_bits;
+    decay_cache_size_ = size;
+    decay_cache_valid_ = true;
+  }
+  const float short_decay = decay_cache_value_;
+#else
   const float short_decay = (200.0f * control_step_frames) / kSampleRate *
       SemitonesToRatio(-96.0f * decay);
+#endif
   float decay_envelope_for_controls;
   float decay_envelope_squared_for_pitch;
 #if PLAITS_USE_RENDER_CHUNK24
@@ -314,8 +337,23 @@ void Voice::Render(
       decay_envelope_for_controls * decay_envelope_for_controls;
 #endif
 
-  float compressed_level = 1.3f * modulations.level / (0.3f + __builtin_fabsf(modulations.level));
+  float compressed_level;
+#if FM1_PLAITS_VOICE_LEVEL_CACHE
+  uint32_t level_bits;
+  __builtin_memcpy(&level_bits, &modulations.level, sizeof(level_bits));
+  if (!level_cache_valid_ || level_cache_key_ != level_bits) {
+    compressed_level = 1.3f * modulations.level / (0.3f + __builtin_fabsf(modulations.level));
+    CONSTRAIN(compressed_level, 0.0f, 1.0f);
+    level_cache_value_ = compressed_level;
+    level_cache_key_ = level_bits;
+    level_cache_valid_ = true;
+  } else {
+    compressed_level = level_cache_value_;
+  }
+#else
+  compressed_level = 1.3f * modulations.level / (0.3f + __builtin_fabsf(modulations.level));
   CONSTRAIN(compressed_level, 0.0f, 1.0f);
+#endif
   p.accent = level_patched ? compressed_level : 0.8f;
 
   bool use_internal_envelope = trigger_patched;
@@ -431,6 +469,19 @@ void Voice::Render(
 #endif
       );
 
+#ifndef FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
+#define FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS 0
+#endif
+#if FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
+  // SixOpEngine writes the same float to both channels. With a positive
+  // matching gain and bypassed LPG the postprocessors only convert samples;
+  // neither limiter nor LPG state advances. Preserve their independent state
+  // for later engine changes and retain both channels in the output FIFO.
+  if (engine_index >= 2 && engine_index <= 4 && lpg_bypass &&
+      pp_s.out_gain >= 0.0f && pp_s.out_gain == pp_s.aux_gain) {
+    for (size_t i = 0; i < size; ++i) frames[i].aux = frames[i].out;
+  } else
+#endif
   aux_post_processor_.Process(
       pp_s.aux_gain,
       lpg_bypass,

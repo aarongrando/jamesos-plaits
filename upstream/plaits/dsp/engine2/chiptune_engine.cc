@@ -58,8 +58,8 @@ PLAITS_COLD_INIT_ATTR void ChiptuneEngine::Reset() {
 
 void ChiptuneEngine::Render(
     const EngineParameters& parameters,
-    float* out,
-    float* aux,
+    float* __restrict out,
+    float* __restrict aux,
     size_t size,
     bool* already_enveloped) {
 #if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED

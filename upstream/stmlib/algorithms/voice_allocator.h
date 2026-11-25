@@ -46,6 +46,7 @@ enum VoiceStealingMode {
 
 template<uint8_t capacity>
 class VoiceAllocator {
+  static_assert(capacity > 0, "VoiceAllocator requires at least one slot");
  public: 
   VoiceAllocator() { }
 
@@ -126,15 +127,15 @@ class VoiceAllocator {
   }
 
   inline void set_size(uint8_t size) {
-    size_ = size;
+    size_ = size < capacity ? size : capacity;
   }
 
   inline uint8_t size() const { return size_; }
 
  private:
   void Touch(uint8_t voice) {
-    int8_t source = capacity - 1;
-    int8_t destination = capacity - 1;
+    int source = capacity - 1;
+    int destination = capacity - 1;
     while (source >= 0) {
       if (lru_[source] != voice) {
         lru_[destination--] = lru_[source];

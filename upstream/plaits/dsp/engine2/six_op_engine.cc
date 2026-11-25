@@ -58,7 +58,11 @@ void FMVoice::Render(float* buffer, size_t size) {
   if (!patch_) {
     return;
   }
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+  voice_.RenderSixOp(parameters_, buffer, size);
+#else
   voice_.Render(parameters_, buffer, size);
+#endif
 }
 
 void FMVoice::LoadPatch(const fm::Patch* patch) {

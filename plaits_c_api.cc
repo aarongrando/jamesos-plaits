@@ -637,7 +637,7 @@ inline void RenderPreparedChunk(PlaitsState* s,
 
 extern "C" {
 
-void PLAITS_STATE_ABI_SYMBOL(void) {}
+void PLAITS_STATE_ABI_SYMBOL(void) { PLAITS_STATE_ABI_VOICE_SYMBOL(); }
 
 __attribute__((minsize, noinline)) void plaits_state_init(void* state, uint32_t seed) {
   if (!state) return;

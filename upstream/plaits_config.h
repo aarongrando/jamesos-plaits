@@ -13,7 +13,7 @@
 
 /* Let the app pass a full Plaits block to the C API. The adapter still renders
  * bounded FIFO-safe chunks internally; this avoids repeating C API setup in
- * instrument_audio.c. Keep off until target timing is qualified. */
+ * instrument_audio.c. */
 #ifndef FM1_PLAITS_AUDIO_LARGE_CALL
 #define FM1_PLAITS_AUDIO_LARGE_CALL 1
 #endif
@@ -22,8 +22,7 @@
 #endif
 
 /* Cache the four mixed source points and cubic coefficients while consecutive
- * output frames reuse a source index. This changes only C API resampling work;
- * the default remains the original per-output calculation. */
+ * output frames reuse a source index. This changes only C API resampling work. */
 #ifndef FM1_PLAITS_SRC_ROLLING_CACHE
 #define FM1_PLAITS_SRC_ROLLING_CACHE 1
 #endif
@@ -32,7 +31,7 @@
 #endif
 
 /* Use the native source phase remainder directly for the 32 kHz cubic
- * resampler's float parameter. Keep the original Q16 conversion by default. */
+ * resampler's float parameter. */
 #ifndef FM1_PLAITS_SRC_FLOAT_PHASE_FRACTION
 #define FM1_PLAITS_SRC_FLOAT_PHASE_FRACTION 1
 #endif
@@ -61,7 +60,7 @@
 
 /* Experimental source cadence change for Modal engine 20 only. The existing
  * model-mask policy (including Harmonic model 12) remains independently
- * selected; this default-off bit adds Modal to that mask. */
+ * selected; this bit adds Modal to that mask. */
 #ifndef FM1_MODAL20_RENDER_CHUNK24
 #define FM1_MODAL20_RENDER_CHUNK24 1
 #endif
@@ -70,7 +69,7 @@
 #endif
 
 /* Shared by the C app wrapper and every Plaits DSP translation unit so an
- * opt-in model-preparation build cannot compile different policies per TU. */
+ * model-preparation build cannot compile different policies per TU. */
 #ifndef FM1_PLAITS_PREWARM_MODEL
 #define FM1_PLAITS_PREWARM_MODEL 1
 #endif
@@ -81,7 +80,7 @@
 #endif
 
 /* Fast-path stable modal direct-form coefficient-cache hits with persistent
- * float recurrence state. Keep off until target timing is qualified. */
+ * float recurrence state. */
 #ifndef FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT
 #define FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT 1
 #endif
@@ -156,7 +155,7 @@
 #endif
 
 /* Experimental correction for fixed per-sample/per-render smoothing
- * constants when testing the 38.4 kHz source path. */
+ * constants. */
 #ifndef FM1_PLAITS_RATE_TIME_CALIBRATION
 #define FM1_PLAITS_RATE_TIME_CALIBRATION 1
 #endif
@@ -166,8 +165,7 @@
 #endif
 
 /* Correct the 808 hi-hat's per-sample envelope coefficients when rendering at
- * a lower internal source rate. This remains a separate opt-in so other
- * source-rate timing changes can be qualified independently. */
+ * a lower internal source rate. */
 #ifndef FM1_PLAITS_HIHAT_RATE_TIME_CALIBRATION
 #define FM1_PLAITS_HIHAT_RATE_TIME_CALIBRATION 1
 #endif
@@ -250,7 +248,7 @@
 #endif
 
 /* Cache exact drum-model pitch-ratio coefficients across unchanged render
- * controls. The default build retains the original coefficient path. */
+ * controls. */
 #ifndef FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
 #define FM1_PLAITS_DRUM_CACHE_COEFFICIENTS 1
 #endif
@@ -266,8 +264,7 @@
 #error "FM1_PLAITS_KIT_CACHE_DERIVED_KICK must be 0 or 1"
 #endif
 
-/* Avoid BLEP event divisions in the stable hi-hat metallic oscillator bank.
- * The normal source path remains the default until target timing is measured. */
+/* Avoid BLEP event divisions in the stable hi-hat metallic oscillator bank. */
 #ifndef FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
 #define FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL 1
 #endif
@@ -340,7 +337,7 @@
 #endif
 
 /* Keep rarely-used initialization routines small without changing steady
- * render code. This is an opt-in Clang-only experiment for the embedded build. */
+ * render code. */
 #ifndef FM1_PLAITS_COLD_INIT_SIZE
 #define FM1_PLAITS_COLD_INIT_SIZE 1
 #endif

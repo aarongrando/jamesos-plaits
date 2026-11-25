@@ -3,12 +3,17 @@
 // domain. The author hereby disclaims copyright to this source code.
 //-----------------------------------------------------------------------------
 
-uint32_t rotl32 ( uint32_t x, int8_t r )
+#ifndef STMLIB_UTILS_MURMURHASH3_H_
+#define STMLIB_UTILS_MURMURHASH3_H_
+#include <stdint.h>
+#include <string.h>
+
+static inline uint32_t rotl32 ( uint32_t x, int8_t r )
 {
   return (x << r) | (x >> (32 - r));
 }
 
-uint32_t fmix32 ( uint32_t h )
+static inline uint32_t fmix32 ( uint32_t h )
 {
   h ^= h >> 16;
   h *= 0x85ebca6b;
@@ -19,7 +24,7 @@ uint32_t fmix32 ( uint32_t h )
   return h;
 }
 
-void MurmurHash3_x86_32 ( const void * key, int len,
+static inline void MurmurHash3_x86_32 ( const void * key, int len,
                           uint32_t seed, void * out )
 {
   const uint8_t * data = (const uint8_t*)key;
@@ -33,11 +38,10 @@ void MurmurHash3_x86_32 ( const void * key, int len,
   //----------
   // body
 
-  const uint32_t * blocks = (const uint32_t *)(data + nblocks*4);
-
   for(int i = -nblocks; i; i++)
   {
-    uint32_t k1 = blocks[i];
+    uint32_t k1;
+    memcpy(&k1, data + (nblocks + i) * 4, sizeof k1);
 
     k1 *= c1;
     k1 = rotl32(k1,15);
@@ -70,5 +74,7 @@ void MurmurHash3_x86_32 ( const void * key, int len,
 
   h1 = fmix32(h1);
 
-  *(uint32_t*)out = h1;
+  memcpy(out, &h1, sizeof h1);
 }
+
+#endif

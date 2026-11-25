@@ -67,6 +67,8 @@ struct NoteEntry {
 
 template<uint8_t capacity>
 class NoteStack {
+  static_assert(capacity > 0 && capacity < 255,
+                "NoteStack capacity must leave room for the dummy index");
  public: 
   NoteStack() { }
   ~NoteStack() { }

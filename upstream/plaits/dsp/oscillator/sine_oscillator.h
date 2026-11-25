@@ -82,8 +82,19 @@ inline float SinePM(uint32_t phase, float pm, bool keep_phase_word = false) {
   uint32_t integral = phase >> (32 - kSineLUTBits);
   float fractional = static_cast<float>(phase << kSineLUTBits) / float(max_uint32);
   float a = lut_sine[integral];
+#if FM1_SIX_OP_SINE_SLOPE_TABLE
+#if FM1_SIX_OP_SINE_SLOPE_TEST
+  if (!fm1_sine_slopes_test_enabled) {
+    float b = lut_sine[integral + 1];
+    return a + (b - a) * fractional;
+  }
+#endif
+  const float slope = fm1_sine_slopes[integral];
+  return a + slope * fractional;
+#else
   float b = lut_sine[integral + 1];
   return a + (b - a) * fractional;
+#endif
 }
 
 // Direct lookup without interpolation.

@@ -59,6 +59,13 @@ extern const uint8_t syx_bank_0[];
 extern const uint8_t syx_bank_1[];
 extern const uint8_t syx_bank_2[];
 extern const float lut_sine[];
+#if FM1_SIX_OP_SINE_SLOPE_TABLE
+/* Read-only after fm1_plaits_waves_init completes before audio workers start. */
+extern float fm1_sine_slopes[512];
+#if FM1_SIX_OP_SINE_SLOPE_TEST
+extern uint32_t fm1_sine_slopes_test_enabled;
+#endif
+#endif
 extern const float lut_fm_frequency_quantizer[];
 extern const float lut_fold[];
 extern const float lut_fold_2[];

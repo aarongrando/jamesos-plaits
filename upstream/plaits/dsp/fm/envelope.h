@@ -112,7 +112,6 @@ class Envelope {
     if (stage == num_stages - 1) {
       t -= gate_duration;
       if (t <= 0.0f) {
-        // TODO(pichenettes): this should always be true.
         return level_[num_stages - 2];
       } else if (t * increment_[num_stages - 1] > 1.0f) {
         return level_[num_stages - 1];

@@ -24,7 +24,6 @@
 //
 // -----------------------------------------------------------------------------
 //
-// Stream buffer for serialization.
 
 #ifndef STMLIB_UTILS_BUFFER_ALLOCATOR_H_
 #define STMLIB_UTILS_BUFFER_ALLOCATOR_H_
@@ -35,7 +34,7 @@ namespace stmlib {
 
 class BufferAllocator {
  public:
-  BufferAllocator() { }
+  BufferAllocator() : next_(NULL), buffer_(NULL), free_(0), size_(0) { }
   ~BufferAllocator() { }
   
   BufferAllocator(void* buffer, size_t size) {
@@ -55,11 +54,16 @@ class BufferAllocator {
   
   template<typename T>
   inline T* Allocate(size_t size) {
-    size_t size_bytes = sizeof(T) * size;
-    if (size_bytes <= free_) {
+    if (!next_) return NULL;
+    const size_t alignment = alignof(T);
+    const size_t padding = (alignment -
+        reinterpret_cast<uintptr_t>(next_) % alignment) % alignment;
+    if (padding <= free_ && size <= (free_ - padding) / sizeof(T)) {
+      const size_t size_bytes = sizeof(T) * size;
+      next_ += padding;
       T* start = static_cast<T*>(static_cast<void*>(next_));
       next_ += size_bytes;
-      free_ -= size_bytes;
+      free_ -= padding + size_bytes;
       return start;
     } else {
       return NULL;
@@ -84,4 +88,4 @@ class BufferAllocator {
 
 }  // namespace stmlib
 
-#endif   // STMLIB_UTILS_STREAM_BUFFER_H_
+#endif   // STMLIB_UTILS_BUFFER_ALLOCATOR_H_

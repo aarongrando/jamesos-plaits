@@ -59,7 +59,7 @@ class StreamBuffer {
   }
 
   void Write(const void* data, size_t size) {
-    if (ptr_ + size > buffer_size) {
+    if (ptr_ > buffer_size || size > buffer_size - ptr_) {
       return;
     }
     memcpy(&buffer_[ptr_], data, size);
@@ -73,7 +73,7 @@ class StreamBuffer {
 
   template<typename T>
   void Read(T* value) {
-    if (ptr_ + sizeof(T) > buffer_size) {
+    if (ptr_ > buffer_size || sizeof(T) > buffer_size - ptr_) {
       return;
     }
     memcpy((void*)value, &buffer_[ptr_], sizeof(T));
