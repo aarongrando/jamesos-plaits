@@ -71,10 +71,15 @@ void ModalEngine::Render(
   /* Match the 44.1 kHz time constant for each smoothing update. */
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
   const float harmonics_smoothing = 0.0137551406f;
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+  /* Reference rate: the official Mutable Instruments constant. */
+  const float harmonics_smoothing = 0.01f;
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
   const float harmonics_smoothing = 0.00919124594f;
-#else
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 38400
   const float harmonics_smoothing = 0.0114758271f;
+#else
+#error "Modal harmonics smoothing has no rate calibration for this source rate"
 #endif
 #else
   const float harmonics_smoothing = 0.01f;

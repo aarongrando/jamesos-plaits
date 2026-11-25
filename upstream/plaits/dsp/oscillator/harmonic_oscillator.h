@@ -150,7 +150,9 @@ namespace plaits {
 __attribute__((always_inline))
 #endif
 inline float HarmonicAmplitudeAttenuation(float normalized_frequency) {
-#if PLAITS_INTERNAL_SAMPLE_RATE == 48000
+  // At 48 kHz and at the 44.1 kHz reference rate this is the official
+  // expression (callers clip normalized_frequency at 0.5).
+#if PLAITS_INTERNAL_SAMPLE_RATE == 48000 || PLAITS_INTERNAL_SAMPLE_RATE == 44100
   return 1.0f - normalized_frequency * 2.0f;
 #else
   // Keep the 48 kHz spectral tilt at the same physical frequency while still
@@ -872,7 +874,7 @@ class HarmonicOscillator {
 #endif
   static inline float TemporalAmplitudeAttenuation(float normalized_frequency) {
 #if FM1_HARMONIC_TEMPORAL_RAM && defined(FM1_DEVICE)
-#if PLAITS_INTERNAL_SAMPLE_RATE == 48000
+#if PLAITS_INTERNAL_SAMPLE_RATE == 48000 || PLAITS_INTERNAL_SAMPLE_RATE == 44100
     return 1.0f - normalized_frequency * 2.0f;
 #else
     if (normalized_frequency >= 0.5f) {

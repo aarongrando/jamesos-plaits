@@ -158,10 +158,15 @@ void ApplyCachedTargets(float* amplitudes, const int* indices, size_t count,
 #if FM1_PLAITS_RATE_TIME_CALIBRATION
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     ONE_POLE(amplitudes[j], targets[i], 0.00137786439f);
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+    /* Reference rate: the official Mutable Instruments constant. */
+    ONE_POLE(amplitudes[j], targets[i], 0.001f);
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
     ONE_POLE(amplitudes[j], targets[i], 0.00091878734f);
-#else
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 38400
     ONE_POLE(amplitudes[j], targets[i], 0.00114835224f);
+#else
+#error "Additive amplitude smoothing has no rate calibration for this source rate"
 #endif
 #else
     ONE_POLE(amplitudes[j], targets[i], 0.001f);
@@ -248,10 +253,15 @@ void AdditiveEngine::UpdateAmplitudes(
     /* Match the reference 44.1 kHz smoothing interval for this block update. */
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     ONE_POLE(amplitudes[j], gain, 0.00137786439f);
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+    /* Reference rate: the official Mutable Instruments constant. */
+    ONE_POLE(amplitudes[j], gain, 0.001f);
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
     ONE_POLE(amplitudes[j], gain, 0.00091878734f);
-#else
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 38400
     ONE_POLE(amplitudes[j], gain, 0.00114835224f);
+#else
+#error "Additive amplitude smoothing has no rate calibration for this source rate"
 #endif
 #else
     ONE_POLE(amplitudes[j], gain, 0.001f);

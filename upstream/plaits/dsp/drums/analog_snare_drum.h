@@ -135,12 +135,18 @@ class AnalogSnareDrum {
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     const float noise_envelope_decay = 1.0f - 0.00234205924f *
         noise_decay_ratio;
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+    /* Reference rate: the official Mutable Instruments constant. */
+    const float noise_envelope_decay = 1.0f - 0.0017f *
+        noise_decay_ratio;
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
     const float noise_envelope_decay = 1.0f - 0.0015619829f *
         noise_decay_ratio;
-#else
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 38400
     const float noise_envelope_decay = 1.0f - 0.0019520973f *
         noise_decay_ratio;
+#else
+#error "Snare noise decay has no rate calibration for this source rate"
 #endif
 #else
     const float noise_envelope_decay = 1.0f - 0.0017f *
@@ -244,10 +250,15 @@ class AnalogSnareDrum {
 #if FM1_PLAITS_RATE_TIME_CALIBRATION
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
       ONE_POLE(pulse_lp_, pulse, 0.85199170f);
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+      /* Reference rate: the official Mutable Instruments constant. */
+      ONE_POLE(pulse_lp_, pulse, 0.75f);
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
       ONE_POLE(pulse_lp_, pulse, 0.72019377f);
-#else
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 38400
       ONE_POLE(pulse_lp_, pulse, 0.79649657f);
+#else
+#error "Snare pulse low-pass has no rate calibration for this source rate"
 #endif
 #else
       ONE_POLE(pulse_lp_, pulse, 0.75f);
