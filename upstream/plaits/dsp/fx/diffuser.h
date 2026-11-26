@@ -43,8 +43,16 @@ class Diffuser {
   void Init(uint16_t* buffer) {
     buffer_ = buffer;
     write_ptr_ = 0;
+#if PLAITS_INTERNAL_SAMPLE_RATE == 44100
+    // Official: SetLFOFrequency(LFO_1, 0.3f / 48000.0f), a fixed per-sample
+    // increment that FxEngine multiplies by 32. Keep it unchanged at the
+    // 44.1 kHz reference rate.
+    lfo_.Init<stmlib::COSINE_OSCILLATOR_APPROXIMATE>(
+        (0.3f / 48000.0f) * 32.0f);
+#else
     lfo_.Init<stmlib::COSINE_OSCILLATOR_APPROXIMATE>(
         (0.3f / kSampleRate) * 32.0f);
+#endif
     lp_decay_ = 0.0f;
   }
   
