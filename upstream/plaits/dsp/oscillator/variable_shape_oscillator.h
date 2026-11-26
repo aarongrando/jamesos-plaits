@@ -52,6 +52,19 @@
 #define FM1_PLAITS_VCF_RAM_CODE
 #endif
 
+/* Free-running audio render (the Analog VCF's two oscillators): decide once
+ * per call whether every control holds its stored value. If so, run the held
+ * loop (RenderHeld, placed with the caller); if not, run the plain
+ * interpolated loop as its own function in ordinary XIP code, reached through
+ * a register-indirect call. 0 restores the single merged loop (kQuietRun).
+ * Same float operations either way. */
+#ifndef FM1_PLAITS_VSO_HELD_SPLIT
+#define FM1_PLAITS_VSO_HELD_SPLIT 1
+#endif
+#if FM1_PLAITS_VSO_HELD_SPLIT != 0 && FM1_PLAITS_VSO_HELD_SPLIT != 1
+#error "FM1_PLAITS_VSO_HELD_SPLIT must be 0 or 1"
+#endif
+
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
@@ -150,6 +163,36 @@ class VariableShapeOscillator {
     static_assert(!hoist_constant_shape_controls ||
                       (!enable_sync && !output_phase),
                   "constant-shape hoist is only valid for free-running audio");
+#if FM1_PLAITS_VSO_HELD_SPLIT
+    if (!enable_sync && !output_phase && !hoist_constant_shape_controls) {
+      // Control conditioning of RenderImpl, on copies: the moving path
+      // below receives the original arguments and conditions them itself.
+      float held_frequency = frequency;
+      float held_pw = pw;
+      if (held_frequency >= kMaxFrequency) {
+        held_frequency = kMaxFrequency;
+      }
+      if (held_frequency >= 0.25f) {
+        held_pw = 0.5f;
+      } else {
+        CONSTRAIN(held_pw, held_frequency * 2.0f,
+                  1.0f - 2.0f * held_frequency);
+      }
+      if (size && Holds(slave_frequency_, held_frequency, size) &&
+          Holds(pw_, held_pw, size) && Holds(waveshape_, waveshape, size)) {
+        RenderHeld<false>(out, size);
+        return;
+      }
+      // The moving loop lives in XIP; this function may be relocated to RAM,
+      // out of direct call range, so the address goes through a register.
+      void (*moving)(VariableShapeOscillator*, float, float, float, float,
+                     float, float*, size_t) = &RenderMovingXip;
+      __asm__ volatile("" : "+r"(moving));
+      moving(this, master_frequency, frequency, pw, waveshape,
+             phase_modulation_amount, out, size);
+      return;
+    }
+#endif
     RenderImpl<enable_sync, output_phase, hoist_constant_shape_controls, false,
                (!output_phase && !hoist_constant_shape_controls)
                    ? (enable_sync ? kDetectHeld : kQuietRun) : kInterpolated>(
@@ -239,7 +282,10 @@ class VariableShapeOscillator {
   }
 
  private:
-  static inline bool Holds(float current, float target, size_t size) {
+  // Always inlined: a caller relocated to RAM cannot reach an XIP copy with
+  // a direct call.
+  static __attribute__((always_inline)) inline bool Holds(
+      float current, float target, size_t size) {
     const float first = current + (target - current) / static_cast<float>(size);
     uint32_t a, b;
     __builtin_memcpy(&a, &current, sizeof(a));
@@ -248,6 +294,19 @@ class VariableShapeOscillator {
   }
 
   enum SyncControlMode { kInterpolated, kDetectHeld, kHeld, kQuietRun };
+
+#if FM1_PLAITS_VSO_HELD_SPLIT
+  // Free-running audio with moving controls: the plain interpolated loop.
+  // Never inlined, so it keeps its own (XIP) section.
+  static __attribute__((noinline)) void RenderMovingXip(
+      VariableShapeOscillator* self, float master_frequency, float frequency,
+      float pw, float waveshape, float phase_modulation_amount, float* out,
+      size_t size) {
+    self->RenderImpl<false, false, false, false, kInterpolated>(
+        master_frequency, frequency, pw, waveshape, phase_modulation_amount,
+        out, size);
+  }
+#endif
 
 
   // The polyblep expressions of stmlib/dsp/polyblep.h with their constants made
