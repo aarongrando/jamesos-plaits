@@ -57,6 +57,25 @@ class Oscillator {
   Oscillator() { }
   ~Oscillator() { }
   
+  // HoldPhase / ReleasePhase bracket blocks in which this oscillator is not
+  // rendered while another oscillator at the same frequency keeps running.
+  // HoldPhase replaces the phase by its offset to the running oscillator;
+  // ReleasePhase turns the offset back into a phase, so the two oscillators
+  // come back with the phase relation they had.
+  // ReleaseTrianglePhase is for an oscillator rendered as a triangle.
+  float phase() const { return phase_; }
+  void HoldPhase(float running_phase) {
+    phase_ = WrapPhase(phase_ - running_phase);
+  }
+  void ReleaseTrianglePhase(float running_phase) {
+    phase_ = WrapPhase(phase_ + running_phase);
+    high_ = phase_ < 0.5f;
+  }
+  static inline float WrapPhase(float x) {
+    x -= static_cast<float>(static_cast<int32_t>(x));
+    return x < 0.0f ? x + 1.0f : x;
+  }
+
   void Init() {
     phase_ = 0.5f;
     next_sample_ = 0.0f;

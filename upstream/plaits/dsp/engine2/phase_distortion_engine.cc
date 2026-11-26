@@ -70,7 +70,20 @@ void PhaseDistortionEngine::Render(
   float* synced = &temp_buffer_[0];
   float* free_running = &temp_buffer_[2 * size];
   // OUT is the synced oscillator alone and AUX the free-running one alone.
-  // An output the caller does not read is not rendered: its oscillator holds.
+  // An output the caller does not read is not rendered; its oscillator keeps
+  // its phase relation to the other one.
+  // Release before hold: a jump from one end to the other does both, and
+  // the side that comes back is the reference for the one that stops.
+  if (parameters.resume & ENGINE_SKIP_AUX) {
+    modulator_.ReleasePhase(shaper_.master_phase());
+  } else if (parameters.resume & ENGINE_SKIP_OUT) {
+    shaper_.ReleasePhase(modulator_.master_phase());
+  }
+  if (parameters.suspend & ENGINE_SKIP_AUX) {
+    modulator_.HoldPhase(shaper_.master_phase());
+  } else if (parameters.suspend & ENGINE_SKIP_OUT) {
+    shaper_.HoldPhase(modulator_.master_phase());
+  }
   if (parameters.skip) {
     const bool main = !(parameters.skip & ENGINE_SKIP_OUT);
     float* phase = main ? synced : free_running;

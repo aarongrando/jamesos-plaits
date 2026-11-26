@@ -77,6 +77,8 @@ struct EngineParameters {
    * in the previous block and are read again from this one. */
   uint8_t skip;
   uint8_t resume;
+  /* Outputs read in the previous block and not from this one. */
+  uint8_t suspend;
 #if FM1_PLAITS_KIT_CACHE_NOTE_FREQUENCY
   float note_frequency;
   bool note_frequency_cached;

@@ -44,6 +44,24 @@ class GrainletOscillator {
   GrainletOscillator() { }
   ~GrainletOscillator() { }
 
+  // HoldPhase / ReleasePhase bracket blocks in which this oscillator is not
+  // rendered while another oscillator at the same frequency keeps running.
+  // HoldPhase replaces the phase by its offset to the running oscillator;
+  // ReleasePhase turns the offset back into a phase, so the two oscillators
+  // come back with the phase relation they had.
+  // The formant is synced to the carrier and is corrected by its next reset.
+  float carrier_phase() const { return carrier_phase_; }
+  void HoldPhase(float running_phase) {
+    carrier_phase_ = WrapPhase(carrier_phase_ - running_phase);
+  }
+  void ReleasePhase(float running_phase) {
+    carrier_phase_ = WrapPhase(carrier_phase_ + running_phase);
+  }
+  static inline float WrapPhase(float x) {
+    x -= static_cast<float>(static_cast<int32_t>(x));
+    return x < 0.0f ? x + 1.0f : x;
+  }
+
   void Init() {
     carrier_phase_ = 0.0f;
     formant_phase_ = 0.0f;

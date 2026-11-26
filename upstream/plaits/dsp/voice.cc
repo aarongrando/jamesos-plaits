@@ -261,18 +261,25 @@ void Voice::Render(
       engine_cv_);
   
   Engine* e = active_engine_;
+  bool engine_started = false;
   
   if (engine_index != previous_engine_index_ || reload_user_data_) {
     e = ActivateEngine(engine_index);
+    // A new engine renders both outputs in its first block, whatever the
+    // caller reads: that block sets the frequencies and the phase relations
+    // between its oscillators that a later suspend has to preserve.
+    rendered_output_skip_ = 0;
+    engine_started = true;
 
     out_post_processor_.Reset();
     previous_engine_index_ = engine_index;
     reload_user_data_ = false;
   }
   EngineParameters p;
-  const uint8_t skip = output_skip_;
+  const uint8_t skip = engine_started ? 0 : output_skip_;
   p.skip = skip;
   p.resume = rendered_output_skip_ & ~skip;
+  p.suspend = skip & ~rendered_output_skip_;
   rendered_output_skip_ = skip;
   if (p.resume & ENGINE_SKIP_OUT) out_post_processor_.Resume();
   if (p.resume & ENGINE_SKIP_AUX) aux_post_processor_.Resume();

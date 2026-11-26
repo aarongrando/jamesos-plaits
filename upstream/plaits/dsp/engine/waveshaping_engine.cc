@@ -74,7 +74,19 @@ void WaveshapingEngine::Render(
   
   // Start from bandlimited slope signal.
   slope_.Render<OSCILLATOR_SHAPE_SLOPE>(f0, pw, out, size);
-  triangle_.Render<OSCILLATOR_SHAPE_TRIANGLE>(f0, 0.5f, aux, size);
+  // The triangle oscillator, the sine and the second folder feed AUX only.
+  // While it is not rendered the triangle keeps its phase relation to the
+  // slope oscillator (read here after the slope's render, in both calls).
+  const bool render_aux = !(parameters.skip & ENGINE_SKIP_AUX);
+  if (parameters.suspend & ENGINE_SKIP_AUX) {
+    triangle_.HoldPhase(slope_.phase());
+  }
+  if (parameters.resume & ENGINE_SKIP_AUX) {
+    triangle_.ReleaseTrianglePhase(slope_.phase());
+  }
+  if (render_aux) {
+    triangle_.Render<OSCILLATOR_SHAPE_TRIANGLE>(f0, 0.5f, aux, size);
+  }
 
   // Try to estimate how rich the spectrum is, and reduce the range of the
   // waveshaping control accordingly.
@@ -96,6 +108,35 @@ void WaveshapingEngine::Render(
       &previous_wavefolder_gain_,
       0.03f + 0.46f * wavefolder_gain * wavefolder_gain_attenuation,
       size);
+  if (!render_aux) {
+  // OUT alone: the same slope, shaper and folder, nothing else.
+  for (size_t i = 0; i < size; ++i) {
+    float shape = shape_modulation.Next() * 3.9999f;
+    MAKE_INTEGRAL_FRACTIONAL(shape);
+    
+    const int16_t* shape_1 = lookup_table_i16_table[shape_integral];
+    const int16_t* shape_2 = lookup_table_i16_table[shape_integral + 1];
+    
+    float ws_index = 127.0f * out[i] + 128.0f;
+    MAKE_INTEGRAL_FRACTIONAL(ws_index)
+    ws_index_integral &= 255;
+    
+    float x0 = static_cast<float>(shape_1[ws_index_integral]) / 32768.0f;
+    float x1 = static_cast<float>(shape_1[ws_index_integral + 1]) / 32768.0f;
+    float x = x0 + (x1 - x0) * ws_index_fractional;
+
+    float y0 = static_cast<float>(shape_2[ws_index_integral]) / 32768.0f;
+    float y1 = static_cast<float>(shape_2[ws_index_integral + 1]) / 32768.0f;
+    float y = y0 + (y1 - y0) * ws_index_fractional;
+    
+    float mix = x + (y - x) * shape_fractional;
+    float index = mix * wf_gain_modulation.Next() + 0.5f;
+    float fold = InterpolateHermite(
+        lut_fold + 1, index, 512.0f);
+    out[i] = fold;
+  }
+  return;
+  }
   const float overtone_gain = parameters.timbre * (2.0f - parameters.timbre);
   ParameterInterpolator overtone_gain_modulation(
       &previous_overtone_gain_,

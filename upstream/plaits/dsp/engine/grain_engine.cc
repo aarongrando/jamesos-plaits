@@ -67,7 +67,24 @@ void GrainEngine::Render(
       max(1.0f - f0 * 24.0f, 0.0f);
   
   // OUT is the grainlet pair and AUX the Z oscillator; they share nothing.
-  // The side the caller does not read is not rendered and holds its state.
+  // The side the caller does not read is not rendered; its carrier keeps its
+  // phase relation to the other side's.
+  // Release before hold: a jump from one end to the other does both, and
+  // the side that comes back is the reference for the one that stops.
+  if (parameters.resume & ENGINE_SKIP_AUX) {
+    z_oscillator_.ReleasePhase(grainlet_[0].carrier_phase());
+  } else if (parameters.resume & ENGINE_SKIP_OUT) {
+    const float running = z_oscillator_.carrier_phase();
+    grainlet_[0].ReleasePhase(running);
+    grainlet_[1].ReleasePhase(running);
+  }
+  if (parameters.suspend & ENGINE_SKIP_AUX) {
+    z_oscillator_.HoldPhase(grainlet_[0].carrier_phase());
+  } else if (parameters.suspend & ENGINE_SKIP_OUT) {
+    const float running = z_oscillator_.carrier_phase();
+    grainlet_[0].HoldPhase(running);
+    grainlet_[1].HoldPhase(running);
+  }
   if (parameters.skip & ENGINE_SKIP_OUT) {
     RenderAuxAlone(parameters, aux, size);
     return;

@@ -409,6 +409,44 @@ class Particle {
 #endif
   }
  
+#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_SHARED_GATE && \
+    FM1_PLAITS_PARTICLE_LOCAL_RNG && FM1_PARTICLE_FAST_BANDPASS && \
+    FM1_PARTICLE_SKIP_SILENT && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
+#define FM1_PARTICLE_HAS_RENDER_AUX_ONLY 1
+  // Render() for a caller that reads only AUX (the raw impulses): the same
+  // events, impulse values and random draws in the same order, without the
+  // band-pass filter that feeds OUT. The filter is left as it was; Init() it
+  // before OUT is rendered again.
+  inline void RenderAuxOnly(
+      const ParticleRandomGate& random_gate,
+      float gain,
+      float* aux,
+      size_t size,
+      uint32_t* local_random_state) {
+    uint32_t rng = *local_random_state;
+    uint32_t random_word = ParticleRandomWord(&rng) | random_gate.disable;
+    bool force_first_event = random_gate.force_first_event;
+    bool can_radomize_frequency = true;
+    while (size--) {
+      if (force_first_event || random_gate.always ||
+          random_word <= random_gate.threshold) {
+        const float u = force_first_event
+            ? random_gate.density : ParticleRandomFloatFromWord(random_word);
+        *aux += u * gain;
+        if (can_radomize_frequency) {
+          // The draw that picks this block's filter cutoff.
+          (void)ParticleRandomFloat(&rng);
+          can_radomize_frequency = false;
+        }
+        force_first_event = false;
+      }
+      ++aux;
+      random_word = ParticleRandomWord(&rng) | random_gate.disable;
+    }
+    *local_random_state = rng;
+  }
+#endif
+
  private:
 #if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_SHARED_GATE && \
     FM1_PLAITS_PARTICLE_LOCAL_RNG && FM1_PARTICLE_FAST_BANDPASS && \
