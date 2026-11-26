@@ -69,6 +69,20 @@ void SnareDrumEngine::Render(
   const fm1_drum_profile_scope_t main_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_MAIN, static_cast<uint32_t>(size));
 #endif
+  // OUT is the analog snare and AUX the synthetic one. The snare the caller
+  // does not read is not rendered. Each draws one random number per sample
+  // from the shared sequence, so the skipped one's draws are still taken and
+  // the other snare's noise keeps its exact values. A snare read again
+  // starts from rest instead of resuming a held tail.
+  if (parameters.resume & ENGINE_SKIP_OUT) analog_snare_drum_.Init();
+  if (parameters.resume & ENGINE_SKIP_AUX) synthetic_snare_drum_.Init();
+  if (parameters.skip & ENGINE_SKIP_OUT) {
+#if FM1_PLAITS_KIT_LOCAL_RNG
+    for (size_t i = 0; i < size; ++i) KitRandomWord(&local_random_state);
+#else
+    for (size_t i = 0; i < size; ++i) Random::GetWord();
+#endif
+  } else
   analog_snare_drum_.Render(
       sustain,
       parameters.trigger & TRIGGER_RISING_EDGE,
@@ -89,6 +103,13 @@ void SnareDrumEngine::Render(
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_AUX, static_cast<uint32_t>(size));
 #endif
   
+  if (parameters.skip & ENGINE_SKIP_AUX) {
+#if FM1_PLAITS_KIT_LOCAL_RNG
+    for (size_t i = 0; i < size; ++i) KitRandomWord(&local_random_state);
+#else
+    for (size_t i = 0; i < size; ++i) Random::GetWord();
+#endif
+  } else
   synthetic_snare_drum_.Render(
       sustain,
       parameters.trigger & TRIGGER_RISING_EDGE,

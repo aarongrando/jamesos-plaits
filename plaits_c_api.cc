@@ -401,6 +401,34 @@ static inline float RenderSourceCubic(const SourceCubicCache& cache, float t) {
 }
 #endif
 
+/* Tell the voice which output the mix will not read: AUX with the mix at 0,
+ * OUT with it at full. The voice and the engines then leave that side
+ * unrendered. When a side comes back into the mix, the frames still queued
+ * from before hold nothing valid for it, so they are given silence there. */
+inline void SelectOutputs(PlaitsState* s, uint32_t aux_mix_q15) {
+#if FM1_PLAITS_SKIP_UNUSED_OUTPUT
+  const uint8_t skip = !aux_mix_q15 ? plaits::ENGINE_SKIP_AUX
+      : aux_mix_q15 >= 32767u ? plaits::ENGINE_SKIP_OUT : 0;
+  const uint8_t stale = s->voice.rendered_output_skip() & ~skip;
+  if (stale) {
+    for (uint32_t i = 0; i < s->fifo_count; ++i) {
+      if (stale & plaits::ENGINE_SKIP_OUT) s->fifo[i].out = 0;
+      if (stale & plaits::ENGINE_SKIP_AUX) s->fifo[i].aux = 0;
+    }
+#if FM1_PLAITS_SRC_LAGRANGE4 && !FM1_PLAITS_NATIVE_RATE
+    for (uint32_t i = 0; i < 2u; ++i) {
+      if (stale & plaits::ENGINE_SKIP_OUT) s->history[i].out = 0;
+      if (stale & plaits::ENGINE_SKIP_AUX) s->history[i].aux = 0;
+    }
+#endif
+  }
+  s->voice.set_output_skip(skip);
+#else
+  (void)s;
+  (void)aux_mix_q15;
+#endif
+}
+
 void AppendFrames(PlaitsState* s, const plaits::Patch& patch,
                   plaits::Modulations& mod, uint32_t frames) {
   if (!frames || frames > kMaxRenderFrames ||
@@ -456,6 +484,7 @@ inline void RenderPreparedChunk(PlaitsState* s,
                                 uint32_t n) {
   if (aux_mix_q15 > 32767u) aux_mix_q15 = 32767u;
   const uint32_t out_gain = 32767u - aux_mix_q15;
+  SelectOutputs(s, aux_mix_q15);
   uint32_t index = 0u;
   uint32_t phase_remainder = s->phase_q16;
 #if FM1_PLAITS_SRC_LAGRANGE4 && FM1_PLAITS_SRC_ROLLING_CACHE && \
@@ -891,6 +920,7 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
   mod.level_patched = true;
   if (aux_mix_q15 > 32767u) aux_mix_q15 = 32767u;
   const uint32_t out_gain = 32767u - aux_mix_q15;
+  SelectOutputs(s, aux_mix_q15);
   uint32_t index = 0u;
   uint32_t phase_remainder = s->phase_q16;
 #if FM1_PLAITS_SRC_LAGRANGE4 && FM1_PLAITS_SRC_ROLLING_CACHE && \

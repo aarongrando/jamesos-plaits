@@ -71,6 +71,7 @@ void ChiptuneEngine::Render(
   const float shape = parameters.morph * 0.995f;
   const bool clocked = !trigger_unpatched;
   float root_transposition = 1.0f;
+  uint8_t skip = 0;
   
   *already_enveloped = clocked;
   
@@ -89,7 +90,10 @@ void ChiptuneEngine::Render(
     const float note_f0 = f0 * chords_.sorted_ratio(
         arpeggiator_.note()) * octave;
     root_transposition = octave;
-    voice_[0].Render(note_f0, shape, out, size);
+    // Clocked: OUT is this one voice and AUX the bass note below. A side the
+    // caller does not read is not rendered; the shared envelope still runs.
+    skip = parameters.skip;
+    if (!(skip & ENGINE_SKIP_OUT)) voice_[0].Render(note_f0, shape, out, size);
   } else {
     float ratios[kChordNumVoices];
     float amplitudes[kChordNumVoices];
@@ -111,7 +115,9 @@ void ChiptuneEngine::Render(
   }
   
   // Render bass note.
-  bass_.Render(f0 * 0.5f * root_transposition, aux, size);
+  if (!(skip & ENGINE_SKIP_AUX)) {
+    bass_.Render(f0 * 0.5f * root_transposition, aux, size);
+  }
   
   // Apply envelope if necessary.
   if (envelope_shape_ != NO_ENVELOPE) {
@@ -121,6 +127,19 @@ void ChiptuneEngine::Render(
     float aux_envelope_amount = envelope_shape_ * 20.0f;
     CONSTRAIN(aux_envelope_amount, 0.0f, 1.0f);
     
+    if (skip & ENGINE_SKIP_AUX) {
+      for (size_t i = 0; i < size; ++i) {
+        ONE_POLE(aux_envelope_amount_, aux_envelope_amount, 0.01f);
+        envelope_state_ *= decay;
+        out[i] *= envelope_state_;
+      }
+    } else if (skip & ENGINE_SKIP_OUT) {
+      for (size_t i = 0; i < size; ++i) {
+        ONE_POLE(aux_envelope_amount_, aux_envelope_amount, 0.01f);
+        envelope_state_ *= decay;
+        aux[i] *= 1.0f + aux_envelope_amount_ * (envelope_state_ - 1.0f);
+      }
+    } else
     for (size_t i = 0; i < size; ++i) {
       ONE_POLE(aux_envelope_amount_, aux_envelope_amount, 0.01f);
       envelope_state_ *= decay;

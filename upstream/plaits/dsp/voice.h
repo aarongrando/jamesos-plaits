@@ -95,6 +95,12 @@ class ChannelPostProcessor {
     limiter_.Init();
   }
 
+  /* After blocks in which this channel was not processed: drop the stale
+   * filter history, keep the prepared coefficients. */
+  void Resume() {
+    lpg_.ResetFilterState();
+  }
+
   bool PrepareLpgCoefficients(float frequency) {
     return lpg_.PrepareFilter(frequency);
   }
@@ -191,6 +197,10 @@ class Voice {
   void ReloadUserData() {
     reload_user_data_ = true;
   }
+  /* Outputs whose frames the caller will not read (ENGINE_SKIP_*). Their
+   * Frame fields are left unwritten by Render. */
+  void set_output_skip(uint8_t skip) { output_skip_ = skip; }
+  uint8_t rendered_output_skip() const { return rendered_output_skip_; }
   void Render(
       const Patch& patch,
       const Modulations& modulations,
@@ -270,6 +280,10 @@ class Voice {
   stmlib::HysteresisQuantizer2 engine_quantizer_;
   
   bool reload_user_data_;
+  /* Outputs the caller does not read (ENGINE_SKIP_*): requested for the next
+   * Render, and used by the last one. They sit in existing padding. */
+  uint8_t output_skip_;
+  uint8_t rendered_output_skip_;
   int previous_engine_index_;
   float engine_cv_;
   

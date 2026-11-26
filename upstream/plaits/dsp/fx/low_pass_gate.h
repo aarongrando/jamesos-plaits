@@ -48,6 +48,10 @@ class LowPassGate {
     filter_.Init();
   }
 
+  void ResetFilterState() {
+    filter_.Reset();
+  }
+
   bool PrepareFilter(float frequency) {
     return filter_.set_f_q_if_changed<stmlib::FREQUENCY_DIRTY>(frequency, 0.4f);
   }

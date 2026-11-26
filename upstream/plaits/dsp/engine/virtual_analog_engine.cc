@@ -185,11 +185,19 @@ void VirtualAnalogEngine::Render(
   float pw = 0.5f + (parameters.morph - 0.66f) * 1.46f;
   CONSTRAIN(pw, 0.5f, 0.995f);
   
-  // Render monster sync to AUX.
-  primary_.RenderDualWave(primary_f, primary_sync_f, pw, shape, out, size);
-  auxiliary_.RenderDualWave(auxiliary_f, auxiliary_sync_f, pw, shape, aux, size);
-  for (size_t i = 0; i < size; ++i) {
-    aux[i] = (aux[i] - out[i]) * 0.5f;
+  // Render monster sync to AUX. Nothing below reads it, so it is left out
+  // when the caller does not read AUX; OUT's two oscillators are left out
+  // when the caller does not read OUT. Skipped oscillators hold their phase.
+  if (!(parameters.skip & ENGINE_SKIP_AUX)) {
+    primary_.RenderDualWave(primary_f, primary_sync_f, pw, shape, out, size);
+    auxiliary_.RenderDualWave(
+        auxiliary_f, auxiliary_sync_f, pw, shape, aux, size);
+    for (size_t i = 0; i < size; ++i) {
+      aux[i] = (aux[i] - out[i]) * 0.5f;
+    }
+  }
+  if (parameters.skip & ENGINE_SKIP_OUT) {
+    return;
   }
   
   // Render double varishape to OUT.
