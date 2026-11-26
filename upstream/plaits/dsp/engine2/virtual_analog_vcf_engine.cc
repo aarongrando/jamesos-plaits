@@ -103,7 +103,14 @@ static __attribute__((always_inline)) inline float VcfReciprocal(float x) {
  * (3 * 36 and 27 + 9 * 9 are both 108), so clamping the argument first gives
  * the same values as the two range tests. */
 static __attribute__((always_inline)) inline float VcfSoftClip(float x) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  /* pi32v2-llvm (LLVM 23) lowers fmaxf/fminf to libm calls (from RAM code);
+   * JieLi's clang 4 emits the core's fmax/fmin instructions. Emit those. */
+  __asm__("%0 = fmax(%1, %2)" : "=r"(x) : "r"(x), "r"(-3.0f));
+  __asm__("%0 = fmin(%1, %2)" : "=r"(x) : "r"(x), "r"(3.0f));
+#else
   x = __builtin_fminf(__builtin_fmaxf(x, -3.0f), 3.0f);
+#endif
   return x * (27.0f + x * x) / (27.0f + 9.0f * x * x);
 }
 
