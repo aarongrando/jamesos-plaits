@@ -220,15 +220,13 @@ void Voice::Render(
   if (size == kBlockSize) {
     trigger_value = trigger_delay_.Read(kTriggerDelay);
   } else {
-#if FM1_MODAL20_RENDER_CHUNK24
-    /* The one-block correction is only for selected Modal at 24 frames. */
-    const int trigger_delay_frames =
-        patch.engine == 20 ? kTriggerDelay + 1 : kTriggerDelay;
-#else
-    const int trigger_delay_frames = kTriggerDelay;
-#endif
-    const float trigger_delay_blocks =
-        static_cast<float>(trigger_delay_frames * kBlockSize) /
+    /* Read(1) is this call's own trigger, so the official 12-frame
+     * Read(kTriggerDelay) lags by (kTriggerDelay - 1) calls of 12 frames.
+     * Keep that lag in frames at any call size: 3.0 calls at 24 frames (the
+     * value the former Modal-only "+1" produced; plain kTriggerDelay * 12 / 24
+     * read 2.5 and fired one 24-frame call early). */
+    const float trigger_delay_blocks = 1.0f +
+        static_cast<float>((kTriggerDelay - 1) * kBlockSize) /
         control_step_frames;
     trigger_value = trigger_delay_.Read(trigger_delay_blocks);
   }

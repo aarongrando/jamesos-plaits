@@ -154,8 +154,11 @@
 #error "FM1_PLAITS_CAPI_FIXED_PATCH must be 0 or 1"
 #endif
 
-/* Experimental correction for fixed per-sample/per-render smoothing
- * constants. */
+/* Rate calibration for fixed per-sample/per-render smoothing constants.
+ * The target is the official constants as they behave at 44.1 kHz: a 44.1 kHz
+ * source uses the official literals unchanged, and 32/38.4/48 kHz use values
+ * rescaled to the same time constants. Sites with per-rate literals list
+ * every supported rate and fail to compile for any other rate. */
 #ifndef FM1_PLAITS_RATE_TIME_CALIBRATION
 #define FM1_PLAITS_RATE_TIME_CALIBRATION 1
 #endif

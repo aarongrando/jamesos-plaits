@@ -158,10 +158,15 @@ void ApplyCachedTargets(float* amplitudes, const int* indices, size_t count,
 #if FM1_PLAITS_RATE_TIME_CALIBRATION
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     ONE_POLE(amplitudes[j], targets[i], 0.00137786439f);
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+    /* Reference rate: the official Mutable Instruments constant. */
+    ONE_POLE(amplitudes[j], targets[i], 0.001f);
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
     ONE_POLE(amplitudes[j], targets[i], 0.00091878734f);
-#else
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 38400
     ONE_POLE(amplitudes[j], targets[i], 0.00114835224f);
+#else
+#error "Additive amplitude smoothing has no rate calibration for this source rate"
 #endif
 #else
     ONE_POLE(amplitudes[j], targets[i], 0.001f);
@@ -248,10 +253,15 @@ void AdditiveEngine::UpdateAmplitudes(
     /* Match the reference 44.1 kHz smoothing interval for this block update. */
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     ONE_POLE(amplitudes[j], gain, 0.00137786439f);
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+    /* Reference rate: the official Mutable Instruments constant. */
+    ONE_POLE(amplitudes[j], gain, 0.001f);
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
     ONE_POLE(amplitudes[j], gain, 0.00091878734f);
-#else
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 38400
     ONE_POLE(amplitudes[j], gain, 0.00114835224f);
+#else
+#error "Additive amplitude smoothing has no rate calibration for this source rate"
 #endif
 #else
     ONE_POLE(amplitudes[j], gain, 0.001f);
@@ -392,11 +402,23 @@ void AdditiveEngine::Render(
 #define FM1_HARMONIC_UPDATE_AMPLITUDES(c, s, b, a, indices, count, margin, offset) \
   UpdateAmplitudes((c), (s), (b), (a), (indices), (count), (margin))
 #endif
+  // The official engine smooths the amplitudes once per 12-frame render.
+  // A 24-frame render (PLAITS_USE_RENDER_CHUNK24) therefore takes two full
+  // smoothing steps with this call's controls, exactly as two official
+  // 12-frame calls would. The step is ONE_POLE followed by normalization,
+  // so a single step with a squared coefficient would not be equivalent.
+#if PLAITS_USE_RENDER_CHUNK24
+  const int amplitude_steps = size == kMaxBlockSize ? 2 : 1;
+#else
+  const int amplitude_steps = 1;
+#endif
 #if FM1_HARMONIC_TRIPLE_RECURRENCE
-  FM1_HARMONIC_UPDATE_AMPLITUDES(
+  for (int step = 0; step < amplitude_steps; ++step)
+    FM1_HARMONIC_UPDATE_AMPLITUDES(
       centroid, slope, bumps, &amplitudes_[0], integer_harmonics, 24,
       shared_margin, 0);
-  FM1_HARMONIC_UPDATE_AMPLITUDES(
+  for (int step = 0; step < amplitude_steps; ++step)
+    FM1_HARMONIC_UPDATE_AMPLITUDES(
       centroid, slope, bumps, &amplitudes_[24], organ_harmonics, 8,
       shared_margin, 24);
 
@@ -445,10 +467,12 @@ void AdditiveEngine::Render(
   }
 #endif
 #elif FM1_HARMONIC_SHARED_RECURRENCE
-  FM1_HARMONIC_UPDATE_AMPLITUDES(
+  for (int step = 0; step < amplitude_steps; ++step)
+    FM1_HARMONIC_UPDATE_AMPLITUDES(
       centroid, slope, bumps, &amplitudes_[0], integer_harmonics, 24,
       shared_margin, 0);
-  FM1_HARMONIC_UPDATE_AMPLITUDES(
+  for (int step = 0; step < amplitude_steps; ++step)
+    FM1_HARMONIC_UPDATE_AMPLITUDES(
       centroid, slope, bumps, &amplitudes_[24], organ_harmonics, 8,
       shared_margin, 24);
 
@@ -462,13 +486,15 @@ void AdditiveEngine::Render(
     harmonic_oscillator_[2].Render<1>(f0, &amplitudes_[24], aux, size);
   }
 #else
-  FM1_HARMONIC_UPDATE_AMPLITUDES(
+  for (int step = 0; step < amplitude_steps; ++step)
+    FM1_HARMONIC_UPDATE_AMPLITUDES(
       centroid, slope, bumps, &amplitudes_[0], integer_harmonics, 24,
       shared_margin, 0);
   harmonic_oscillator_[0].Render<1>(f0, &amplitudes_[0], out, size);
   harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
 
-  FM1_HARMONIC_UPDATE_AMPLITUDES(
+  for (int step = 0; step < amplitude_steps; ++step)
+    FM1_HARMONIC_UPDATE_AMPLITUDES(
       centroid, slope, bumps, &amplitudes_[24], organ_harmonics, 8,
       shared_margin, 24);
 

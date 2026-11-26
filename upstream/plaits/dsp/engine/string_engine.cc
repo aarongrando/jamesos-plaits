@@ -35,9 +35,15 @@ namespace plaits {
 using namespace std;
 using namespace stmlib;
 
-// Preserve the reference 14-sample pitch transition smoothing at 48 kHz.
+// The official code delays pitch changes by 14 render calls. At the 44.1 kHz
+// reference source rate use that count exactly; other experimental source
+// rates preserve the 14-call delay as timed at 48 kHz.
+#if PLAITS_INTERNAL_SAMPLE_RATE == 44100
+static const size_t kF0DelaySamples = 14u;
+#else
 static const size_t kF0DelaySamples =
     (14u * kSampleRateHz + 24000u) / 48000u;
+#endif
 
 PLAITS_COLD_INIT_ATTR void StringEngine::Init(BufferAllocator* allocator) {
   temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize);
