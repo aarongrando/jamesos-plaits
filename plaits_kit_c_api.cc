@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * Uses the original Plaits BassDrumEngine, SnareDrumEngine, and HiHatEngine.
+ * Uses the original Plaits BassDrumEngine, SnareDrumEngine, HiHatEngine and
+ * ModalEngine. Each of the twelve sounds is one row of kVoiceRecipe below.
  * Copyright for upstream DSP remains with Emilie Gillet under MIT.
  */
 #include "plaits_kit_c_api.h"
@@ -12,6 +13,7 @@
 #include "plaits/dsp/engine/bass_drum_engine.h"
 #include "plaits/dsp/engine/snare_drum_engine.h"
 #include "plaits/dsp/engine/hi_hat_engine.h"
+#include "plaits/dsp/engine/modal_engine.h"
 #include "stmlib/utils/random.h"
 #include "stmlib/utils/buffer_allocator.h"
 
@@ -67,9 +69,6 @@
 
 namespace {
 static const uint32_t kLanes = BR_DRUM_LANES;
-static const uint32_t kBassVoices = 1u;
-static const uint32_t kSnareVoices = 2u;
-static const uint32_t kHatVoices = 2u;
 /* Two source-frame history values replace two FIFO slots when cubic SRC is
  * enabled; the source-render chunks still have ample append headroom. */
 static const uint32_t kFifo =
@@ -218,10 +217,20 @@ struct Lane {
 #endif
   float fifo[kFifo];
 };
+/* One engine per lane. A lane is monophonic and its engine is rebuilt on every
+ * hit, so lane 4's two kinds of sound (the cymbal on the hi-hat engine, the tom
+ * and percussion on the modal engine) share one slot instead of holding both. */
+union Lane3Engine {
+  plaits::HiHatEngine hat;
+  plaits::ModalEngine modal;
+  Lane3Engine() {}
+  ~Lane3Engine() {}  /* the kit state is never destroyed; engines hold no resources */
+};
 struct KitState {
-  plaits::BassDrumEngine bass[kBassVoices];
-  plaits::SnareDrumEngine snare[kSnareVoices];
-  plaits::HiHatEngine hat[kHatVoices];
+  plaits::BassDrumEngine bass;
+  plaits::SnareDrumEngine snare;
+  plaits::HiHatEngine hat;
+  Lane3Engine lane3;
   float scratch[plaits::kMaxBlockSize * 2u];
   float out[plaits::kMaxBlockSize];
   float aux[plaits::kMaxBlockSize];
@@ -282,6 +291,11 @@ static int32_t clamp_pitch_delta(int32_t x) {
   return x < -24 ? -24 : x > 24 ? 24 : x;
 }
 static float unit(uint32_t x) { return static_cast<float>(clamp127(x)) * (1.0f / 127.0f); }
+static float clamp01(float x) { return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x; }
+/* Where the first three engines' harmonics control has always rested at centred
+ * knobs: 70% of a centred DECAY plus 30% of a centred SNAP. Kept as this sum so
+ * those sounds stay bit-identical at the default DECAY. */
+static float LegacyHarmonicsCentre() { return unit(64u) * 0.70f + unit(64u) * 0.30f; }
 static uint32_t source_sample_count(uint32_t home_gate_frames,
                                     uint32_t gate_frames,
                                     uint32_t gate_fade, uint32_t age,
@@ -388,24 +402,60 @@ static int32_t scale_float_output_by_lane_gain(float value,
 }
 #endif
 static const uint32_t kCanonicalNotes[kLanes] = {36u, 38u, 46u, 49u};
-static uint32_t engine_role(uint32_t voice_id) {
-  return voice_id == BR_DRUM_KCK1 || voice_id == BR_DRUM_KCK2 ||
-             voice_id == BR_DRUM_KCK3 ? 0u :
-         voice_id == BR_DRUM_SNAR || voice_id == BR_DRUM_CLAP ||
-             voice_id == BR_DRUM_PERC || voice_id == BR_DRUM_RIM ||
-             voice_id == BR_DRUM_TOM ? 1u : 2u;
+/* The recipe of each sound: which engine plays it, how far it sits from its
+ * lane's note, how the engine's two outputs are blended, and where the engine's
+ * three controls rest when the kit's knobs are centred (64).
+ *
+ *   timbre    = TIMBRE    + timbre_bias
+ *   harmonics = harmonics_centre + (HARMONICS - centre) * harmonics_span
+ *   morph     = MORPH     + morph_bias + (DECAY - centre) * kDecayToMorph, up to morph_max
+ *
+ * On every engine morph is the length of the hit, so the track's DECAY reaches
+ * it too. A bias of zero leaves the engine exactly where the knob puts it. */
+enum EngineKind { kEngineBass, kEngineSnare, kEngineHat, kEngineModal };
+struct VoiceRecipe {
+  uint8_t engine;
+  int8_t note_offset;      /* semitones from the lane's note */
+  uint8_t extra_strikes;   /* further hits 10 ms apart (the clap) */
+  float main_mix, aux_mix; /* OUT and AUX share of the lane's signal */
+  float timbre_bias, morph_bias;
+  float morph_max;         /* longest hit the knobs can reach (1 = the engine's own limit) */
+  float harmonics_centre;  /* below zero: the legacy centre, see LegacyHarmonicsCentre() */
+  float harmonics_span;
+};
+static const float kDecayToMorph = 0.50f;
+static const VoiceRecipe kVoiceRecipe[BR_DRUM_VOICE_COUNT] = {
+  /* engine        note strikes  OUT    AUX   timbre   morph    max   harm   span */
+  { kEngineBass, 0, 0u, 0.65f, 0.35f, 0.00f, 0.00f, 1.00f, -1.0f, 0.70f },  /* KICK1 */
+  { kEngineBass, 12, 0u, 0.65f, 0.35f, 0.00f, 0.00f, 1.00f, -1.0f, 0.70f },  /* KICK2 */
+  { kEngineSnare, 0, 0u, 0.82f, 0.18f, 0.00f, 0.00f, 1.00f, -1.0f, 0.70f },  /* SNARE */
+  { kEngineSnare, 0, 3u, 0.72f, 0.28f, 0.00f, 0.00f, 1.00f, -1.0f, 0.70f },  /* CLAP */
+  { kEngineHat, 0, 0u, 0.65f, 0.35f, 0.00f, 0.00f, 1.00f, -1.0f, 0.70f },  /* OHAT */
+  /* Closed: the open hat's tone, about a quarter of its length. */
+  { kEngineHat, -4, 0u, 0.65f, 0.35f, 0.00f, -0.30f, 1.00f, -1.0f, 0.70f },  /* CHAT */
+  /* Cymbal: rings about twice as long as the open hat. */
+  { kEngineHat, -12, 0u, 0.28f, 0.72f, 0.00f, 0.20f, 1.00f, -1.0f, 0.70f },  /* CYMB */
+  /* Percussion: a struck block. Stiff, inharmonic modes, short. */
+  { kEngineModal, 12, 0u, 0.35f, 0.00f, -0.09f, -0.27f, 0.55f, 0.70f, 0.70f }, /* PERC */
+  { kEngineBass, -5, 0u, 0.65f, 0.35f, 0.00f, 0.00f, 1.00f, -1.0f, 0.70f },  /* KICK3 */
+  /* Rim: the snare an octave up, half its length. */
+  { kEngineSnare, 12, 0u, 0.50f, 0.50f, 0.00f, -0.24f, 1.00f, -1.0f, 0.70f },  /* RIM */
+  /* Pedal: between closed and open. */
+  { kEngineHat, 12, 0u, 0.84f, 0.16f, 0.00f, -0.22f, 1.00f, -1.0f, 0.70f },  /* PHAT */
+  /* Tom: a dull strike on slightly stretched modes, a fifth above the kick. */
+  { kEngineModal, -5, 0u, 0.42f, 0.00f, -0.28f, -0.24f, 0.55f, 0.55f, 0.70f }, /* TOM */
+};
+static inline const VoiceRecipe &recipe(uint32_t voice_id) {
+  return kVoiceRecipe[voice_id < BR_DRUM_VOICE_COUNT ? voice_id : 0u];
 }
-static uint32_t role_slot(uint32_t lane, uint32_t voice_id) {
-  if (lane == 3u) return 1u;
-  (void)voice_id;
-  return 0u;
-}
+/* Lanes 1 to 3 always hold their own engine. Lane 4 holds whichever of its two
+ * the last hit built (trigger_lane), which is the one its voice_id names. */
 static plaits::Engine *engine(KitState *s, uint32_t lane, uint32_t voice_id) {
-  const uint32_t r = engine_role(voice_id);
-  const uint32_t slot = role_slot(lane, voice_id);
-  return r == 0u ? static_cast<plaits::Engine*>(&s->bass[0]) :
-         r == 1u ? static_cast<plaits::Engine*>(&s->snare[slot]) :
-                   static_cast<plaits::Engine*>(&s->hat[slot]);
+  if (lane == 0u) return &s->bass;
+  if (lane == 1u) return &s->snare;
+  if (lane == 2u) return &s->hat;
+  if (recipe(voice_id).engine == kEngineModal) return &s->lane3.modal;
+  return &s->lane3.hat;
 }
 static void start_tail_fade(Lane *l) {
   if (l->active && l->last_output) {
@@ -432,8 +482,14 @@ static void init_one_engine(KitState *s, plaits::Engine *e) {
 static void trigger_lane(KitState *s, uint32_t lane, uint32_t voice_id,
                          uint32_t velocity) {
   Lane *l = &s->lane[lane];
-  /* Every logical role owns exactly one resident engine slot. Reinitialize
-   * that slot on retrigger/choice changes, never leaving an alternate tail. */
+  /* Every lane owns exactly one engine slot. Rebuild it on every hit and on a
+   * change of sound, never leaving another sound's tail behind. */
+  if (lane == 3u) {
+    if (recipe(voice_id).engine == kEngineModal)
+      new (&s->lane3.modal) plaits::ModalEngine;
+    else
+      new (&s->lane3.hat) plaits::HiHatEngine;
+  }
   init_one_engine(s, engine(s, lane, voice_id));
   l->voice_id = voice_id;
   l->voice_override = l->pending_voice_id < BR_DRUM_VOICE_COUNT;
@@ -449,7 +505,7 @@ static void trigger_lane(KitState *s, uint32_t lane, uint32_t voice_id,
   if (!l->velocity) l->velocity = 1u;
   l->gate_edge = 1u;
   l->age = l->silent = 0u;
-  l->clap_remaining = voice_id == BR_DRUM_CLAP ? 3u : 0u;
+  l->clap_remaining = recipe(voice_id).extra_strikes;
   l->clap_wait = kClapWaitFrames; /* additional strikes remain 10 ms apart */
   l->fifo_count = 0u;
   l->phase = 0u;
@@ -461,14 +517,8 @@ static void render_source(KitState *s, uint32_t lane, const br_sound_t *sound,
                          uint32_t count, float *dst) {
   Lane *l = &s->lane[lane];
   plaits::EngineParameters p = {};
-  const int32_t note_offset = l->voice_id == BR_DRUM_KCK2 ? 12 :
-      l->voice_id == BR_DRUM_KCK3 ? -5 :
-      l->voice_id == BR_DRUM_PERC ? 7 :
-      l->voice_id == BR_DRUM_RIM ? 12 :
-      l->voice_id == BR_DRUM_PEDL ? 12 :
-      l->voice_id == BR_DRUM_CLOS ? -4 :
-      l->voice_id == BR_DRUM_CYMB ? -12 :
-      l->voice_id == BR_DRUM_TOM ? -12 : 0;
+  const VoiceRecipe &r = recipe(l->voice_id);
+  const int32_t note_offset = r.note_offset;
   p.note = static_cast<float>(l->note) +
       static_cast<float>(sound->tune + l->pitch_delta + note_offset);
 #if FM1_PLAITS_KIT_CACHE_NOTE_FREQUENCY
@@ -480,14 +530,15 @@ static void render_source(KitState *s, uint32_t lane, const br_sound_t *sound,
   p.note_frequency = l->cached_note_frequency;
   p.note_frequency_cached = true;
 #endif
-  /* HARMONICS offsets the existing decay/snap contour. Its saved default of
-     64 preserves the prior kit voicing to within control quantization. */
-  p.timbre = unit(sound->timbre);
-  p.morph = unit(sound->color);
-  p.harmonics = unit(sound->decay) * 0.70f + unit(64u) * 0.30f /* SNAP has no knob on the Plaits kit: its neutral value, not a hidden one */ +
-      (unit(sound->plaits_harmonics) - unit(64u)) * 0.70f;
-  if (p.harmonics < 0.0f) p.harmonics = 0.0f;
-  if (p.harmonics > 1.0f) p.harmonics = 1.0f;
+  p.timbre = clamp01(unit(sound->timbre) + r.timbre_bias);
+  p.morph = clamp01(unit(sound->color) + r.morph_bias +
+      (unit(sound->decay) - unit(64u)) * kDecayToMorph);
+  /* The modal engine would ring for over 20 s at full length; hold it near the
+   * kick's longest tail so a lane always falls quiet. */
+  if (p.morph > r.morph_max) p.morph = r.morph_max;
+  p.harmonics = clamp01(
+      (r.harmonics_centre < 0.0f ? LegacyHarmonicsCentre() : r.harmonics_centre) +
+      (unit(sound->plaits_harmonics) - unit(64u)) * r.harmonics_span);
   p.accent = unit(l->velocity);
   uint32_t written = 0u;
   while (written < count) {
@@ -508,9 +559,8 @@ static void render_source(KitState *s, uint32_t lane, const br_sound_t *sound,
     const uint32_t old_random = stmlib::Random::state();
     stmlib::Random::Seed(l->random_state);
 #if BR_PLAITS_KIT_KICK_SYNTH_RATE2
-    if (l->voice_id == BR_DRUM_KCK1 || l->voice_id == BR_DRUM_KCK2 ||
-        l->voice_id == BR_DRUM_KCK3) {
-      s->bass[0].RenderKitRate2(p, s->out, s->aux, chunk,
+    if (r.engine == kEngineBass) {
+      s->bass.RenderKitRate2(p, s->out, s->aux, chunk,
                                 &already_enveloped);
     } else {
       engine(s, lane, l->voice_id)->Render(p, s->out, s->aux, chunk,
@@ -525,14 +575,7 @@ static void render_source(KitState *s, uint32_t lane, const br_sound_t *sound,
     l->gate_edge = 0u;
     /* Voice stays fixed during this source chunk. Preserve the original
      * floating-point coefficients and operation order for each output. */
-    float main_mix, aux_mix;
-    if (l->voice_id == BR_DRUM_CLAP) { main_mix = 0.72f; aux_mix = 0.28f; }
-    else if (l->voice_id == BR_DRUM_RIM) { main_mix = 0.50f; aux_mix = 0.50f; }
-    else if (l->voice_id == BR_DRUM_SNAR || l->voice_id == BR_DRUM_PERC) { main_mix = 0.82f; aux_mix = 0.18f; }
-    else if (l->voice_id == BR_DRUM_TOM) { main_mix = 0.92f; aux_mix = 0.08f; }
-    else if (l->voice_id == BR_DRUM_PEDL) { main_mix = 0.84f; aux_mix = 0.16f; }
-    else if (l->voice_id == BR_DRUM_CYMB) { main_mix = 0.28f; aux_mix = 0.72f; }
-    else { main_mix = 0.65f; aux_mix = 0.35f; }
+    const float main_mix = r.main_mix, aux_mix = r.aux_mix;
     for (uint32_t i = 0; i < chunk; ++i) {
       float v = main_mix * s->out[i] + aux_mix * s->aux[i];
       if (v > 2.0f) v = 2.0f;
@@ -695,11 +738,11 @@ __attribute__((minsize, noinline)) void plaits_kit_init(void *state, uint32_t se
   memset(state, 0, sizeof(KitState));
   KitState *s = new (state) KitState;
   s->seed = seed ? seed : 1u;
-  init_one_engine(s, &s->bass[0]);
-  init_one_engine(s, &s->snare[0]);
-  init_one_engine(s, &s->snare[1]);
-  init_one_engine(s, &s->hat[0]);
-  init_one_engine(s, &s->hat[1]);
+  new (&s->lane3.hat) plaits::HiHatEngine;
+  init_one_engine(s, &s->bass);
+  init_one_engine(s, &s->snare);
+  init_one_engine(s, &s->hat);
+  init_one_engine(s, &s->lane3.hat);
   for (uint32_t i = 0; i < kLanes; ++i) {
     s->lane[i].note = kCanonicalNotes[i];
     s->lane[i].random_state = s->seed + 0x9e3779b9u * (i + 1u);
@@ -892,7 +935,7 @@ uint32_t plaits_kit_predict_append_units_ex(
         br_drum_voice_id(sound->drum_voice_mask, lane);
     const bool pending = l->pending != 0u;
     if (pending || (l->active && !l->voice_override && l->voice_id != selected_voice) ||
-        (l->active && (selected_voice == BR_DRUM_CLAP || l->clap_remaining)))
+        (l->active && (recipe(selected_voice).extra_strikes || l->clap_remaining)))
       uncertain |= 1u << lane;
     if (!pending && (!l->active ||
         (!l->voice_override && l->voice_id != selected_voice))) continue;
