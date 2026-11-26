@@ -234,6 +234,32 @@ class VariableShapeOscillator {
         master_frequency, frequency, pw, waveshape, 0.0f, out, size);
   }
 
+  // HoldPhase / ReleasePhase bracket blocks in which this oscillator is not
+  // rendered while another oscillator at the same frequency keeps running.
+  // HoldPhase replaces the phase by its offset to the running oscillator;
+  // ReleasePhase turns the offset back into a phase, so the two oscillators
+  // come back with the phase relation they had.
+  // A free-running slave keeps its place relative to the master; a synced
+  // slave is corrected by the next master reset anyway.
+  float master_phase() const { return master_phase_; }
+  void HoldPhase(float running_phase) {
+    slave_phase_ = WrapPhase(slave_phase_ - SlaveRatio() * master_phase_);
+    master_phase_ = WrapPhase(master_phase_ - running_phase);
+  }
+  void ReleasePhase(float running_phase) {
+    master_phase_ = WrapPhase(master_phase_ + running_phase);
+    slave_phase_ = WrapPhase(slave_phase_ + SlaveRatio() * master_phase_);
+    high_ = slave_phase_ >= pw_;
+  }
+  float SlaveRatio() const {
+    return master_frequency_ > 0.0f ? slave_frequency_ / master_frequency_
+                                    : 0.0f;
+  }
+  static inline float WrapPhase(float x) {
+    x -= static_cast<float>(static_cast<int32_t>(x));
+    return x < 0.0f ? x + 1.0f : x;
+  }
+
   inline void set_master_phase(float master_phase) {
     master_phase_ = master_phase;
   }

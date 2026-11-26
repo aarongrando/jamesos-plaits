@@ -428,11 +428,14 @@ void AdditiveEngine::Render(
   // recurrence to the aligned upper bank; steep pitch moves still fall back
   // to the exact upper-bank renderer.
 #if FM1_HARMONIC_CLENSHAW
+  // OUT is the 24 integer harmonics and AUX the organ bank. The combined
+  // renderer leaves out the bank the caller does not read; the fallbacks
+  // below render both.
   const bool clenshaw_rendered = FM1_HARMONIC_RENDER_TRIPLE(
           harmonic_oscillator_[0], harmonic_oscillator_[1],
           harmonic_oscillator_[2], f0,
           &amplitudes_[0], out,
-          &amplitudes_[12], &amplitudes_[24], aux, size);
+          &amplitudes_[12], &amplitudes_[24], aux, size, parameters.skip);
 #if FM1_HARMONIC_CLENSHAW_COVERAGE
   fm1_harmonic_clenshaw_coverage_record(clenshaw_rendered ? 1 : 0);
 #endif

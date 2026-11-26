@@ -384,7 +384,10 @@ class HarmonicOscillator {
       const float* high_amplitudes,
       const float* companion_amplitudes,
       float* companion_out,
-      size_t size) {
+      size_t size,
+      // Outputs the caller does not read: bit 0 (value 1) = out, bit 1
+      // (value 2) = companion_out; the same values as ENGINE_SKIP_OUT/AUX.
+      uint8_t skip = 0) {
     if (out == companion_out || size == 0 ||
         !SameBits(phase_, high.phase_) ||
         !SameBits(phase_, companion.phase_) ||
@@ -655,6 +658,72 @@ class HarmonicOscillator {
       // The upper-bank final form uses its original T_12/T_13 seeds; this
       // limits recurrence dependency depth while retaining all partials.
 #if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
+      if (skip) {
+        // One output is not read. Its chains are left out of the sample
+        // loop; the chains that are read use the statements of the full
+        // loops below unchanged. All three banks still share one phase, and
+        // a bank that is not rendered jumps to the end of its amplitude ramp.
+        const bool main = !(skip & 1);
+        if (!stable_amplitudes) {
+          const float steps = static_cast<float>(size);
+          for (int i = 0; i < num_harmonics; ++i) {
+            if (main) {
+              companion.amplitude_[i] += increment[i].companion * steps;
+            } else {
+              amplitude_[i] += increment[i].low * steps;
+              high.amplitude_[i] += increment[i].high * steps;
+            }
+          }
+        }
+        while (size--) {
+          phase_ += fm.Next();
+          if (phase_ >= 1.0f) {
+            phase_ -= 1.0f;
+          }
+          const float x = SineNoWrap(phase_);
+          const float two_x = 2.0f * x;
+          if (main) {
+            const float high_previous = Sine(
+                phase_ * static_cast<float>(first_harmonic_index +
+                                            num_harmonics - 1) + 0.25f);
+            const float high_current = Sine(
+                phase_ * static_cast<float>(first_harmonic_index +
+                                            num_harmonics));
+            float low_b1 = 0.0f;
+            float low_b2 = 0.0f;
+            float high_b1 = 0.0f;
+            float high_b2 = 0.0f;
+            for (int i = num_harmonics - 1; i >= 0; --i) {
+              if (!stable_amplitudes) {
+                amplitude_[i] += increment[i].low;
+                high.amplitude_[i] += increment[i].high;
+              }
+              const float low_b = amplitude_[i] + two_x * low_b1 - low_b2;
+              const float high_b =
+                  high.amplitude_[i] + two_x * high_b1 - high_b2;
+              low_b2 = low_b1;
+              low_b1 = low_b;
+              high_b2 = high_b1;
+              high_b1 = high_b;
+            }
+            *out++ = (x * low_b1 - low_b2) +
+                (high_current * high_b1 - high_previous * high_b2);
+          } else {
+            float companion_b1 = 0.0f;
+            float companion_b2 = 0.0f;
+            for (int i = num_harmonics - 1; i >= 0; --i) {
+              if (!stable_amplitudes) {
+                companion.amplitude_[i] += increment[i].companion;
+              }
+              const float companion_b = companion.amplitude_[i] +
+                  two_x * companion_b1 - companion_b2;
+              companion_b2 = companion_b1;
+              companion_b1 = companion_b;
+            }
+            *companion_out++ = x * companion_b1 - companion_b2;
+          }
+        }
+      } else
       if (stable_amplitudes) {
         while (size--) {
           phase_ += fm.Next();
@@ -1190,7 +1259,8 @@ inline __attribute__((always_inline)) bool RenderTripleRamBridge(
     const float* high_amplitudes,
     const float* companion_amplitudes,
     float* companion_out,
-    size_t size) {
+    size_t size,
+    uint8_t skip = 0) {
   typedef bool (HarmonicOscillator<num_harmonics>::*TripleRenderer)(
       HarmonicOscillator<num_harmonics>&,
       HarmonicOscillator<num_harmonics>&,
@@ -1200,12 +1270,13 @@ inline __attribute__((always_inline)) bool RenderTripleRamBridge(
       const float*,
       const float*,
       float*,
-      size_t);
+      size_t,
+      uint8_t);
   TripleRenderer volatile renderer =
       &HarmonicOscillator<num_harmonics>::template
           RenderTriple<first_harmonic_index>;
   return (oscillator.*renderer)(high, companion, frequency, amplitudes, out,
-      high_amplitudes, companion_amplitudes, companion_out, size);
+      high_amplitudes, companion_amplitudes, companion_out, size, skip);
 }
 #endif
 

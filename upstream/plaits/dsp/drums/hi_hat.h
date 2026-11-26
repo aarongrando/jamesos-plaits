@@ -383,6 +383,24 @@ class HiHat {
     hpf_.Init();
   }
   
+  // Stand-in for a Render whose output nobody reads: advance only the noise
+  // clock and take its random draws, so the other hi-hat sharing the random
+  // sequence keeps its exact values.
+  void SkipRender(float f0, float noisiness, size_t size) {
+    noisiness *= noisiness;
+    float noise_f = f0 * (16.0f + 16.0f * (1.0f - noisiness));
+    CONSTRAIN(noise_f, 0.0f, 0.5f);
+    float noise_clock = noise_clock_;
+    for (size_t i = 0; i < size; ++i) {
+      noise_clock += noise_f;
+      if (noise_clock >= 1.0f) {
+        noise_clock -= 1.0f;
+        noise_sample_ = stmlib::Random::GetFloat() - 0.5f;
+      }
+    }
+    noise_clock_ = noise_clock;
+  }
+
   void Render(
       bool sustain,
       bool trigger,

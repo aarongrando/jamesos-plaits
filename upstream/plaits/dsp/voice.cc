@@ -64,6 +64,8 @@ PLAITS_COLD_INIT_ATTR void Voice::Init(BufferAllocator* allocator) {
   engine_quantizer_.Init(kMaxEngines, 0.05f, true);
   previous_engine_index_ = -1;
   reload_user_data_ = false;
+  output_skip_ = 0;
+  rendered_output_skip_ = 0;
   engine_cv_ = 0.0f;
   
   out_post_processor_.Init();
@@ -259,15 +261,28 @@ void Voice::Render(
       engine_cv_);
   
   Engine* e = active_engine_;
+  bool engine_started = false;
   
   if (engine_index != previous_engine_index_ || reload_user_data_) {
     e = ActivateEngine(engine_index);
+    // A new engine renders both outputs in its first block, whatever the
+    // caller reads: that block sets the frequencies and the phase relations
+    // between its oscillators that a later suspend has to preserve.
+    rendered_output_skip_ = 0;
+    engine_started = true;
 
     out_post_processor_.Reset();
     previous_engine_index_ = engine_index;
     reload_user_data_ = false;
   }
   EngineParameters p;
+  const uint8_t skip = engine_started ? 0 : output_skip_;
+  p.skip = skip;
+  p.resume = rendered_output_skip_ & ~skip;
+  p.suspend = skip & ~rendered_output_skip_;
+  rendered_output_skip_ = skip;
+  if (p.resume & ENGINE_SKIP_OUT) out_post_processor_.Resume();
+  if (p.resume & ENGINE_SKIP_AUX) aux_post_processor_.Resume();
 #if FM1_PLAITS_KIT_CACHE_NOTE_FREQUENCY
   p.note_frequency = 0.0f;
   p.note_frequency_cached = false;
@@ -452,6 +467,7 @@ void Voice::Render(
   }
 #endif
   
+  if (!(skip & ENGINE_SKIP_OUT))
   out_post_processor_.Process(
       pp_s.out_gain,
       lpg_bypass,
@@ -470,6 +486,7 @@ void Voice::Render(
 #ifndef FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
 #define FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS 0
 #endif
+  if (skip & ENGINE_SKIP_AUX) return;
 #if FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
   // SixOpEngine writes the same float to both channels. With a positive
   // matching gain and bypassed LPG the postprocessors only convert samples;

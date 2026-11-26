@@ -81,6 +81,25 @@ void ParticleEngine::Render(
   const ParticleRandomGate random_gate = PrepareParticleRandomGate(density, sync);
 #endif
   
+#ifdef FM1_PARTICLE_HAS_RENDER_AUX_ONLY
+  // OUT is the filtered and diffused impulses; AUX is the raw impulses. When
+  // the caller reads only AUX, the filters and the diffuser are not run, and
+  // they start from rest when OUT is read again.
+  if (parameters.resume & ENGINE_SKIP_OUT) {
+    for (int i = 0; i < kNumParticles; ++i) particle_[i].Init();
+    post_state_1_ = post_state_2_ = 0.0f;
+    diffuser_.Reset();
+  }
+  if (parameters.skip & ENGINE_SKIP_OUT) {
+    fill(&aux[0], &aux[size], 0.0f);
+    uint32_t state = Random::state();
+    for (int i = 0; i < kNumParticles; ++i) {
+      particle_[i].RenderAuxOnly(random_gate, gain, aux, size, &state);
+    }
+    Random::Seed(state);
+    return;
+  }
+#endif
   fill(&out[0], &out[size], 0.0f);
   fill(&aux[0], &aux[size], 0.0f);
 #if FM1_PLAITS_PARTICLE_LOCAL_RNG

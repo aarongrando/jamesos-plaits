@@ -240,6 +240,10 @@ struct BlockState {
 // struct returns, and the compiler can share x * y style terms between the
 // two surfaces). Returns the number of samples rendered; the sample that
 // crosses into the next pair is left for the generic path.
+// with_aux = false leaves AUX (a sine of the path and terrain sum, which feeds
+// nothing else) unwritten, for when the caller does not read it. It is a
+// run-time argument: a second copy of each of the eight pair renderers would
+// cost about 5 KB of flash.
 template<int lo>
 size_t RenderPair(
     BlockState* st,
@@ -248,7 +252,8 @@ size_t RenderPair(
     const int8_t* user_terrain,
     float* out,
     float* aux,
-    size_t size) {
+    size_t size,
+    bool with_aux) {
   const float kScale = 0.5f;
   float offset_value = st->offset_value;
   const float offset_increment = st->offset_increment;
@@ -284,7 +289,7 @@ size_t RenderPair(
     out_s += z1;
     aux_s += y1 + z1;
     out[i] = kScale * out_s;
-    aux[i] = Sine(1.0f + 0.5f * kScale * aux_s);
+    if (with_aux) aux[i] = Sine(1.0f + 0.5f * kScale * aux_s);
   }
   st->offset_value = offset_value;
   st->terrain_value = terrain_value;
@@ -329,7 +334,8 @@ void WaveTerrainEngine::Render(
 
 #define PAIR(n) \
   case n: done = RenderPair<n>(&st, path_x, path_y, user_terrain_, \
-                               out + i, aux + i, size - i); break;
+                               out + i, aux + i, size - i, render_aux); break;
+  const bool render_aux = !(parameters.skip & ENGINE_SKIP_AUX);
   size_t i = 0;
   while (i < size) {
     const int lo = static_cast<int32_t>(st.terrain_value + st.terrain_increment);

@@ -155,6 +155,7 @@ void FMEngine::Render(
                  previous_carrier_frequency_, previous_modulator_frequency_);
   }
   const float kPmOffset = 2147483648.0f;  // 32 * 2^26
+  const bool render_sub = !(parameters.skip & ENGINE_SKIP_AUX);
 
   while (size--) {
     if (!held) {
@@ -167,7 +168,8 @@ void FMEngine::Render(
 
     // The sign of this sample's interpolated feedback selects exactly one
     // feedback route. All four oversamples use the same sign and amount.
-    auto render_four = [&](bool frequency_feedback) __attribute__((always_inline)) {
+    auto render_four = [&](bool frequency_feedback, bool render_sub)
+        __attribute__((always_inline)) {
       auto step = [&](size_t j) __attribute__((always_inline)) {
         const float increment = frequency_feedback
             ? modulator_step * (1.0f + previous_sample * phase_feedback)
@@ -181,10 +183,12 @@ void FMEngine::Render(
                                      kPmOffset);
         const float carrier = FmSine(carrier_phase,
                                      amount_pm * modulator + kPmOffset);
-        const float sub = FmSine(sub_phase, sub_pm * carrier + kPmOffset);
         ONE_POLE(previous_sample, carrier, 0.05f);
         accumulate(carrier_head, carrier_tail, j, carrier);
-        accumulate(sub_head, sub_tail, j, sub);
+        if (render_sub) {
+          const float sub = FmSine(sub_phase, sub_pm * carrier + kPmOffset);
+          accumulate(sub_head, sub_tail, j, sub);
+        }
       };
       static_assert(kOversampling == 4, "FM FIR has four ordered taps");
       step(0);
@@ -192,14 +196,24 @@ void FMEngine::Render(
       step(2);
       step(3);
     };
-    if (frequency_feedback_route) {
-      render_four(true);
+    // AUX is the sub oscillator, which feeds nothing else. When the caller
+    // does not read AUX only its phase is kept running.
+    if (render_sub) {
+      if (frequency_feedback_route) {
+        render_four(true, true);
+      } else {
+        render_four(false, true);
+      }
+      *aux++ = sub_head;
     } else {
-      render_four(false);
+      if (frequency_feedback_route) {
+        render_four(true, false);
+      } else {
+        render_four(false, false);
+      }
     }
 
     *out++ = carrier_head;
-    *aux++ = sub_head;
     carrier_head = carrier_tail;
     sub_head = sub_tail;
     carrier_tail = sub_tail = 0.0f;
@@ -209,7 +223,7 @@ void FMEngine::Render(
   sub_phase_ = sub_phase;
   previous_sample_ = previous_sample;
   carrier_fir_ = carrier_head;
-  sub_fir_ = sub_head;
+  sub_fir_ = render_sub ? sub_head : 0.0f;
 }
 
 }  // namespace plaits

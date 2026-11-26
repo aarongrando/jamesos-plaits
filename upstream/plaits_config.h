@@ -50,6 +50,12 @@
 #error "FM1_PLAITS_NATIVE_BLOCK_BOUNDS_FASTPATH must be 0 or 1"
 #endif
 
+/* With the OUT/AUX mix at one end, do not render the output that the mix
+ * multiplies by zero. The output that is heard keeps its exact samples. */
+#ifndef FM1_PLAITS_SKIP_UNUSED_OUTPUT
+#define FM1_PLAITS_SKIP_UNUSED_OUTPUT 1
+#endif
+
 /* Optional one-LSB OUT/AUX mix approximation for the native-rate sample path. */
 #ifndef FM1_PLAITS_AUX_MIX_Q15_SHIFT
 #define FM1_PLAITS_AUX_MIX_Q15_SHIFT 1

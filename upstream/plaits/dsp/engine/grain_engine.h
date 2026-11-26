@@ -53,6 +53,8 @@ class GrainEngine : public Engine {
       bool* already_enveloped);
     
  private:
+  __attribute__((noinline)) void RenderAuxAlone(
+      const EngineParameters& parameters, float* aux, size_t size);
   GrainletOscillator grainlet_[2];
   // VOSIMOscillator vosim_oscillator_;
   ZOscillator z_oscillator_;

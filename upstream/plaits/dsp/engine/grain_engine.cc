@@ -66,6 +66,29 @@ void GrainEngine::Render(
   const float carrier_shape = 0.33f + (parameters.morph - 0.33f) * \
       max(1.0f - f0 * 24.0f, 0.0f);
   
+  // OUT is the grainlet pair and AUX the Z oscillator; they share nothing.
+  // The side the caller does not read is not rendered; its carrier keeps its
+  // phase relation to the other side's.
+  // Release before hold: a jump from one end to the other does both, and
+  // the side that comes back is the reference for the one that stops.
+  if (parameters.resume & ENGINE_SKIP_AUX) {
+    z_oscillator_.ReleasePhase(grainlet_[0].carrier_phase());
+  } else if (parameters.resume & ENGINE_SKIP_OUT) {
+    const float running = z_oscillator_.carrier_phase();
+    grainlet_[0].ReleasePhase(running);
+    grainlet_[1].ReleasePhase(running);
+  }
+  if (parameters.suspend & ENGINE_SKIP_AUX) {
+    z_oscillator_.HoldPhase(grainlet_[0].carrier_phase());
+  } else if (parameters.suspend & ENGINE_SKIP_OUT) {
+    const float running = z_oscillator_.carrier_phase();
+    grainlet_[0].HoldPhase(running);
+    grainlet_[1].HoldPhase(running);
+  }
+  if (parameters.skip & ENGINE_SKIP_OUT) {
+    RenderAuxAlone(parameters, aux, size);
+    return;
+  }
   grainlet_[0].RenderPair(grainlet_[1], f0, f1, f1 * ratio,
                          carrier_shape, carrier_bleed_fixed, out, aux, size);
   dc_blocker_[0].set_f(0.3f * f0);
@@ -81,7 +104,40 @@ void GrainEngine::Render(
     }
     dc_blocker_[0].state_ = state;
   }
+  if (parameters.skip & ENGINE_SKIP_AUX) {
+    return;
+  }
 
+  const float cutoff = NoteToFrequency(root + 96.0f * parameters.timbre);
+  z_oscillator_.Render(
+      f0,
+      cutoff,
+      parameters.morph,
+      parameters.harmonics,
+      aux,
+      size);
+  
+  dc_blocker_[1].set_f(0.3f * f0);
+  {
+    const float g = dc_blocker_[1].g_;
+    const float gi = dc_blocker_[1].gi_;
+    float state = dc_blocker_[1].state_;
+    for (size_t i = 0; i < size; ++i) {
+      const float in = aux[i];
+      const float lp = (g * in + state) * gi;
+      state = g * (in - lp) + lp;
+      aux[i] = in - lp;
+    }
+    dc_blocker_[1].state_ = state;
+  }
+}
+
+// The AUX half of Render above, for when OUT is not read. It is a separate
+// copy so that the both-outputs path stays exactly the code it was.
+void GrainEngine::RenderAuxAlone(
+    const EngineParameters& parameters, float* aux, size_t size) {
+  const float root = parameters.note;
+  const float f0 = NoteToFrequency(root);
   const float cutoff = NoteToFrequency(root + 96.0f * parameters.timbre);
   z_oscillator_.Render(
       f0,

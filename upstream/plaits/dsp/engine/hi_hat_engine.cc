@@ -107,6 +107,14 @@ void HiHatEngine::Render(
   const fm1_drum_profile_scope_t main_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_MAIN, static_cast<uint32_t>(size));
 #endif
+  // OUT and AUX are two separate hi-hats. The one the caller does not read
+  // only keeps its noise clock running (see HiHat::SkipRender); read again,
+  // it starts from rest instead of resuming a held tail.
+  if (parameters.resume & ENGINE_SKIP_OUT) hi_hat_1_.Init();
+  if (parameters.resume & ENGINE_SKIP_AUX) hi_hat_2_.Init();
+  if (parameters.skip & ENGINE_SKIP_OUT) {
+    hi_hat_1_.SkipRender(f0, parameters.harmonics, size);
+  } else
   hi_hat_1_.Render(
       sustain,
       parameters.trigger & TRIGGER_RISING_EDGE,
@@ -126,6 +134,9 @@ void HiHatEngine::Render(
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_AUX, static_cast<uint32_t>(size));
 #endif
   
+  if (parameters.skip & ENGINE_SKIP_AUX) {
+    hi_hat_2_.SkipRender(f0, parameters.harmonics, size);
+  } else
   hi_hat_2_.Render(
       sustain,
       parameters.trigger & TRIGGER_RISING_EDGE,

@@ -185,11 +185,37 @@ void VirtualAnalogEngine::Render(
   float pw = 0.5f + (parameters.morph - 0.66f) * 1.46f;
   CONSTRAIN(pw, 0.5f, 0.995f);
   
-  // Render monster sync to AUX.
-  primary_.RenderDualWave(primary_f, primary_sync_f, pw, shape, out, size);
-  auxiliary_.RenderDualWave(auxiliary_f, auxiliary_sync_f, pw, shape, aux, size);
-  for (size_t i = 0; i < size; ++i) {
-    aux[i] = (aux[i] - out[i]) * 0.5f;
+  // Render monster sync to AUX. Nothing below reads it, so it is left out
+  // when the caller does not read AUX; OUT's two oscillators are left out
+  // when the caller does not read OUT. Each skipped oscillator keeps its
+  // phase relation to the running one at the same frequency: primary_ with
+  // sync_, auxiliary_ with variable_saw_.
+  // Release before hold: a jump from one end to the other does both, and
+  // the side that comes back is the reference for the one that stops.
+  if (parameters.resume & ENGINE_SKIP_AUX) {
+    primary_.ReleasePhase(sync_.master_phase());
+    auxiliary_.ReleasePhase(variable_saw_.phase());
+  } else if (parameters.resume & ENGINE_SKIP_OUT) {
+    sync_.ReleasePhase(primary_.master_phase());
+    variable_saw_.ReleasePhase(auxiliary_.master_phase());
+  }
+  if (parameters.suspend & ENGINE_SKIP_AUX) {
+    primary_.HoldPhase(sync_.master_phase());
+    auxiliary_.HoldPhase(variable_saw_.phase());
+  } else if (parameters.suspend & ENGINE_SKIP_OUT) {
+    sync_.HoldPhase(primary_.master_phase());
+    variable_saw_.HoldPhase(auxiliary_.master_phase());
+  }
+  if (!(parameters.skip & ENGINE_SKIP_AUX)) {
+    primary_.RenderDualWave(primary_f, primary_sync_f, pw, shape, out, size);
+    auxiliary_.RenderDualWave(
+        auxiliary_f, auxiliary_sync_f, pw, shape, aux, size);
+    for (size_t i = 0; i < size; ++i) {
+      aux[i] = (aux[i] - out[i]) * 0.5f;
+    }
+  }
+  if (parameters.skip & ENGINE_SKIP_OUT) {
+    return;
   }
   
   // Render double varishape to OUT.

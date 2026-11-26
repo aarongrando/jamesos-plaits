@@ -58,6 +58,11 @@ enum TriggerState {
   TRIGGER_HIGH = 4,
 };
 
+enum EngineSkipOutput {
+  ENGINE_SKIP_OUT = 1,
+  ENGINE_SKIP_AUX = 2
+};
+
 struct EngineParameters {
   int trigger;
   float note;
@@ -65,6 +70,15 @@ struct EngineParameters {
   float morph;
   float harmonics;
   float accent;
+  /* FM-1: outputs the caller will not read in this block (ENGINE_SKIP_*,
+   * 0 = both are read). An engine may leave a skipped buffer unwritten and
+   * skip the work that only feeds it, provided the other output keeps the
+   * exact values it would have had. `resume` marks outputs that were skipped
+   * in the previous block and are read again from this one. */
+  uint8_t skip;
+  uint8_t resume;
+  /* Outputs read in the previous block and not from this one. */
+  uint8_t suspend;
 #if FM1_PLAITS_KIT_CACHE_NOTE_FREQUENCY
   float note_frequency;
   bool note_frequency_cached;
