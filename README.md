@@ -21,6 +21,8 @@ files lived in the JamesOS tree.
 | `upstream/plaits_host.h` | Selects the port header (below). |
 | `port/default/plaits_port.h` | Default port: an FM-1 with polyphony, 44.1 kHz, no diagnostics. |
 | `build/manifest.json` | Per-file build policy: which units are compiled for size, RAM-code limits, linker sections. |
+| `build/profiles.json` | The switch sets the package is tuned with: `common` for both units, `fm1` and `smk37`. |
+| `build/profile.py` | Prints a profile as `-D` flags or as `--define` arguments for JamesOS's build script. |
 
 The drum kit (`plaits_kit_c_api`) is not here. It is written against JamesOS's
 sound structure and lives in JamesOS at `firmware/plaits_kit/`; it uses the
@@ -40,9 +42,12 @@ drum and modal engines of this package through their C++ headers.
    apply its per-file optimisation levels. Call `fm1_plaits_waves_init()` once
    at start-up before any voice renders.
 
-The switches a device build passes (source rate, caches, RAM placement) are
-still chosen by the firmware's build script; JamesOS's are in its
-`tools/build.py` and `tools/build_mboot_runtime.sh`.
+5. Pass the unit's profile to every C and C++ unit that includes a package
+   header: `python3 build/profile.py fm1` prints it as `-D` flags. JamesOS's
+   `tools/build.py` reads the common set from `build/profiles.json`, and its
+   `tools/build_mboot_runtime.sh` takes the FM-1 additions from `profile.py`.
+   The SMK-37 Pro profile is the common set only: the FM-1's additions have
+   not been measured on it.
 
 ## Sound
 

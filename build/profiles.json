@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "about": "The compile-time switch sets the package is tuned and measured with on its target units. A define is NAME=VALUE, passed to every C and C++ unit of the firmware (the voice interface header is read by C code too). A firmware's build script reads this file, so the sets are kept here only. Order is kept as it is: JamesOS records its flags in this order.",
+  "common": {
+    "about": "Both units: Plaits rendered at 44.1 kHz, the unit's output rate.",
+    "source": [
+      "PLAITS_INTERNAL_SAMPLE_RATE=44100",
+      "FM1_PLAITS_SOURCE_RATE_32K=0",
+      "FM1_PLAITS_SOURCE_RATE_44100=1",
+      "FM1_PLAITS_SOURCE_RATE_38400=0",
+      "FM1_PLAITS_SOURCE_RATE_48000=0",
+      "FM1_PLAITS_SRC_LAGRANGE4=0",
+      "FM1_PLAITS_SRC_FLOAT_PHASE_FRACTION=0",
+      "FM1_PLAITS_PHASE_LUT=0",
+      "FM1_PLAITS_RATE_TIME_CALIBRATION=1",
+      "FM1_PLAITS_HIHAT_RATE_TIME_CALIBRATION=1"
+    ],
+    "engines": [
+      "BR_PLAITS_HIHAT_FUSION=0",
+      "FM1_HARMONIC_TARGET_AMPLITUDE_CACHE=1",
+      "FM1_HARMONIC_CACHE_TEST=0",
+      "FM1_HARMONIC_TRIPLE_RAM=0",
+      "FM1_PLAITS_KIT_RENDER_OUT_RESTRICT=1",
+      "FM1_PLAITS_WAVES_STACK_SCRATCH=0",
+      "FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS=1"
+    ],
+    "notes": {
+      "BR_PLAITS_HIHAT_FUSION": "read by no source file any more; kept so the recorded flags do not change"
+    }
+  },
+  "profiles": {
+    "fm1": {
+      "about": "FM-1 (JamesOS build 3403 onward, as run on the unit through build 3510): the common set plus these.",
+      "tuned": [
+        "FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS=1",
+        "FM1_PLAITS_VOICE_LEVEL_CACHE=1",
+        "FM1_PLAITS_VOICE_DECAY_CACHE=1",
+        "FM1_PLAITS_SQUARE_SUM_TABLE=1",
+        "FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH=1",
+        "FM1_SIX_OP_SCALING_REUSE=1",
+        "FM1_SIX_OP_SINE_SLOPE_TABLE=1"
+      ]
+    },
+    "smk37": {
+      "about": "SMK-37 Pro: the common set only. The FM-1's tuned switches have not been measured on it.",
+      "tuned": []
+    }
+  }
+}
