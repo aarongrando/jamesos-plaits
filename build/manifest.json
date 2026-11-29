@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "about": "Per-file build policy of the package. A firmware build script reads this file so that file names and limits are kept in one place. Paths are relative to the package root.",
+  "sources": {
+    "first": ["plaits_c_api.cc"],
+    "then_sorted_recursive": ["upstream/plaits/*.cc", "upstream/stmlib/*.cc"]
+  },
+  "compile": {
+    "language": "c++",
+    "defines": ["TEST", "stmlib=plaits_stmlib"],
+    "include_dirs": [".", "upstream"]
+  },
+  "cold_tu_os": {
+    "about": "Units compiled at -Os instead of the DSP level (JamesOS selector FM1_PLAITS_COLD_TU_OS). Only the -O level changes. Do not add shared DSP code, the drum engines or anything placed in a RAM section. Bytes are linked O3 to Os savings, FM-1 and SMK-37 alike.",
+    "sources": {
+      "upstream/plaits/dsp/engine/fm_engine.cc": "",
+      "upstream/plaits/dsp/engine/string_engine.cc": "",
+      "upstream/plaits/dsp/engine2/chiptune_engine.cc": "",
+      "upstream/plaits/dsp/engine2/six_op_engine.cc": "",
+      "upstream/plaits/resources.cc": "boot-only wave inflate: -682 B",
+      "upstream/plaits/dsp/engine/chord_engine.cc": "-86 B",
+      "upstream/plaits/dsp/engine/particle_engine.cc": "-246 B",
+      "upstream/plaits/dsp/engine/swarm_engine.cc": "-206 B",
+      "upstream/plaits/dsp/engine/wavetable_engine.cc": "-228 B",
+      "upstream/plaits/dsp/engine2/string_machine_engine.cc": "-246 B",
+      "upstream/plaits/dsp/engine2/wave_terrain_engine.cc": "-38 B",
+      "upstream/plaits/dsp/speech/sam_speech_synth.cc": "-98 B"
+    }
+  },
+  "poly_size_os": {
+    "about": "FM-1 with polyphony only: units compiled at -Os so the image fits the app slot. Each entry is a timing change for the models that use it and must be measured on a unit.",
+    "sources": {
+      "upstream/plaits/dsp/chords/chord_bank.cc": "chord table setup and inversion: per chord-engine block"
+    }
+  },
+  "llvm_tu_flags": {
+    "about": "pi32v2-llvm only. Without it the RAM code does not fit its 32,512 byte budget in JamesOS.",
+    "sources": {
+      "upstream/plaits/dsp/engine/additive_engine.cc": "-mllvm -unroll-threshold=150"
+    }
+  },
+  "ram_code_limits": {
+    "about": "Largest allowed size in bytes of the drum loops placed in RAM; both are call-free and their callers stay in flash.",
+    "FM1_PLAITS_KICK_RAM": 1152,
+    "FM1_PLAITS_SQUARE_NOISE_RAM": 416
+  },
+  "linker_sections": {
+    "about": "Input sections the linker script of a device build must place in RAM.",
+    "ram_code": [".ram_audio*"],
+    "ram_data": [".data.fast_const", ".data.fm1_plaits_phase"]
+  }
+}

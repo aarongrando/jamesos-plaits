@@ -28,7 +28,7 @@
 // more metallic.
 
 #include "plaits/dsp/engine/hi_hat_engine.h"
-#include "../../../../../hal/fm1_drum_profile.h"
+#include "plaits_host.h"
 
 namespace plaits {
 

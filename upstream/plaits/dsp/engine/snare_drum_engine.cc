@@ -27,7 +27,7 @@
 // 808 and synthetic snare drum generators.
 
 #include "plaits/dsp/engine/snare_drum_engine.h"
-#include "../../../../../hal/fm1_drum_profile.h"
+#include "plaits_host.h"
 #include "stmlib/utils/random.h"
 
 #include <algorithm>

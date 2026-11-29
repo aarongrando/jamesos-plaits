@@ -32,8 +32,8 @@
 
 #include "plaits/resources.h"
 #include "plaits/wave_inflate_probe.h"
-#include "../../../target/include/fm1_fast_const.h"
-#include "../../../braids/braids_wt_waves_pack.h"
+#include "plaits_host.h"
+/* (the Braids wavetable hook comes from the port header) */
 #if FM1_BRAIDS_PACK_WT_WAVES && !FM1_PLAITS_PACK_WAVES
 #error "Braids wavetable packing requires pre-CPU1 resource initialization"
 #endif

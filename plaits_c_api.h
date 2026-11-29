@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 #include "upstream/plaits_config.h"
-#include "../product.h"
+#include "upstream/plaits_host.h"
 
 #ifdef __cplusplus
 extern "C" {

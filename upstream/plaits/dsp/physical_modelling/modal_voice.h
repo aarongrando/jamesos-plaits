@@ -34,7 +34,7 @@
 #define PLAITS_DSP_PHYSICAL_MODELLING_MODAL_VOICE_H_
 
 #include "plaits/dsp/physical_modelling/resonator.h"
-#include "../../../../../src/instrument_failure_job_profile.h"
+#include "plaits_host.h"
 
 namespace plaits {
 

@@ -37,7 +37,7 @@
 #define FM1_PLAITS_SQUARE_SUM_TABLE 0
 #endif
 #if FM1_PLAITS_SQUARE_SUM_TABLE
-#include "../../../../../target/include/fm1_fast_const.h"
+#include "plaits_host.h"
 #endif
 
 #include <algorithm>

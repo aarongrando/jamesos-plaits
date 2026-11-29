@@ -27,7 +27,7 @@
 // One voice of modal synthesis.
 
 #include "plaits/dsp/engine/modal_engine.h"
-#include "../../../../../src/instrument_failure_job_profile.h"
+#include "plaits_host.h"
 
 #include <algorithm>
 

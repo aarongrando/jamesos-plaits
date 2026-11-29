@@ -3,7 +3,7 @@
  * Copyright 2026.
  */
 #include "plaits_c_api.h"
-#include "../hal/fm1_audio_rate.h"
+#include "upstream/plaits_host.h"
 
 #include <new>
 #include <string.h>
