@@ -51,7 +51,6 @@ class BassDrumEngine : public Engine {
       size_t size,
       bool* already_enveloped);
 
-#if BR_PLAITS_KIT_KICK_SYNTH_RATE2
   /* Kit-only entry point. The standard Engine virtual remains full-rate for
    * melodic model 21; only the synthetic auxiliary voice is retimed here. */
   void RenderKitRate2(const EngineParameters& parameters,
@@ -59,7 +58,6 @@ class BassDrumEngine : public Engine {
       float* aux,
       size_t size,
       bool* already_enveloped);
-#endif
 
  private:
   AnalogBassDrum analog_bass_drum_;

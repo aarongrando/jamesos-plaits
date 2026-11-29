@@ -40,21 +40,6 @@
 namespace stmlib {
 
 inline float LimiterReciprocal(float x) {
-#if FM1_PLAITS_FAST_LIMITER_RECIPROCAL
-  static_assert(sizeof(float) == sizeof(uint32_t),
-                "fast limiter reciprocal requires 32-bit float");
-  uint32_t input_bits;
-  __builtin_memcpy(&input_bits, &x, sizeof(input_bits));
-  /* x is peak_ and the approximation is used only when x > 1.0f. Keep an
-   * exact fallback for unexpected values and preserve IEEE edge handling. */
-  if (input_bits >= 0x3f800000u && input_bits <= 0x4b800000u) {
-    const uint32_t reciprocal_bits = 0x7ef311c3u - input_bits;
-    float reciprocal;
-    __builtin_memcpy(&reciprocal, &reciprocal_bits, sizeof(reciprocal));
-    reciprocal *= 2.0f - x * reciprocal;
-    return reciprocal;
-  }
-#endif
   return 1.0f / x;
 }
 

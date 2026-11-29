@@ -58,9 +58,7 @@ class AnalogSnareDrum {
     noise_envelope_ = 0.0f;
     sustain_gain_ = 0.0f;
     filter_key_valid_ = false;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     decay_coefficients_cached_ = false;
-#endif
 
     for (int i = 0; i < kNumModes; ++i) {
       resonator_[i].Init();
@@ -83,7 +81,6 @@ class AnalogSnareDrum {
     else RenderImpl<false, false>(trigger, accent, f0, tone, decay, snappy, out, size, nullptr);
   }
 
-#if FM1_PLAITS_KIT_LOCAL_RNG
   void Render(
       bool sustain, bool trigger, float accent, float f0, float tone,
       float decay, float snappy, float* PLAITS_RENDER_OUT_RESTRICT out, size_t size,
@@ -91,7 +88,6 @@ class AnalogSnareDrum {
     if (sustain) RenderImpl<true, true>(trigger, accent, f0, tone, decay, snappy, out, size, local_random_state);
     else RenderImpl<false, true>(trigger, accent, f0, tone, decay, snappy, out, size, local_random_state);
   }
-#endif
 
   template <bool sustain, bool local_random>
   void RenderImpl(
@@ -107,7 +103,6 @@ class AnalogSnareDrum {
     const float decay_xt = decay * (1.0f + decay * (decay - 1.0f));
     const int kTriggerPulseDuration = 1.0e-3f * kSampleRate;
     const float kPulseDecayTime = 0.1e-3f * kSampleRate;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     uint32_t decay_bits, previous_decay_bits = 0;
     __builtin_memcpy(&decay_bits, &decay, sizeof(decay_bits));
     if (decay_coefficients_cached_) {
@@ -126,12 +121,6 @@ class AnalogSnareDrum {
     }
     const float q = 2000.0f * cached_q_ratio_;
     const float noise_decay_ratio = cached_noise_decay_ratio_;
-#else
-    const float q = 2000.0f * stmlib::SemitonesToRatio(decay_xt * 84.0f);
-    const float noise_decay_ratio = stmlib::SemitonesToRatio(
-        -decay * (50.0f + snappy * 10.0f));
-#endif
-#if FM1_PLAITS_RATE_TIME_CALIBRATION
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     const float noise_envelope_decay = 1.0f - 0.00234205924f *
         noise_decay_ratio;
@@ -147,10 +136,6 @@ class AnalogSnareDrum {
         noise_decay_ratio;
 #else
 #error "Snare noise decay has no rate calibration for this source rate"
-#endif
-#else
-    const float noise_envelope_decay = 1.0f - 0.0017f *
-        noise_decay_ratio;
 #endif
     const float exciter_leak = snappy * (2.0f - snappy) * 0.1f;
     
@@ -177,15 +162,8 @@ class AnalogSnareDrum {
     // pair makes every individual coefficient-cache lookup a hit as well.
     uint32_t f0_bits;
     __builtin_memcpy(&f0_bits, &f0, sizeof(f0_bits));
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     const bool filters_changed = !filter_key_valid_ ||
         filter_f0_bits_ != f0_bits || !same_decay;
-#else
-    uint32_t q_bits;
-    __builtin_memcpy(&q_bits, &q, sizeof(q_bits));
-    const bool filters_changed = !filter_key_valid_ ||
-        filter_f0_bits_ != f0_bits || filter_q_bits_ != q_bits;
-#endif
     for (int i = 0; i < kNumModes; ++i) {
       if (sustain || filters_changed) {
         f[i] = std::min(f0 * kModeFrequencies[i], 0.499f);
@@ -220,9 +198,6 @@ class AnalogSnareDrum {
       noise_filter_.set_f_q<stmlib::FREQUENCY_FAST>(
           f_noise, 1.0f + f_noise * 1.5f);
       filter_f0_bits_ = f0_bits;
-#if !FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
-      filter_q_bits_ = q_bits;
-#endif
       filter_key_valid_ = true;
     }
         
@@ -247,7 +222,6 @@ class AnalogSnareDrum {
       float sustain_gain_value = sustain_gain.Next();
       
       // R189 / C57 / R190 + C58 / C59 / R197 / R196 / IC14
-#if FM1_PLAITS_RATE_TIME_CALIBRATION
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
       ONE_POLE(pulse_lp_, pulse, 0.85199170f);
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
@@ -259,9 +233,6 @@ class AnalogSnareDrum {
       ONE_POLE(pulse_lp_, pulse, 0.79649657f);
 #else
 #error "Snare pulse low-pass has no rate calibration for this source rate"
-#endif
-#else
-      ONE_POLE(pulse_lp_, pulse, 0.75f);
 #endif
       
       float shell = 0.0f;
@@ -298,16 +269,11 @@ class AnalogSnareDrum {
   float noise_envelope_;
   float sustain_gain_;
   uint32_t filter_f0_bits_;
-#if !FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
-  uint32_t filter_q_bits_;
-#endif
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
   float cached_decay_;
   float cached_snappy_;
   float cached_q_ratio_;
   float cached_noise_decay_ratio_;
   bool decay_coefficients_cached_;
-#endif
   bool filter_key_valid_;
   
   stmlib::Svf resonator_[kNumModes];

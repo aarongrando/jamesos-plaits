@@ -194,11 +194,10 @@ class RingModNoise {
     const float f3b = 10500.0f / kSampleRate * ratio;
     const float f[3][2] = { { f1a, f1b }, { f2a, f2b }, { f3a, f3b } };
 #if !(FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE && \
-      FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL)
+      1)
     std::fill(&out[0], &out[size], 0.0f);
 #endif
 
-#if FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
     float inverse_f[3][2];
     const bool use_fast_reciprocal = size == kMaxBlockSize;
     const float inverse_block_size = 1.0f / static_cast<float>(kMaxBlockSize);
@@ -264,16 +263,11 @@ class RingModNoise {
                  use_fast_reciprocal, temp_1, temp_2, out, size);
     }
 #endif
-#else
-    for (int i = 0; i < 3; ++i) {
-      RenderPair(&oscillator_[2 * i], f[i], temp_1, temp_2, out, size);
-    }
-#endif
   }
 
  private:
 #if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE && \
-    FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
+    1
   // The saw half of RenderPair.
   void RenderSaw(
       Oscillator* osc,
@@ -302,16 +296,14 @@ class RingModNoise {
   void RenderPair(
       Oscillator* osc,
       const float* f,
-#if FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
       const float* inverse_f,
       float inverse_block_size,
       bool use_fast_reciprocal,
-#endif
       float* temp_1,
       float* temp_2,
       float* out,
       size_t size) {
-#if FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL && \
+#if 1 && \
     FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
     // A square with an edge in this slice: rendered as before; its saw
     // still takes the stationary loop when it qualifies.
@@ -323,7 +315,7 @@ class RingModNoise {
     }
     RenderSaw(&osc[1], f[1], inverse_f[1], inverse_block_size,
               use_fast_reciprocal, temp_2, size);
-#elif FM1_PLAITS_HIHAT_FAST_BLEP_RECIPROCAL
+#else
     if (use_fast_reciprocal) {
       osc[0].RenderSteadyReciprocal<OSCILLATOR_SHAPE_SQUARE>(
           f[0], 0.5f, inverse_f[0], inverse_block_size, temp_1, size);
@@ -333,9 +325,6 @@ class RingModNoise {
       osc[0].Render<OSCILLATOR_SHAPE_SQUARE>(f[0], 0.5f, temp_1, size);
       osc[1].Render<OSCILLATOR_SHAPE_SAW>(f[1], 0.5f, temp_2, size);
     }
-#else
-    osc[0].Render<OSCILLATOR_SHAPE_SQUARE>(f[0], 0.5f, temp_1, size);
-    osc[1].Render<OSCILLATOR_SHAPE_SAW>(f[1], 0.5f, temp_2, size);
 #endif
     while (size--) {
       *out++ += *temp_1++ * *temp_2++;
@@ -414,11 +403,9 @@ class HiHat {
       float* temp_2,
       float* out,
       size_t size) {
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
     // Not inlined into HiHatEngine::Render, so the engine's constant does
     // not reach here; drop the unreachable sustain VCA (plaits_config.h).
     sustain = false;
-#endif
     if (trigger) {
       envelope_ = (1.5f + 0.5f * (1.0f - decay)) * (0.3f + 0.7f * accent);
     }

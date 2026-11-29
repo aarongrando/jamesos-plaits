@@ -44,20 +44,13 @@
 #include "plaits/dsp/dsp.h"
 #include "plaits/dsp/drums/kit_random.h"
 
-#ifndef FM1_SNARE_DISTORTED_SINE_RECIP1
-#define FM1_SNARE_DISTORTED_SINE_RECIP1 1
-#endif
-#if FM1_SNARE_DISTORTED_SINE_RECIP1
 #include <float.h>
-#endif
 
 namespace plaits {
 
-#if FM1_SNARE_DISTORTED_SINE_RECIP1
 static_assert(sizeof(float) == sizeof(uint32_t) && FLT_RADIX == 2 &&
                   FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128,
               "snare reciprocal bit seed requires IEEE-754 binary32");
-#endif
 
 class SyntheticSnareDrum {
  public:
@@ -72,10 +65,8 @@ class SyntheticSnareDrum {
     fm_ = 0.0f;
     hold_counter_ = 0;
     sustain_gain_ = 0.0f;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     decay_coefficients_cached_ = false;
     filter_frequency_cached_ = false;
-#endif
 
     drum_lp_.Init();
     snare_hp_.Init();
@@ -84,7 +75,6 @@ class SyntheticSnareDrum {
   
   inline float DistortedSine(float phase) {
     float triangle = (phase < 0.5f ? phase : 1.0f - phase) * 4.0f - 1.3f;
-#if FM1_SNARE_DISTORTED_SINE_RECIP1
     float denominator = 1.0f + __builtin_fabsf(triangle);
     if (denominator <= 4.0f) {
       // The denominator is positive and bounded here. This IEEE-754 bit seed
@@ -101,7 +91,6 @@ class SyntheticSnareDrum {
       __asm__ volatile("" : "+r"(reciprocal));
       return (2.0f * triangle) * reciprocal;
     }
-#endif
     return 2.0f * triangle / (1.0f + __builtin_fabsf(triangle));
   }
   
@@ -119,7 +108,6 @@ class SyntheticSnareDrum {
     else RenderImpl<false, false>(trigger, accent, f0, fm_amount, decay, snappy, out, size, nullptr);
   }
 
-#if FM1_PLAITS_KIT_LOCAL_RNG
   void Render(
       bool sustain, bool trigger, float accent, float f0, float fm_amount,
       float decay, float snappy, float* PLAITS_RENDER_OUT_RESTRICT out, size_t size,
@@ -127,7 +115,6 @@ class SyntheticSnareDrum {
     if (sustain) RenderImpl<true, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state);
     else RenderImpl<false, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state);
   }
-#endif
 
   template <bool sustain, bool local_random>
   void RenderImpl(
@@ -142,7 +129,6 @@ class SyntheticSnareDrum {
       uint32_t* local_random_state) {
     const float decay_xt = decay * (1.0f + decay * (decay - 1.0f));
     fm_amount *= fm_amount;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     const bool update_cached_coefficients = !decay_coefficients_cached_ ||
         cached_decay_ != decay ||
         cached_fm_amount_ != fm_amount || cached_snappy_ != snappy;
@@ -157,12 +143,6 @@ class SyntheticSnareDrum {
     }
     const float drum_decay_ratio = cached_drum_decay_ratio_;
     const float snare_decay_ratio = cached_snare_decay_ratio_;
-#else
-    const float drum_decay_ratio = stmlib::SemitonesToRatio(
-        -decay_xt * 72.0f - fm_amount * 12.0f + snappy * 7.0f);
-    const float snare_decay_ratio = stmlib::SemitonesToRatio(
-        -decay * 60.0f - snappy * 7.0f);
-#endif
     const float drum_decay = 1.0f - 1.0f / (0.015f * kSampleRate) * \
         drum_decay_ratio;
     const float snare_decay = 1.0f - 1.0f / (0.01f * kSampleRate) * \
@@ -172,7 +152,6 @@ class SyntheticSnareDrum {
     snappy = snappy * 1.1f - 0.05f;
     CONSTRAIN(snappy, 0.0f, 1.0f);
     
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     if (update_cached_coefficients) {
       cached_drum_level_ = stmlib::Sqrt(1.0f - snappy);
       cached_snare_level_ = stmlib::Sqrt(snappy);
@@ -180,15 +159,10 @@ class SyntheticSnareDrum {
     }
     const float drum_level = cached_drum_level_;
     const float snare_level = cached_snare_level_;
-#else
-    const float drum_level = stmlib::Sqrt(1.0f - snappy);
-    const float snare_level = stmlib::Sqrt(snappy);
-#endif
     
     const float snare_f_min = std::min(10.0f * f0, 0.5f);
     const float snare_f_max = std::min(35.0f * f0, 0.5f);
 
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     const bool update_filter_frequency =
         !filter_frequency_cached_ || cached_filter_f0_ != f0;
     if (update_filter_frequency) {
@@ -197,19 +171,11 @@ class SyntheticSnareDrum {
       drum_lp_.set_f<stmlib::FREQUENCY_FAST>(3.0f * f0);
       filter_frequency_cached_ = true;
     }
-#else
-    snare_hp_.set_f<stmlib::FREQUENCY_FAST>(snare_f_min);
-#endif
     // The private low-pass coefficients depend only on f0 and snappy.
     // Reuse the existing cache keys, including the first-call invalidation.
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     if (update_filter_frequency || update_cached_coefficients)
-#endif
     snare_lp_.set_f_q<stmlib::FREQUENCY_FAST>(snare_f_max,
         0.5f + 2.0f * snappy);
-#if !FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
-    drum_lp_.set_f<stmlib::FREQUENCY_FAST>(3.0f * f0);
-#endif
     
     if (trigger) {
       snare_amplitude_ = drum_amplitude_ = 0.3f + 0.7f * accent;
@@ -301,7 +267,6 @@ class SyntheticSnareDrum {
   stmlib::OnePole drum_lp_;
   stmlib::OnePole snare_hp_;
   stmlib::Svf snare_lp_;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
   float cached_decay_;
   float cached_fm_amount_;
   float cached_snappy_;
@@ -312,7 +277,6 @@ class SyntheticSnareDrum {
   float cached_filter_f0_;
   bool decay_coefficients_cached_;
   bool filter_frequency_cached_;
-#endif
   
   DISALLOW_COPY_AND_ASSIGN(SyntheticSnareDrum);
 };

@@ -60,14 +60,8 @@ void BassDrumEngine::Render(
   const float drive = max(parameters.harmonics * 2.0f - 1.0f, 0.0f) * \
       max(1.0f - 16.0f * f0, 0.0f);
   
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   const bool sustain = false;  // Unreachable here; see plaits_config.h.
-#else
-  const bool sustain = parameters.trigger & TRIGGER_UNPATCHED;
-#endif
-#if FM1_PLAITS_KIT_LOCAL_RNG
   uint32_t local_random_state = Random::state();
-#endif
   
 #if FM1_DRUM_PROFILE
   const fm1_drum_profile_scope_t main_scope =
@@ -117,19 +111,14 @@ void BassDrumEngine::Render(
       max(parameters.harmonics * 2.0f - 1.0f, 0.0f),
       aux,
       size
-#if FM1_PLAITS_KIT_LOCAL_RNG
       , &local_random_state
-#endif
       );
-#if FM1_PLAITS_KIT_LOCAL_RNG
   Random::Seed(local_random_state);
-#endif
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(aux_scope);
 #endif
 }
 
-#if BR_PLAITS_KIT_KICK_SYNTH_RATE2
 void BassDrumEngine::RenderKitRate2(
     const EngineParameters& parameters,
     float* out,
@@ -150,16 +139,8 @@ void BassDrumEngine::RenderKitRate2(
   const float self_fm_amount = max(min(parameters.harmonics * 4.0f - 1.0f, 1.0f), 0.0f);
   const float drive = max(parameters.harmonics * 2.0f - 1.0f, 0.0f) *
       max(1.0f - 16.0f * f0, 0.0f);
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   const bool sustain = false;  // Unreachable here; see plaits_config.h.
-#else
-  const bool sustain = parameters.trigger & TRIGGER_UNPATCHED;
-#endif
-#if FM1_PLAITS_KIT_LOCAL_RNG
   uint32_t local_random_state = Random::state();
-#else
-  uint32_t local_random_state = 0u;
-#endif
 
 #if FM1_DRUM_PROFILE
   const fm1_drum_profile_scope_t main_scope =
@@ -183,7 +164,7 @@ void BassDrumEngine::RenderKitRate2(
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_AUX, static_cast<uint32_t>(size));
 #endif
 
-  synthetic_bass_drum_.RenderRate2<FM1_PLAITS_KIT_LOCAL_RNG>(
+  synthetic_bass_drum_.RenderRate2<1>(
       sustain,
       parameters.trigger & TRIGGER_RISING_EDGE,
       parameters.accent,
@@ -197,14 +178,11 @@ void BassDrumEngine::RenderKitRate2(
       max(parameters.harmonics * 2.0f - 1.0f, 0.0f),
       aux,
       size,
-      FM1_PLAITS_KIT_LOCAL_RNG ? &local_random_state : nullptr);
-#if FM1_PLAITS_KIT_LOCAL_RNG
+      1 ? &local_random_state : nullptr);
   Random::Seed(local_random_state);
-#endif
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(aux_scope);
 #endif
 }
-#endif
 
 }  // namespace plaits

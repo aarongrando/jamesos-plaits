@@ -53,11 +53,7 @@ void SwarmEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   const bool trigger_unpatched = false;  // Unreachable here; see plaits_config.h.
-#else
-  const bool trigger_unpatched = parameters.trigger & TRIGGER_UNPATCHED;
-#endif
   const float f0 = NoteToFrequency(parameters.note);
   const float control_rate = static_cast<float>(size);
   const float density = NoteToFrequency(parameters.timbre * 120.0f) * \

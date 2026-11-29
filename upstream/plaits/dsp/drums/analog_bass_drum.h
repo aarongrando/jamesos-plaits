@@ -73,9 +73,7 @@ class AnalogBassDrum {
     lp_out_ = 0.0f;
     tone_lp_ = 0.0f;
     sustain_gain_ = 0.0f;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     coefficient_cache_valid_ = false;
-#endif
 
     res_state_1_ = 0.0f;
     res_state_2_ = 0.0f;
@@ -97,7 +95,6 @@ class AnalogBassDrum {
   inline void PrepareRender(bool trigger, float accent, float tone, float decay) {
     const int kTriggerPulseDuration = 1.0e-3f * kSampleRate;
     const int kFMPulseDuration = 6.0e-3f * kSampleRate;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     if (!coefficient_cache_valid_ || cached_decay_ != decay ||
         cached_tone_ != tone) {
       cached_decay_ = decay;
@@ -106,7 +103,6 @@ class AnalogBassDrum {
       cached_tone_ratio_ = stmlib::SemitonesToRatio(tone * 108.0f);
       coefficient_cache_valid_ = true;
     }
-#endif
     if (trigger) {
       pulse_remaining_samples_ = kTriggerPulseDuration;
       fm_pulse_remaining_samples_ = kFMPulseDuration;
@@ -169,12 +165,10 @@ class AnalogBassDrum {
       float self_fm_amount,
       float* out,
       size_t size) {
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
     // The RAM loop takes sustain at run time through a member-function
     // pointer, so the engine's constant does not reach it; drop the
     // unreachable sustain path here (plaits_config.h).
     sustain = false;
-#endif
     const float kPulseDecayTime = 0.2e-3f * kSampleRate;
     const float kPulseFilterTime = 0.1e-3f * kSampleRate;
     const float kRetrigPulseDuration = 0.05f * kSampleRate;
@@ -183,13 +177,8 @@ class AnalogBassDrum {
 #if !FM1_PLAITS_KICK_RAM_ACTIVE
     PrepareRender(trigger, accent, tone, decay);
 #endif
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
     const float q = 1500.0f * cached_decay_ratio_;
     const float tone_ratio = cached_tone_ratio_;
-#else
-    const float q = 1500.0f * stmlib::SemitonesToRatio(decay * 80.0f);
-    const float tone_ratio = stmlib::SemitonesToRatio(tone * 108.0f);
-#endif
     const float tone_f = std::min(
         4.0f * f0 * tone_ratio,
         1.0f);
@@ -272,14 +261,9 @@ class AnalogBassDrum {
         // Svf::set_f_q_uncached[_two_step]<FREQUENCY_DIRTY>(f, 1.0f + q * f)
         const float resonance = 1.0f + q * f;
         const float g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(f);
-#if BR_PLAITS_KIT_KICK_FAST_COEFFICIENT_RECIP
         const float r = stmlib::PositiveReciprocalTwoStep(resonance);
         const float h =
             stmlib::PositiveReciprocalTwoStep(1.0f + r * g + g * g);
-#else
-        const float r = stmlib::PositiveReciprocal(resonance);
-        const float h = stmlib::PositiveReciprocal(1.0f + r * g + g * g);
-#endif
         // Svf::Process<FILTER_MODE_BAND_PASS, FILTER_MODE_LOW_PASS>
         const float in = (pulse - retrig_pulse * 0.2f) * scale;
         float hp, bp, lp;
@@ -317,13 +301,11 @@ class AnalogBassDrum {
   float lp_out_;
   float tone_lp_;
   float sustain_gain_;
-#if FM1_PLAITS_DRUM_CACHE_COEFFICIENTS
   float cached_decay_;
   float cached_decay_ratio_;
   float cached_tone_;
   float cached_tone_ratio_;
   bool coefficient_cache_valid_;
-#endif
   
   // Resonator (Svf) state; its coefficients are recomputed every sample.
   float res_state_1_;

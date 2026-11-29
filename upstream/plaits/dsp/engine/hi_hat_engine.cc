@@ -58,11 +58,7 @@ void HiHatEngine::Render(
     size_t size,
     bool* already_enveloped) {
   const float f0 = EngineNoteToFrequency(parameters);
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   const bool sustain = false;  // Unreachable here; see plaits_config.h.
-#else
-  const bool sustain = parameters.trigger & TRIGGER_UNPATCHED;
-#endif
 
   const float tone = parameters.timbre;
   const float decay = parameters.morph;
@@ -78,8 +74,8 @@ void HiHatEngine::Render(
         SemitonesToRatio(-decay * 84.0f);
     coefficients.cut_decay = 1.0f - 0.0025f *
         SemitonesToRatio(-decay * 36.0f);
-#if FM1_PLAITS_HIHAT_RATE_TIME_CALIBRATION && \
-    FM1_PLAITS_RATE_TIME_CALIBRATION
+#if 1 && \
+    1
     /* These are per-sample VCA coefficients. Preserve the 44.1 kHz time
      * constant at any non-reference source rate by scaling coefficient loss
      * in proportion to the rate change. The loss is at most 0.003, so this

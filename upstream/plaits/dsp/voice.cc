@@ -172,22 +172,11 @@ void Voice::Render(
 
   // Patching is fixed by the only caller in this firmware (plaits_config.h);
   // constants let the compiler drop the unreachable paths.
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   const bool trigger_patched = true;
-#else
-  const bool trigger_patched = modulations.trigger_patched;
-#endif
-#if FM1_PLAITS_CAPI_FIXED_CV_PATCHING
   const bool frequency_patched = false;
   const bool timbre_patched = false;
   const bool morph_patched = false;
   const bool level_patched = true;
-#else
-  const bool frequency_patched = modulations.frequency_patched;
-  const bool timbre_patched = modulations.timbre_patched;
-  const bool morph_patched = modulations.morph_patched;
-  const bool level_patched = modulations.level_patched;
-#endif
 #if FM1_PLAITS_CAPI_FIXED_PATCH
   const float frequency_modulation_amount = 0.0f;
   const float timbre_modulation_amount = 0.0f;
@@ -283,10 +272,8 @@ void Voice::Render(
   rendered_output_skip_ = skip;
   if (p.resume & ENGINE_SKIP_OUT) out_post_processor_.Resume();
   if (p.resume & ENGINE_SKIP_AUX) aux_post_processor_.Resume();
-#if FM1_PLAITS_KIT_CACHE_NOTE_FREQUENCY
   p.note_frequency = 0.0f;
   p.note_frequency_cached = false;
-#endif
 
   bool rising_edge = trigger_state_ && !previous_trigger_state;
   float note = (modulations.note + previous_note_) * 0.5f;
@@ -454,7 +441,6 @@ void Voice::Render(
     lpg_envelope_.Init();
   }
 
-#if FM1_PLAITS_SHARED_LPG_COEFFICIENTS
   const bool lpg_filter_prepared = !lpg_bypass;
   if (lpg_filter_prepared) {
     const bool coefficients_changed = out_post_processor_.PrepareLpgCoefficients(
@@ -465,7 +451,6 @@ void Voice::Render(
       aux_post_processor_.CopyLpgCoefficientsFrom(out_post_processor_);
     }
   }
-#endif
   
   if (!(skip & ENGINE_SKIP_OUT))
   out_post_processor_.Process(
@@ -478,9 +463,7 @@ void Voice::Render(
       &frames->out,
       size,
       2
-#if FM1_PLAITS_SHARED_LPG_COEFFICIENTS
       , lpg_filter_prepared
-#endif
       );
 
 #ifndef FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
@@ -507,9 +490,7 @@ void Voice::Render(
       &frames->aux,
       size,
       2
-#if FM1_PLAITS_SHARED_LPG_COEFFICIENTS
       , lpg_filter_prepared
-#endif
       );
 }
   

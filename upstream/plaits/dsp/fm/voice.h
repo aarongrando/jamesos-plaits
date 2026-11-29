@@ -189,13 +189,9 @@ class Voice {
       , bool internal_disjoint = false
 #endif
       ) {
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
     // SixOpEngine (the only user) sets sustain only for an unpatched trigger,
     // which this firmware never produces (plaits_config.h).
     const bool sustain = false;
-#else
-    const bool sustain = parameters.sustain;
-#endif
     if (Setup()) {
       // This prevents a CPU overrun, since there is not enough CPU to perform
       // both a patch setup and a full render in the time alloted for

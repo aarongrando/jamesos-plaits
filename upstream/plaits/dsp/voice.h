@@ -226,12 +226,10 @@ class Voice {
       float default_internal_modulation,
       float minimum_value,
       float maximum_value) {
-#if FM1_PLAITS_FAST_ZERO_MODULATION
     if (modulation_amount == 0.0f) {
       CONSTRAIN(base_value, minimum_value, maximum_value);
       return base_value;
     }
-#endif
     float value = base_value;
     modulation_amount *= std::max(__builtin_fabsf(modulation_amount) - 0.05f, 0.05f);
     modulation_amount *= 1.05f;

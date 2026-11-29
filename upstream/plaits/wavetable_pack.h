@@ -46,7 +46,7 @@
 
 /* Keep decoder scratch off .pool when this boot-only stack option is enabled. */
 #ifndef FM1_PLAITS_WAVES_STACK_SCRATCH
-#define FM1_PLAITS_WAVES_STACK_SCRATCH 1
+#define FM1_PLAITS_WAVES_STACK_SCRATCH 0
 #endif
 
 /* Optional placement for the boot-only delta decoder scratch. When enabled,
@@ -54,22 +54,15 @@
  * audio .pool. The waveform initializer overwrites each decoded block before
  * reading it and completes before CPU1 starts. */
 #ifndef FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS
-#define FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS 0
+#define FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS 1
 #endif
 
 /* Keep boot-only resource reconstruction small without changing DSP codegen. */
-#ifndef FM1_PLAITS_RESOURCE_INIT_MINSIZE
-#define FM1_PLAITS_RESOURCE_INIT_MINSIZE 1
-#endif
 
-#if FM1_PLAITS_RESOURCE_INIT_MINSIZE
 #if defined(__clang__)
 #define FM1_PLAITS_RESOURCE_INIT_ATTR __attribute__((minsize, noinline))
 #elif defined(__GNUC__)
 #define FM1_PLAITS_RESOURCE_INIT_ATTR __attribute__((optimize("Os"), noinline))
-#else
-#define FM1_PLAITS_RESOURCE_INIT_ATTR
-#endif
 #else
 #define FM1_PLAITS_RESOURCE_INIT_ATTR
 #endif

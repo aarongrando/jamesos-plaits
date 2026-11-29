@@ -45,9 +45,6 @@
 
 #undef FM1_PLAITS_VCF_TU
 
-#ifndef PLAITS_VCF_OSCILLATOR_CONSTANT_HOIST
-#define PLAITS_VCF_OSCILLATOR_CONSTANT_HOIST 0
-#endif
 
 using namespace std;
 
@@ -82,20 +79,6 @@ void VariableShapeOscillator::Render<false, false, false>(
 /* stmlib::PositiveReciprocal with forced inlining: the filter coefficient
  * setup below runs in the relocated render, which cannot call the XIP copy. */
 static __attribute__((always_inline)) inline float VcfReciprocal(float x) {
-#if STMLIB_FAST_POSITIVE_RECIPROCAL
-  uint32_t input_bits;
-  __builtin_memcpy(&input_bits, &x, sizeof(input_bits));
-  if (input_bits >= 0x33800000u && input_bits <= 0x4b800000u) {
-    uint32_t reciprocal_bits = 0x7ef311c3u - input_bits;
-    float reciprocal;
-    __builtin_memcpy(&reciprocal, &reciprocal_bits, sizeof(reciprocal));
-    reciprocal *= 2.0f - x * reciprocal;
-#if STMLIB_FAST_POSITIVE_RECIPROCAL_NEWTON_STEPS == 2
-    reciprocal *= 2.0f - x * reciprocal;
-#endif
-    return reciprocal;
-  }
-#endif
   return 1.0f / x;
 }
 
@@ -159,12 +142,7 @@ void VirtualAnalogVCFEngine::Render(
   float sub_gain = FM1_VCF_MAX(
       __builtin_fabsf(parameters.morph - 0.5f) - 0.3f, 0.0f) * 5.0f;
 
-#if PLAITS_VCF_OSCILLATOR_CONSTANT_HOIST
-  oscillator_.Render<false, false, true>(
-      0.0f, f0, pw, shape, 0.0f, out, size);
-  sub_oscillator_.Render<false, false, true>(
-      0.0f, f0 * 0.501f, 0.5f, 1.0f, 0.0f, aux, size);
-#elif FM1_PLAITS_VCF_RENDER_RAM
+#if   FM1_PLAITS_VCF_RENDER_RAM
   /* Avoid an outlined convenience overload in XIP calling back into the
    * explicitly relocated template body. These arguments are the exact
    * expansion of the two convenience overloads above. */

@@ -52,11 +52,7 @@ void ModalEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   const bool trigger_unpatched = false;  // Unreachable here; see plaits_config.h.
-#else
-  const bool trigger_unpatched = parameters.trigger & TRIGGER_UNPATCHED;
-#endif
 #if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
   br_audio_model_substage_trace_t* profile =
       br_audio_model_substage_current_trace();
@@ -67,7 +63,6 @@ void ModalEngine::Render(
 #endif
   fill(&out[0], &out[size], 0.0f);
   fill(&aux[0], &aux[size], 0.0f);
-#if FM1_PLAITS_RATE_TIME_CALIBRATION
   /* Match the 44.1 kHz time constant for each smoothing update. */
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
   const float harmonics_smoothing = 0.0137551406f;
@@ -80,9 +75,6 @@ void ModalEngine::Render(
   const float harmonics_smoothing = 0.0114758271f;
 #else
 #error "Modal harmonics smoothing has no rate calibration for this source rate"
-#endif
-#else
-  const float harmonics_smoothing = 0.01f;
 #endif
   
 #if PLAITS_USE_RENDER_CHUNK24

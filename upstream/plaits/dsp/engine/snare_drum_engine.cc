@@ -53,17 +53,11 @@ void SnareDrumEngine::Render(
     size_t size,
     bool* already_enveloped) {
   const float f0 = EngineNoteToFrequency(parameters);
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   /* Sustain (unpatched trigger) is unreachable in this firmware (see
    * plaits_config.h); a constant keeps both snares' RenderImpl<true, ...>
    * copies from being emitted. */
   const bool sustain = false;
-#else
-  const bool sustain = parameters.trigger & TRIGGER_UNPATCHED;
-#endif
-#if FM1_PLAITS_KIT_LOCAL_RNG
   uint32_t local_random_state = Random::state();
-#endif
   
 #if FM1_DRUM_PROFILE
   const fm1_drum_profile_scope_t main_scope =
@@ -77,11 +71,7 @@ void SnareDrumEngine::Render(
   if (parameters.resume & ENGINE_SKIP_OUT) analog_snare_drum_.Init();
   if (parameters.resume & ENGINE_SKIP_AUX) synthetic_snare_drum_.Init();
   if (parameters.skip & ENGINE_SKIP_OUT) {
-#if FM1_PLAITS_KIT_LOCAL_RNG
     for (size_t i = 0; i < size; ++i) KitRandomWord(&local_random_state);
-#else
-    for (size_t i = 0; i < size; ++i) Random::GetWord();
-#endif
   } else
   analog_snare_drum_.Render(
       sustain,
@@ -93,9 +83,7 @@ void SnareDrumEngine::Render(
       parameters.harmonics,
       out,
       size
-#if FM1_PLAITS_KIT_LOCAL_RNG
       , &local_random_state
-#endif
       );
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(main_scope);
@@ -104,11 +92,7 @@ void SnareDrumEngine::Render(
 #endif
   
   if (parameters.skip & ENGINE_SKIP_AUX) {
-#if FM1_PLAITS_KIT_LOCAL_RNG
     for (size_t i = 0; i < size; ++i) KitRandomWord(&local_random_state);
-#else
-    for (size_t i = 0; i < size; ++i) Random::GetWord();
-#endif
   } else
   synthetic_snare_drum_.Render(
       sustain,
@@ -120,13 +104,9 @@ void SnareDrumEngine::Render(
       parameters.harmonics,
       aux,
       size
-#if FM1_PLAITS_KIT_LOCAL_RNG
       , &local_random_state
-#endif
       );
-#if FM1_PLAITS_KIT_LOCAL_RNG
   Random::Seed(local_random_state);
-#endif
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(aux_scope);
 #endif

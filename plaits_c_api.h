@@ -26,7 +26,7 @@ extern "C" {
     (FM1_PLAITS_VOICE_DECAY_CACHE != 0 && FM1_PLAITS_VOICE_DECAY_CACHE != 1)
 #error "Plaits voice cache selectors must be 0 or 1"
 #endif
-#if defined(FM1_DEVICE) && defined(FM1_PATTERN_DEVICE_CANDIDATE) && FM1_PATTERN_DEVICE_CANDIDATE
+#if defined(FM1_DEVICE) && defined(FM1_PATTERN_DEVICE) && FM1_PATTERN_DEVICE
 #define PLAITS_STATE_BYTES 23040u
 #if FM1_PLAITS_CACHE_FLOAT_CONTROLS
 #define PLAITS_STATE_ABI_BASE plaits_state_abi_23040_cached
@@ -92,7 +92,7 @@ int plaits_compact_state_init(void *state, uint32_t bytes, uint32_t model, uint3
  * engines' working space (arena). Both aligned to PLAITS_STATE_ALIGN; the arena must hold the model's
  * working space (plaits_compact_state_bytes minus the header: 8 KB, 16 KB for models 15, 18 and 19).
  * The header pointer is the state for every other call. plaits_state_header_bytes is the real size. */
-#if defined(FM1_DEVICE) && defined(FM1_PATTERN_DEVICE_CANDIDATE) && FM1_PATTERN_DEVICE_CANDIDATE
+#if defined(FM1_DEVICE) && defined(FM1_PATTERN_DEVICE) && FM1_PATTERN_DEVICE
 #define PLAITS_SPLIT_HEADER_BYTES 5632u    /* 5548 measured for 32-bit targets; plaits_c_api.cc asserts it fits */
 #else
 #define PLAITS_SPLIT_HEADER_BYTES (PLAITS_STATE_BYTES - 16384u)   /* host builds: 64-bit pointers */

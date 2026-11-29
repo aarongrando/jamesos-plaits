@@ -26,21 +26,12 @@
 //
 // Additive synthesis with 32 partials.
 
-#ifndef FM1_HARMONIC_RAM_INLINE_HELPERS
-#define FM1_HARMONIC_RAM_INLINE_HELPERS 0
-#endif
-#if FM1_HARMONIC_RAM_INLINE_HELPERS
-#define FM1_HARMONIC_RAM_TU 1
-#endif
 
 #include "plaits/dsp/engine/additive_engine.h"
 
 #include <algorithm>
 #include <stdio.h>
 
-#ifndef FM1_HARMONIC_TARGET_AMPLITUDE_CACHE
-#define FM1_HARMONIC_TARGET_AMPLITUDE_CACHE 1
-#endif
 #ifndef FM1_HARMONIC_CACHE_TEST
 #define FM1_HARMONIC_CACHE_TEST 0
 #endif
@@ -48,18 +39,9 @@
 #include "stmlib/dsp/cosine_oscillator.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
 
-#ifndef FM1_HARMONIC_FAST_AMPLITUDE_SINE
-#define FM1_HARMONIC_FAST_AMPLITUDE_SINE 1
-#endif
-#ifndef FM1_HARMONIC_SHARED_AMPLITUDE_MARGIN
-#define FM1_HARMONIC_SHARED_AMPLITUDE_MARGIN 1
-#endif
 
 #ifndef FM1_HARMONIC_CLENSHAW
 #define FM1_HARMONIC_CLENSHAW 1
-#endif
-#ifndef FM1_HARMONIC_CLENSHAW_COVERAGE
-#define FM1_HARMONIC_CLENSHAW_COVERAGE 0
 #endif
 
 #if FM1_HARMONIC_TRIPLE_RAM
@@ -70,16 +52,12 @@
   oscillator.RenderTriple<1>(high, companion, __VA_ARGS__)
 #endif
 
-#if FM1_HARMONIC_CLENSHAW && FM1_HARMONIC_CLENSHAW_COVERAGE
-extern "C" void fm1_harmonic_clenshaw_coverage_record(int accepted);
-#endif
 
 namespace plaits {
 
 using namespace std;
 using namespace stmlib;
 
-#if FM1_HARMONIC_FAST_AMPLITUDE_SINE
 inline float FastAmplitudeSine(float phase) {
   // The bump phase is non-negative and bounded by the model controls. Fold it
   // to one half-cycle, then correct the parabolic sine with a cubic term.
@@ -91,9 +69,7 @@ inline float FastAmplitudeSine(float phase) {
   const float corrected = y + 0.225f * (y * y - y);
   return positive ? corrected : -corrected;
 }
-#endif
 
-#if FM1_HARMONIC_TARGET_AMPLITUDE_CACHE
 namespace {
 const size_t kCachedTargetCount = 32;
 const size_t kCacheMetadataOffset = kNumHarmonics + kCachedTargetCount;
@@ -127,11 +103,7 @@ void ComputeCachedTargets(float centroid, float slope, float bumps,
                           float* targets, size_t count,
                           float shared_margin) {
   const float n = static_cast<float>(count) - 1.0f;
-#if FM1_HARMONIC_SHARED_AMPLITUDE_MARGIN
   const float margin = shared_margin;
-#else
-  const float margin = (1.0f / slope - 1.0f) / (1.0f + bumps);
-#endif
   const float center = centroid * (n + margin) - 0.5f * margin;
   for (size_t i = 0; i < count; ++i) {
     float order = __builtin_fabsf(static_cast<float>(i) - center) * slope;
@@ -139,11 +111,7 @@ void ComputeCachedTargets(float centroid, float slope, float bumps,
     gain += __builtin_fabsf(gain);
     gain *= gain;
     float b = 0.25f + order * bumps;
-#if FM1_HARMONIC_FAST_AMPLITUDE_SINE
     float bump_factor = 1.0f + FastAmplitudeSine(b);
-#else
-    float bump_factor = 1.0f + Sine(b);
-#endif
     gain *= bump_factor;
     gain *= gain;
     gain *= gain;
@@ -155,7 +123,6 @@ void ApplyCachedTargets(float* amplitudes, const int* indices, size_t count,
   float sum = 0.001f;
   for (size_t i = 0; i < count; ++i) {
     const int j = indices[i];
-#if FM1_PLAITS_RATE_TIME_CALIBRATION
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     ONE_POLE(amplitudes[j], targets[i], 0.00137786439f);
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
@@ -168,24 +135,16 @@ void ApplyCachedTargets(float* amplitudes, const int* indices, size_t count,
 #else
 #error "Additive amplitude smoothing has no rate calibration for this source rate"
 #endif
-#else
-    ONE_POLE(amplitudes[j], targets[i], 0.001f);
-#endif
     sum += amplitudes[j];
   }
   sum = 1.0f / sum;
   for (size_t i = 0; i < count; ++i) amplitudes[indices[i]] *= sum;
 }
 }  // namespace
-#endif
 
 PLAITS_COLD_INIT_ATTR void AdditiveEngine::Init(BufferAllocator* allocator) {
-#if FM1_HARMONIC_TARGET_AMPLITUDE_CACHE
   amplitudes_ = allocator->Allocate<float>(kCacheAllocationCount);
   amplitudes_[kCacheMetadataOffset + 3] = 0.0f;
-#else
-  amplitudes_ = allocator->Allocate<float>(kNumHarmonics);
-#endif
   for (int i = 0; i < kNumHarmonicOscillators; ++i) {
     harmonic_oscillator_[i].Init();
   }
@@ -196,9 +155,7 @@ PLAITS_COLD_INIT_ATTR void AdditiveEngine::Reset() {
       &amplitudes_[0],
       &amplitudes_[kNumHarmonics],
       0.0f);
-#if FM1_HARMONIC_TARGET_AMPLITUDE_CACHE
   amplitudes_[kCacheMetadataOffset + 3] = 0.0f;
-#endif
 }
 
 void AdditiveEngine::UpdateAmplitudes(
@@ -210,11 +167,7 @@ void AdditiveEngine::UpdateAmplitudes(
     size_t num_harmonics,
     float shared_margin) {
   const float n = (static_cast<float>(num_harmonics) - 1.0f);
-#if FM1_HARMONIC_SHARED_AMPLITUDE_MARGIN
   const float margin = shared_margin;
-#else
-  const float margin = (1.0f / slope - 1.0f) / (1.0f + bumps);
-#endif
   const float center = centroid * (n + margin) - 0.5f * margin;
 
   float sum = 0.001f;
@@ -226,18 +179,14 @@ void AdditiveEngine::UpdateAmplitudes(
     gain *= gain;
 
     float b = 0.25f + order * bumps;
-#if FM1_HARMONIC_FAST_AMPLITUDE_SINE
     float bump_factor = 1.0f + FastAmplitudeSine(b);
-#else
-    float bump_factor = 1.0f + Sine(b);
-#endif
 
     gain *= bump_factor;
     gain *= gain;
     gain *= gain;
     
     int j = harmonic_indices[i];
-#if FM1_HARMONIC_TARGET_AMPLITUDE_CACHE && FM1_HARMONIC_CACHE_TEST
+#if 1 && FM1_HARMONIC_CACHE_TEST
     harmonic_target_cache_reference_targets[j] = gain;
 #endif
     
@@ -249,7 +198,6 @@ void AdditiveEngine::UpdateAmplitudes(
     // normalized spectrum, and both of them cause more annoyances than this
     // "incorrect" solution.
     
-#if FM1_PLAITS_RATE_TIME_CALIBRATION
     /* Match the reference 44.1 kHz smoothing interval for this block update. */
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
     ONE_POLE(amplitudes[j], gain, 0.00137786439f);
@@ -262,9 +210,6 @@ void AdditiveEngine::UpdateAmplitudes(
     ONE_POLE(amplitudes[j], gain, 0.00114835224f);
 #else
 #error "Additive amplitude smoothing has no rate calibration for this source rate"
-#endif
-#else
-    ONE_POLE(amplitudes[j], gain, 0.001f);
 #endif
     sum += amplitudes[j];
   }
@@ -304,12 +249,7 @@ void AdditiveEngine::Render(
   const float raw_slope = (1.0f - 0.6f * raw_bumps) * parameters.morph;
   const float slope = 0.01f + 1.99f * raw_slope * raw_slope * raw_slope;
   const float bumps = 16.0f * raw_bumps * raw_bumps;
-#if FM1_HARMONIC_SHARED_AMPLITUDE_MARGIN
   const float shared_margin = (1.0f / slope - 1.0f) / (1.0f + bumps);
-#else
-  const float shared_margin = 0.0f;
-#endif
-#if FM1_HARMONIC_TARGET_AMPLITUDE_CACHE
 #if FM1_HARMONIC_CACHE_TEST
   float amplitude_reference[kNumHarmonics];
   __builtin_memcpy(amplitude_reference, amplitudes_, sizeof(amplitude_reference));
@@ -398,10 +338,6 @@ void AdditiveEngine::Render(
 #define FM1_HARMONIC_UPDATE_AMPLITUDES(c, s, b, a, indices, count, margin, offset) \
   ApplyCachedTargets((a), (indices), (count), target_cache + (offset))
 #endif
-#else
-#define FM1_HARMONIC_UPDATE_AMPLITUDES(c, s, b, a, indices, count, margin, offset) \
-  UpdateAmplitudes((c), (s), (b), (a), (indices), (count), (margin))
-#endif
   // The official engine smooths the amplitudes once per 12-frame render.
   // A 24-frame render (PLAITS_USE_RENDER_CHUNK24) therefore takes two full
   // smoothing steps with this call's controls, exactly as two official
@@ -412,7 +348,6 @@ void AdditiveEngine::Render(
 #else
   const int amplitude_steps = 1;
 #endif
-#if FM1_HARMONIC_TRIPLE_RECURRENCE
   for (int step = 0; step < amplitude_steps; ++step)
     FM1_HARMONIC_UPDATE_AMPLITUDES(
       centroid, slope, bumps, &amplitudes_[0], integer_harmonics, 24,
@@ -422,7 +357,6 @@ void AdditiveEngine::Render(
       centroid, slope, bumps, &amplitudes_[24], organ_harmonics, 8,
       shared_margin, 24);
 
-#if FM1_HARMONIC_TEMPORAL_RECURRENCE && FM1_HARMONIC_SHARED_RECURRENCE
   // Keep the physical triple path as the default. The temporal experiment
   // uses the existing paired low/AUX renderer and applies its bounded block
   // recurrence to the aligned upper bank; steep pitch moves still fall back
@@ -436,9 +370,6 @@ void AdditiveEngine::Render(
           harmonic_oscillator_[2], f0,
           &amplitudes_[0], out,
           &amplitudes_[12], &amplitudes_[24], aux, size, parameters.skip);
-#if FM1_HARMONIC_CLENSHAW_COVERAGE
-  fm1_harmonic_clenshaw_coverage_record(clenshaw_rendered ? 1 : 0);
-#endif
   if (clenshaw_rendered) {
     return;
   }
@@ -458,56 +389,11 @@ void AdditiveEngine::Render(
     harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
     harmonic_oscillator_[2].Render<1>(f0, &amplitudes_[24], aux, size);
   }
-#else
-  if (!FM1_HARMONIC_RENDER_TRIPLE(
-          harmonic_oscillator_[0], harmonic_oscillator_[1],
-          harmonic_oscillator_[2], f0,
-          &amplitudes_[0], out,
-          &amplitudes_[12], &amplitudes_[24], aux, size)) {
-    harmonic_oscillator_[0].Render<1>(f0, &amplitudes_[0], out, size);
-    harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
-    harmonic_oscillator_[2].Render<1>(f0, &amplitudes_[24], aux, size);
-  }
-#endif
-#elif FM1_HARMONIC_SHARED_RECURRENCE
-  for (int step = 0; step < amplitude_steps; ++step)
-    FM1_HARMONIC_UPDATE_AMPLITUDES(
-      centroid, slope, bumps, &amplitudes_[0], integer_harmonics, 24,
-      shared_margin, 0);
-  for (int step = 0; step < amplitude_steps; ++step)
-    FM1_HARMONIC_UPDATE_AMPLITUDES(
-      centroid, slope, bumps, &amplitudes_[24], organ_harmonics, 8,
-      shared_margin, 24);
-
-  if (harmonic_oscillator_[0].RenderPair<1>(
-          harmonic_oscillator_[2], f0,
-          &amplitudes_[0], out, &amplitudes_[24], aux, size)) {
-    harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
-  } else {
-    harmonic_oscillator_[0].Render<1>(f0, &amplitudes_[0], out, size);
-    harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
-    harmonic_oscillator_[2].Render<1>(f0, &amplitudes_[24], aux, size);
-  }
-#else
-  for (int step = 0; step < amplitude_steps; ++step)
-    FM1_HARMONIC_UPDATE_AMPLITUDES(
-      centroid, slope, bumps, &amplitudes_[0], integer_harmonics, 24,
-      shared_margin, 0);
-  harmonic_oscillator_[0].Render<1>(f0, &amplitudes_[0], out, size);
-  harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
-
-  for (int step = 0; step < amplitude_steps; ++step)
-    FM1_HARMONIC_UPDATE_AMPLITUDES(
-      centroid, slope, bumps, &amplitudes_[24], organ_harmonics, 8,
-      shared_margin, 24);
-
-  harmonic_oscillator_[2].Render<1>(f0, &amplitudes_[24], aux, size);
-#endif
 #undef FM1_HARMONIC_UPDATE_AMPLITUDES
 }
 
 }  // namespace plaits
-#if FM1_HARMONIC_TARGET_AMPLITUDE_CACHE && FM1_HARMONIC_CACHE_TEST
+#if 1 && FM1_HARMONIC_CACHE_TEST
 extern "C" void fm1_harmonic_target_cache_test_stats(
     uint32_t* hits, uint32_t* misses, uint32_t* unavailable,
     uint32_t* state_mismatches) {

@@ -25,15 +25,12 @@
 
 #include <stdint.h>
 
-#ifndef STMLIB_FAST_POSITIVE_RECIPROCAL
-#define STMLIB_FAST_POSITIVE_RECIPROCAL 0
-#endif
 
 #ifndef STMLIB_FAST_POSITIVE_RECIPROCAL_NEWTON_STEPS
 #define STMLIB_FAST_POSITIVE_RECIPROCAL_NEWTON_STEPS 2
 #endif
 
-#if STMLIB_FAST_POSITIVE_RECIPROCAL && \
+#if 0 && \
     STMLIB_FAST_POSITIVE_RECIPROCAL_NEWTON_STEPS != 1 && \
     STMLIB_FAST_POSITIVE_RECIPROCAL_NEWTON_STEPS != 2
 #error "Positive reciprocal supports one or two Newton steps"
@@ -46,26 +43,6 @@ namespace stmlib {
 // bounded range, including nonpositive, subnormal, infinite, and NaN inputs,
 // retain ordinary IEEE division behavior.
 inline float PositiveReciprocal(float x) {
-#if STMLIB_FAST_POSITIVE_RECIPROCAL
-  static_assert(sizeof(float) == sizeof(uint32_t),
-                "positive reciprocal requires 32-bit binary floats");
-  uint32_t input_bits;
-  __builtin_memcpy(&input_bits, &x, sizeof(input_bits));
-  // Positive IEEE-754 values are monotonically ordered by their bit pattern.
-  // This range check also rejects negative, zero, subnormal, infinite, and NaN
-  // inputs before the reciprocal seed is formed.
-  if (input_bits >= 0x33800000u && input_bits <= 0x4b800000u) {
-    uint32_t reciprocal_bits = 0x7ef311c3u - input_bits;
-    float reciprocal;
-    __builtin_memcpy(&reciprocal, &reciprocal_bits, sizeof(reciprocal));
-
-    reciprocal *= 2.0f - x * reciprocal;
-#if STMLIB_FAST_POSITIVE_RECIPROCAL_NEWTON_STEPS == 2
-    reciprocal *= 2.0f - x * reciprocal;
-#endif
-    return reciprocal;
-  }
-#endif
   return 1.0f / x;
 }
 

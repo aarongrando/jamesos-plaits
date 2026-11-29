@@ -58,12 +58,6 @@
  * interpolated loop as its own function in ordinary XIP code, reached through
  * a register-indirect call. 0 restores the single merged loop (kQuietRun).
  * Same float operations either way. */
-#ifndef FM1_PLAITS_VSO_HELD_SPLIT
-#define FM1_PLAITS_VSO_HELD_SPLIT 1
-#endif
-#if FM1_PLAITS_VSO_HELD_SPLIT != 0 && FM1_PLAITS_VSO_HELD_SPLIT != 1
-#error "FM1_PLAITS_VSO_HELD_SPLIT must be 0 or 1"
-#endif
 
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/parameter_interpolator.h"
@@ -163,7 +157,6 @@ class VariableShapeOscillator {
     static_assert(!hoist_constant_shape_controls ||
                       (!enable_sync && !output_phase),
                   "constant-shape hoist is only valid for free-running audio");
-#if FM1_PLAITS_VSO_HELD_SPLIT
     if (!enable_sync && !output_phase && !hoist_constant_shape_controls) {
       // Control conditioning of RenderImpl, on copies: the moving path
       // below receives the original arguments and conditions them itself.
@@ -192,7 +185,6 @@ class VariableShapeOscillator {
              phase_modulation_amount, out, size);
       return;
     }
-#endif
     RenderImpl<enable_sync, output_phase, hoist_constant_shape_controls, false,
                (!output_phase && !hoist_constant_shape_controls)
                    ? (enable_sync ? kDetectHeld : kQuietRun) : kInterpolated>(
@@ -321,7 +313,6 @@ class VariableShapeOscillator {
 
   enum SyncControlMode { kInterpolated, kDetectHeld, kHeld, kQuietRun };
 
-#if FM1_PLAITS_VSO_HELD_SPLIT
   // Free-running audio with moving controls: the plain interpolated loop.
   // Never inlined, so it keeps its own (XIP) section.
   static __attribute__((noinline)) void RenderMovingXip(
@@ -332,7 +323,6 @@ class VariableShapeOscillator {
         master_frequency, frequency, pw, waveshape, phase_modulation_amount,
         out, size);
   }
-#endif
 
 
   // The polyblep expressions of stmlib/dsp/polyblep.h with their constants made

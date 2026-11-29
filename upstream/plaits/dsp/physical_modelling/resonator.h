@@ -31,27 +31,15 @@
 
 #include "plaits_config.h"
 
-#ifndef FM1_MODAL_EXACT_CACHE
-#define FM1_MODAL_EXACT_CACHE 0
-#endif
 
-#ifndef FM1_MODAL_BOUNDED_CACHE
-#define FM1_MODAL_BOUNDED_CACHE 1
-#endif
 
 // Store the four cached TPT coefficients per mode in one compact record.
 // This keeps cache size unchanged while reducing mode-first pointer setup.
-#ifndef FM1_MODAL_CACHE_AOS
-#define FM1_MODAL_CACHE_AOS 1
-#endif
 
 // Keep the two prior input samples in scalar registers in the persistent
 // cache-hit loop, avoiding its per-sample lag-history branch and second load.
-#ifndef FM1_MODAL_STREAMED_INPUT_HISTORY
-#define FM1_MODAL_STREAMED_INPUT_HISTORY 1
-#endif
-#if FM1_MODAL_STREAMED_INPUT_HISTORY != 0 && \
-    FM1_MODAL_STREAMED_INPUT_HISTORY != 1
+#if 1 != 0 && \
+    1 != 1
 #error "FM1_MODAL_STREAMED_INPUT_HISTORY must be 0 or 1"
 #endif
 
@@ -67,9 +55,6 @@
 #define FM1_MODAL_CUBIC_TAN_MAX_HZ 4000
 #endif
 
-#ifndef FM1_MODAL_MULTIRATE_LOW_MODES
-#define FM1_MODAL_MULTIRATE_LOW_MODES 0
-#endif
 
 #ifndef FM1_MODAL_MULTIRATE_LOW_MODE_CUTOFF_HZ
 #define FM1_MODAL_MULTIRATE_LOW_MODE_CUTOFF_HZ 4000
@@ -77,43 +62,25 @@
 
 // Experimental alternative: square the full-rate poles, then solve for the
 // equivalent half-rate TPT coefficients.
-#ifndef FM1_MODAL_RATE2_EXACT_POLES
-#define FM1_MODAL_RATE2_EXACT_POLES 1
-#endif
 
 // Experimental transition policy: on a coefficient-cache miss, process the
 // block at the native source rate and prepare half-rate coefficients for a
 // later exact cache hit. This keeps fast-changing controls at native cadence.
-#ifndef FM1_MODAL_RATE2_STABLE_CACHE_ONLY
-#define FM1_MODAL_RATE2_STABLE_CACHE_ONLY 0
-#endif
 
-#ifndef FM1_MODAL_RATE2_REUSE_VALIDATED_CACHE
-#define FM1_MODAL_RATE2_REUSE_VALIDATED_CACHE 0
-#endif
 
-#if FM1_MODAL_RATE2_REUSE_VALIDATED_CACHE && \
-    !FM1_MODAL_RATE2_STABLE_CACHE_ONLY
+#if 0 && \
+    !0
 #error "Validated rate-2 reuse requires stable-cache-only mode"
 #endif
 
-#if FM1_MODAL_RATE2_STABLE_CACHE_ONLY && \
-    (!FM1_MODAL_MULTIRATE_LOW_MODES || !FM1_MODAL_CACHE_AOS || \
-     !(FM1_MODAL_EXACT_CACHE || FM1_MODAL_BOUNDED_CACHE))
+#if 0 && \
+    (!0 || !1 || \
+     !(0 || 1))
 #error "Stable-cache Modal rate 2 requires multirate mode and AoS coefficient caching"
 #endif
 
-#ifndef FM1_MODAL_MODE_FIRST
-#define FM1_MODAL_MODE_FIRST 1
-#endif
 
-#ifndef FM1_MODAL_PAIRED_DIRECT_FORM
-#define FM1_MODAL_PAIRED_DIRECT_FORM 1
-#endif
 
-#ifndef FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
-#define FM1_MODAL_MODE_FIRST_DIRECT_ACCUM 1
-#endif
 
 // Experimental second-order direct-form resonator. The transfer function is
 // algebraically equivalent to the TPT SVF, but uses a shorter recurrence.
@@ -127,22 +94,10 @@
 #define FM1_MODAL_DF_KERNEL_CODE __attribute__((noinline))
 #endif
 
-#ifndef FM1_MODAL_DIRECT_FORM
-#define FM1_MODAL_DIRECT_FORM 1
-#endif
 
 // Use the direct recurrence only in a bounded stable region. Outside
 // it, retain the original TPT state-variable implementation. Keep the
 // existing TPT/DF state remapping on coefficient changes and mode transitions.
-#ifndef FM1_MODAL_HYBRID_DIRECT_FORM
-#define FM1_MODAL_HYBRID_DIRECT_FORM 1
-#endif
-#ifndef FM1_MODAL_HYBRID_RECURRENCE_COEFF_CACHE
-#define FM1_MODAL_HYBRID_RECURRENCE_COEFF_CACHE 1
-#endif
-#ifndef FM1_MODAL_HYBRID_DEFER_TPT_SYNC
-#define FM1_MODAL_HYBRID_DEFER_TPT_SYNC 1
-#endif
 #ifndef FM1_MODAL_HYBRID_DIRECT_FORM_MIN_HZ
 #define FM1_MODAL_HYBRID_DIRECT_FORM_MIN_HZ 100.0f
 #endif
@@ -160,31 +115,22 @@
 // The multirate path can use the existing bounded coefficient cache and
 // paired direct-form kernel; it does not depend on the legacy TPT-only path.
 
-#if FM1_MODAL_HYBRID_DIRECT_FORM && !FM1_MODAL_DIRECT_FORM
-#error "The hybrid modal direct-form path requires the direct-form prototype"
-#endif
-#if FM1_MODAL_HYBRID_DEFER_TPT_SYNC && !FM1_MODAL_HYBRID_DIRECT_FORM
-#error "Deferred TPT synchronization requires the hybrid direct-form path"
-#endif
-#if FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT && \
-    (!FM1_MODAL_HYBRID_DIRECT_FORM || \
-     !FM1_MODAL_HYBRID_RECURRENCE_COEFF_CACHE || \
-     !(FM1_MODAL_EXACT_CACHE || FM1_MODAL_BOUNDED_CACHE))
+#if 1 && \
+    (!1 || \
+     !1 || \
+     !(0 || 1))
 #error "Persistent modal float cache-hit path requires hybrid direct form and coefficient caching"
 #endif
 
 
-#if FM1_MODAL_MODE_FIRST_DIRECT_ACCUM && !FM1_MODAL_MODE_FIRST
-#error "Direct accumulation requires mode-first modal processing"
-#endif
 
-#if FM1_MODAL_CACHE_AOS && \
-    !(FM1_MODAL_EXACT_CACHE || FM1_MODAL_BOUNDED_CACHE)
+#if 1 && \
+    !(0 || 1)
 #error "Modal cache AoS requires the exact or bounded coefficient cache"
 #endif
 
-#if FM1_MODAL_EXACT_CACHE || FM1_MODAL_BOUNDED_CACHE || \
-    FM1_MODAL_MULTIRATE_LOW_MODES
+#if 0 || 1 || \
+    0
 #include <stdint.h>
 #endif
 
@@ -230,33 +176,13 @@ class ResonatorSvf {
   void Init() {
     for (int i = 0; i < batch_size; ++i) {
       state_1_[i] = state_2_[i] = 0.0f;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      last_hp_[i] = last_bp_[i] = last_lp_[i] = 0.0f;
-      last_frequency_[i] = last_q_[i] = 0.0f;
-#endif
     }
-#if FM1_MODAL_DIRECT_FORM
     input_x1_ = input_x2_ = 0.0f;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    rate2_input_x1_ = rate2_input_x2_ = 0.0f;
-#endif
     for (int i = 0; i < batch_size; ++i) {
       direct_y1_[i] = direct_y2_[i] = 0.0f;
       direct_state_valid_[i] = false;
       direct_transform_valid_[i] = false;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      direct_low_rate_[i] = false;
-      rate2_coeff_valid_[i] = false;
-      rate2_g_[i] = rate2_h_[i] = 0.0f;
-      rate2_r_plus_g_[i] = 0.0f;
-      rate2_b0_[i] = rate2_a1_[i] = rate2_a2_[i] = 0.0f;
-#endif
     }
-#endif
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    rate_state_valid_ = false;
-    last_low_rate_ = false;
-#endif
   }
 
   // True when every integrator state is zero: with all-zero input the filter
@@ -276,19 +202,12 @@ class ResonatorSvf {
       const float* in,
       float* out,
       size_t size
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      , bool low_rate = false
-#endif
       ) {
     ProcessInternal<mode, add, false, false>(
         f, q, gain, in, out, size, NULL, NULL, NULL, NULL
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-        , low_rate
-#endif
         );
   }
 
-#if FM1_MODAL_EXACT_CACHE || FM1_MODAL_BOUNDED_CACHE
   template<stmlib::FilterMode mode, bool add>
   void ProcessAndCache(
       const float* f,
@@ -301,16 +220,10 @@ class ResonatorSvf {
       float* cached_r_plus_g,
       float* cached_h,
       float* cached_gain
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      , bool low_rate = false
-#endif
       ) {
     ProcessInternal<mode, add, true, false>(
         f, q, gain, in, out, size,
         cached_g, cached_r_plus_g, cached_h, cached_gain
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-        , low_rate
-#endif
         );
   }
 
@@ -323,31 +236,15 @@ class ResonatorSvf {
       const float* in,
       float* out,
       size_t size
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      , bool low_rate = false
-#endif
       ) {
-#if FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    if (!low_rate && batch_size == kModeBatchSize &&
-        size <= kMaxBlockSize &&
-        TryProcessCachedDirectForm<mode, add>(
-            cached_gain, in, out, size)) return;
-#else
     if (batch_size == kModeBatchSize && size <= kMaxBlockSize &&
         TryProcessCachedDirectForm<mode, add>(
             cached_gain, in, out, size)) return;
-#endif
-#endif
     ProcessInternal<mode, add, false, true>(
         NULL, NULL, NULL, in, out, size,
         cached_g, cached_r_plus_g, cached_h, cached_gain
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-        , low_rate
-#endif
         );
   }
-#if FM1_MODAL_CACHE_AOS
   template<stmlib::FilterMode mode, bool add>
   void ProcessAndCache(
       const float* f,
@@ -357,9 +254,6 @@ class ResonatorSvf {
       float* out,
       size_t size,
       ModalCachedCoefficients* cached
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      , bool low_rate = false
-#endif
       ) {
     float cached_g[batch_size];
     float cached_r_plus_g[batch_size];
@@ -368,9 +262,6 @@ class ResonatorSvf {
     ProcessInternal<mode, add, true, false>(
         f, q, gain, in, out, size,
         cached_g, cached_r_plus_g, cached_h, cached_gain
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-        , low_rate
-#endif
         );
     for (int i = 0; i < batch_size; ++i) {
       cached[i].g = cached_g[i];
@@ -386,27 +277,9 @@ class ResonatorSvf {
       const float* in,
       float* out,
       size_t size
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      , bool low_rate = false
-#endif
       , bool zero_block = false) {
-#if FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    if (!low_rate && batch_size == kModeBatchSize &&
-        size <= kMaxBlockSize &&
-        TryProcessCachedDirectForm<mode, add>(cached, in, out, size, zero_block)) return;
-#else
     if (batch_size == kModeBatchSize && size <= kMaxBlockSize &&
         TryProcessCachedDirectForm<mode, add>(cached, in, out, size, zero_block)) return;
-#endif
-#endif
-#if FM1_MODAL_MODE_FIRST && !FM1_MODAL_DIRECT_FORM
-    if (batch_size == kModeBatchSize && size <= kMaxBlockSize &&
-        (!FM1_MODAL_MODE_FIRST_DIRECT_ACCUM || in != out)) {
-      ProcessModeFirstPacked<mode, add>(cached, in, out, size);
-      return;
-    }
-#endif
     float cached_g[batch_size];
     float cached_r_plus_g[batch_size];
     float cached_h[batch_size];
@@ -420,16 +293,10 @@ class ResonatorSvf {
     ProcessInternal<mode, add, false, true>(
         NULL, NULL, NULL, in, out, size,
         cached_g, cached_r_plus_g, cached_h, cached_gain
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-        , low_rate
-#endif
         );
   }
-#endif
-#endif
 
  private:
-#if FM1_MODAL_DIRECT_FORM
   struct DirectStateTransform {
     float m0;
     float m1;
@@ -440,16 +307,12 @@ class ResonatorSvf {
     float determinant_inverse;
   };
 
-#ifndef FM1_MODAL_COMPACT_STATE_TRANSFORM
-#define FM1_MODAL_COMPACT_STATE_TRANSFORM 1
-#endif
 
   bool ComputeDirectStateTransform(
       float g,
       float r_plus_g,
       float h,
       DirectStateTransform* transform) const {
-#if FM1_MODAL_COMPACT_STATE_TRANSFORM
     // Closed-form backward observability map of the same TPT bandpass.
     // This only changes transform construction; the TPT fallback remains.
     const float r = r_plus_g - g;
@@ -473,41 +336,6 @@ class ResonatorSvf {
     transform->beta = -2.0f * g * (1.0f - gg) * inv_e2;
     transform->determinant_inverse = 1.0f / determinant;
     return __builtin_isfinite(transform->determinant_inverse);
-#else
-    const float a00 = 1.0f - 2.0f * g * h * r_plus_g;
-    const float a01 = -2.0f * g * h;
-    const float a10 = 2.0f * g * (1.0f - g * h * r_plus_g);
-    const float a11 = 1.0f - 2.0f * g * g * h;
-    const float determinant_a = a00 * a11 - a01 * a10;
-    if (__builtin_fabsf(determinant_a) < 1.0e-12f) {
-      return false;
-    }
-    const float inverse_a = 1.0f / determinant_a;
-    const float c0 = 1.0f - g * h * r_plus_g;
-    const float c1 = -g * h;
-    const float d = g * h;
-    const float b0 = 2.0f * g * h;
-    const float b1 = 2.0f * g * g * h;
-    const float m0 = (c0 * a11 - c1 * a10) * inverse_a;
-    const float m1 = (-c0 * a01 + c1 * a00) * inverse_a;
-    const float n0 = (m0 * a11 - m1 * a10) * inverse_a;
-    const float n1 = (-m0 * a01 + m1 * a00) * inverse_a;
-    const float alpha = d - (m0 * b0 + m1 * b1);
-    const float beta = -(n0 * b0 + n1 * b1);
-    const float determinant_observability = m0 * n1 - m1 * n0;
-    if (!__builtin_isfinite(determinant_observability) ||
-        __builtin_fabsf(determinant_observability) < 1.0e-7f) {
-      return false;
-    }
-    transform->m0 = m0;
-    transform->m1 = m1;
-    transform->n0 = n0;
-    transform->n1 = n1;
-    transform->alpha = alpha;
-    transform->beta = beta;
-    transform->determinant_inverse = 1.0f / determinant_observability;
-    return __builtin_isfinite(transform->determinant_inverse);
-#endif
   }
 
   void TptStateToDirectState(
@@ -541,8 +369,8 @@ class ResonatorSvf {
         transform.determinant_inverse;
   }
 
-#if FM1_MODAL_MULTIRATE_LOW_MODES && FM1_MODAL_DIRECT_FORM && \
-    FM1_MODAL_HYBRID_DIRECT_FORM
+#if 0 && 1 && \
+    1
  public:
   bool BuildRate2Coefficients(
       float full_g, float full_r_plus_g, float full_h,
@@ -554,7 +382,6 @@ class ResonatorSvf {
     const float full_doubled_term = 2.0f * full_h * full_g_squared;
     const float full_a1 = -2.0f + full_common + full_doubled_term;
     const float full_a2 = 1.0f - full_common + full_doubled_term;
-#if FM1_MODAL_RATE2_EXACT_POLES
     // The denominator poles at half the source rate are exact squares of the
     // full-rate poles. Solve the TPT parameters from those coefficients.
     const float rate2_a1 = 2.0f * full_a2 - full_a1 * full_a1;
@@ -575,41 +402,11 @@ class ResonatorSvf {
     *b0 = solved_g * solved_h;
     *a1 = rate2_a1;
     *a2 = rate2_a2;
-#else
-    // A doubled tan(pi*f) gives the usual frequency retiming at half rate.
-    const float denominator = 1.0f - full_g_squared;
-    if (!__builtin_isfinite(denominator) ||
-        __builtin_fabsf(denominator) < 1.0e-6f) return false;
-    const float doubled_g = 2.0f * full_g / denominator;
-    const float reciprocal_q = full_r_plus_g - full_g;
-    const float doubled_h = stmlib::PositiveReciprocal(
-        1.0f + reciprocal_q * doubled_g + doubled_g * doubled_g);
-    const float doubled_g_squared = doubled_g * doubled_g;
-    const float common = 2.0f * doubled_h * doubled_g *
-        (reciprocal_q + doubled_g);
-    const float doubled_term = 2.0f * doubled_h * doubled_g_squared;
-    *g = doubled_g;
-    *r_plus_g = reciprocal_q + doubled_g;
-    *h = doubled_h;
-    *b0 = doubled_g * doubled_h;
-    *a1 = -2.0f + common + doubled_term;
-    *a2 = 1.0f - common + doubled_term;
-#endif
     return __builtin_isfinite(*g) && __builtin_isfinite(*r_plus_g) &&
         __builtin_isfinite(*h) && __builtin_isfinite(*b0) &&
         __builtin_isfinite(*a1) && __builtin_isfinite(*a2);
   }
 
-#if FM1_MODAL_RATE2_STABLE_CACHE_ONLY
-  void BuildRate2Cache(const ModalCachedCoefficients* full_rate) {
-    for (int i = 0; i < batch_size; ++i) {
-      rate2_coeff_valid_[i] = BuildRate2Coefficients(
-          full_rate[i].g, full_rate[i].r_plus_g, full_rate[i].h,
-          &rate2_g_[i], &rate2_r_plus_g_[i], &rate2_h_[i],
-          &rate2_b0_[i], &rate2_a1_[i], &rate2_a2_[i]);
-    }
-  }
-#endif
 
   // A cache miss can enter the half-rate path only when every mode in the
   // batch has a stable direct-form rate-2 realization and finite state map.
@@ -690,15 +487,6 @@ class ResonatorSvf {
             rate2_input_x1_, rate2_input_x2_, &y1, &y2);
         if (!__builtin_isfinite(y1) || !__builtin_isfinite(y2)) return false;
       }
-#if FM1_MODAL_RATE2_REUSE_VALIDATED_CACHE
-      rate2_g_[i] = g;
-      rate2_r_plus_g_[i] = r_plus_g;
-      rate2_h_[i] = h;
-      rate2_b0_[i] = b0;
-      rate2_a1_[i] = a1;
-      rate2_a2_[i] = a2;
-      rate2_coeff_valid_[i] = true;
-#endif
     }
     return true;
   }
@@ -833,15 +621,10 @@ class ResonatorSvf {
             out[j] = contribution;
           }
         }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
         state_1_[i] = __builtin_fabsf(state_1) < 1.0e-20f
             ? 0.0f : state_1;
         state_2_[i] = __builtin_fabsf(state_2) < 1.0e-20f
             ? 0.0f : state_2;
-#else
-        state_1_[i] = state_1;
-        state_2_[i] = state_2;
-#endif
         direct_state_valid_[i] = false;
         if (capture) {
           cached_g[i] = g;
@@ -871,39 +654,25 @@ class ResonatorSvf {
             : (j == 1 ? input_x1_ : input_x2_);
         const float y = b0 * (in[j] - x2) - a1 * y1 - a2 * y2;
         const float contribution = mode_gain * y;
-#if FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
         if (add || i > 0) {
           out[j] += contribution;
         } else {
           out[j] = contribution;
         }
-#else
-        if (add) {
-          out[j] += contribution;
-        } else if (i == 0) {
-          out[j] = contribution;
-        } else {
-          out[j] += contribution;
-        }
-#endif
         y2 = y1;
         y1 = y;
       }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       y1 = __builtin_fabsf(y1) < 1.0e-20f ? 0.0f : y1;
       y2 = __builtin_fabsf(y2) < 1.0e-20f ? 0.0f : y2;
-#endif
       direct_y1_[i] = y1;
       direct_y2_[i] = y2;
       DirectStateToTptState(
           direct_transform_[i], y1, y2, input_last1, input_last2,
           &state_1_[i], &state_2_[i]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
           ? 0.0f : state_1_[i];
       state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
           ? 0.0f : state_2_[i];
-#endif
       direct_state_valid_[i] = true;
       if (capture) {
         cached_g[i] = g;
@@ -913,7 +682,6 @@ class ResonatorSvf {
       }
     }
   }
-#if FM1_MODAL_HYBRID_DIRECT_FORM
 #if FM1_MODAL_DF_KERNEL_RAM
   struct DirectKernelState {
     float b0, a1, a2, gain, input_x1, input_x2, y1, y2;
@@ -1030,23 +798,7 @@ class ResonatorSvf {
     float g = full_g;
     float r_plus_g = full_r_plus_g;
     float h = full_h;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    if (low_rate) {
-      if (!cached) {
-        rate2_coeff_valid_[i] = BuildRate2Coefficients(
-            full_g, full_r_plus_g, full_h,
-            &rate2_g_[i], &rate2_r_plus_g_[i], &rate2_h_[i],
-            &rate2_b0_[i], &rate2_a1_[i], &rate2_a2_[i]);
-      }
-      if (rate2_coeff_valid_[i]) {
-        g = rate2_g_[i];
-        r_plus_g = rate2_r_plus_g_[i];
-        h = rate2_h_[i];
-      }
-    }
-#else
     (void)low_rate;
-#endif
 
     const float reciprocal_q = r_plus_g - g;
     const float minimum_tan =
@@ -1056,34 +808,21 @@ class ResonatorSvf {
         g <= FM1_MODAL_HYBRID_DIRECT_FORM_MAX_TAN &&
         reciprocal_q >= 1.02f / FM1_MODAL_HYBRID_DIRECT_FORM_MAX_Q &&
         g * reciprocal_q >= FM1_MODAL_HYBRID_DIRECT_FORM_MIN_TAN_R;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    const float old_input_x1 = direct_low_rate_[i]
-        ? rate2_input_x1_ : input_x1_;
-    const float old_input_x2 = direct_low_rate_[i]
-        ? rate2_input_x2_ : input_x2_;
-    const float next_input_x1 = low_rate ? rate2_input_x1_ : input_x1_;
-    const float next_input_x2 = low_rate ? rate2_input_x2_ : input_x2_;
-    const bool transform_is_current = cached && direct_transform_valid_[i] &&
-        direct_low_rate_[i] == low_rate;
-#else
     const float old_input_x1 = input_x1_;
     const float old_input_x2 = input_x2_;
     const float next_input_x1 = input_x1_;
     const float next_input_x2 = input_x2_;
     const bool transform_is_current = cached && direct_transform_valid_[i];
-#endif
     DirectStateTransform next_transform;
     if (!transform_is_current && direct_state_valid_[i] &&
         direct_transform_valid_[i]) {
       DirectStateToTptState(
           direct_transform_[i], direct_y1_[i], direct_y2_[i],
           old_input_x1, old_input_x2, &state_1_[i], &state_2_[i]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
           ? 0.0f : state_1_[i];
       state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
           ? 0.0f : state_2_[i];
-#endif
     }
     if (use_direct && !transform_is_current) {
       use_direct = ComputeDirectStateTransform(
@@ -1091,19 +830,15 @@ class ResonatorSvf {
     }
 
     if (!use_direct) {
-#if FM1_MODAL_HYBRID_DEFER_TPT_SYNC
       if (direct_state_valid_[i] && direct_transform_valid_[i]) {
         DirectStateToTptState(
             direct_transform_[i], direct_y1_[i], direct_y2_[i],
             old_input_x1, old_input_x2, &state_1_[i], &state_2_[i]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
         state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
             ? 0.0f : state_1_[i];
         state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
             ? 0.0f : state_2_[i];
-#endif
       }
-#endif
       direct_state_valid_[i] = false;
       direct_transform_valid_[i] = false;
       work->tpt_state_1 = state_1_[i];
@@ -1122,17 +857,9 @@ class ResonatorSvf {
             direct_transform_[i], state_1_[i], state_2_[i],
             next_input_x1, next_input_x2, &direct_y1_[i], &direct_y2_[i]);
       }
-#if FM1_MODAL_HYBRID_RECURRENCE_COEFF_CACHE
       float b0;
       float a1;
       float a2;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      if (low_rate && rate2_coeff_valid_[i]) {
-        b0 = rate2_b0_[i];
-        a1 = rate2_a1_[i];
-        a2 = rate2_a2_[i];
-      } else
-#endif
       if (!cached || !transform_is_current) {
         const float g2 = g * g;
         b0 = g * h;
@@ -1148,23 +875,12 @@ class ResonatorSvf {
         a1 = direct_recurrence_a1_[i];
         a2 = direct_recurrence_a2_[i];
       }
-#else
-      const float g2 = g * g;
-      const float b0 = g * h;
-      const float common = 2.0f * h * g * r_plus_g;
-      const float doubled_g2 = 2.0f * h * g2;
-      const float a1 = -2.0f + common + doubled_g2;
-      const float a2 = 1.0f - common + doubled_g2;
-#endif
       work->b0 = b0;
       work->a1 = a1;
       work->a2 = a2;
       work->y1 = direct_y1_[i];
       work->y2 = direct_y2_[i];
       work->use_direct = true;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      direct_low_rate_[i] = low_rate;
-#endif
     }
     work->cache_g = full_g;
     work->cache_r_plus_g = full_r_plus_g;
@@ -1183,23 +899,10 @@ class ResonatorSvf {
       float mode_gain, float input_last1, float input_last2,
       float* cached_g, float* cached_r_plus_g, float* cached_h,
       float* cached_gain) {
-#if STMLIB_FLUSH_TINY_FILTER_STATES
     y1 = __builtin_fabsf(y1) < 1.0e-20f ? 0.0f : y1;
     y2 = __builtin_fabsf(y2) < 1.0e-20f ? 0.0f : y2;
-#endif
     direct_y1_[i] = y1;
     direct_y2_[i] = y2;
-#if !FM1_MODAL_HYBRID_DEFER_TPT_SYNC
-    DirectStateToTptState(
-        direct_transform_[i], y1, y2, input_last1, input_last2,
-        &state_1_[i], &state_2_[i]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
-    state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
-        ? 0.0f : state_1_[i];
-    state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
-        ? 0.0f : state_2_[i];
-#endif
-#endif
     direct_state_valid_[i] = true;
     if (capture) {
       cached_g[i] = g;
@@ -1209,7 +912,6 @@ class ResonatorSvf {
     }
   }
 
-#if FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT
   static float CachedModeGain(
       const ModalCachedCoefficients* cached, int i) {
     return cached[i].gain;
@@ -1220,9 +922,7 @@ class ResonatorSvf {
   }
 
   template<stmlib::FilterMode mode, bool add, typename CachedGain>
-#if FM1_MODAL_CACHE_HIT_FORCE_INLINE
   __attribute__((always_inline))
-#endif
   inline bool TryProcessCachedDirectForm(
       const CachedGain* cached_gain,
       const float* in,
@@ -1235,28 +935,14 @@ class ResonatorSvf {
       if (!direct_state_valid_[i] || !direct_transform_valid_[i]) {
         return false;
       }
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      // A full-rate cache-hit kernel cannot consume state left at half rate.
-      if (direct_low_rate_[i]) return false;
-#endif
     }
 
     const float* process_input = in;
-#if FM1_MODAL_CACHE_HIT_ALIAS_FALLBACK
     /* Resonator::Process routes aliasing input through ProcessInternal's
      * existing copy path. Avoid reserving this buffer in the cache helper. */
     if (in == out) {
       return false;
     }
-#else
-    float input_copy[kMaxBlockSize];
-    if (in == out) {
-      for (size_t j = 0; j < size; ++j) {
-        input_copy[j] = in[j];
-      }
-      process_input = input_copy;
-    }
-#endif
     const float input_last1 = size ? process_input[size - 1] : input_x1_;
     const float input_last2 = size > 1 ? process_input[size - 2] : input_x1_;
 
@@ -1319,18 +1005,11 @@ class ResonatorSvf {
           y2b = y1b; y1b = yb;
         }
       } else {
-#if FM1_MODAL_STREAMED_INPUT_HISTORY
         float input_history_1 = input_x1_;
         float input_history_2 = input_x2_;
-#endif
         for (size_t j = 0; j < size; ++j) {
           const float x = process_input[j];
-#if FM1_MODAL_STREAMED_INPUT_HISTORY
           const float x2 = input_history_2;
-#else
-          const float x2 = j >= 2 ? process_input[j - 2]
-              : (j == 1 ? input_x1_ : input_x2_);
-#endif
           const float ya = b0a * (x - x2) - a1a * y1a - a2a * y2a;
           const float contribution_a = gain_a * ya;
           if (add || i > 0) out[j] += contribution_a;
@@ -1341,40 +1020,18 @@ class ResonatorSvf {
           y1a = ya;
           y2b = y1b;
           y1b = yb;
-#if FM1_MODAL_STREAMED_INPUT_HISTORY
           input_history_2 = input_history_1;
           input_history_1 = x;
-#endif
         }
       }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       y1a = __builtin_fabsf(y1a) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y1a;
       y2a = __builtin_fabsf(y2a) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y2a;
       y1b = __builtin_fabsf(y1b) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y1b;
       y2b = __builtin_fabsf(y2b) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y2b;
-#endif
       direct_y1_[i] = y1a;
       direct_y2_[i] = y2a;
       direct_y1_[i + 1] = y1b;
       direct_y2_[i + 1] = y2b;
-#if !FM1_MODAL_HYBRID_DEFER_TPT_SYNC
-      DirectStateToTptState(
-          direct_transform_[i], y1a, y2a, input_last1, input_last2,
-          &state_1_[i], &state_2_[i]);
-      DirectStateToTptState(
-          direct_transform_[i + 1], y1b, y2b, input_last1, input_last2,
-          &state_1_[i + 1], &state_2_[i + 1]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
-      state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
-          ? 0.0f : state_1_[i];
-      state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
-          ? 0.0f : state_2_[i];
-      state_1_[i + 1] = __builtin_fabsf(state_1_[i + 1]) < 1.0e-20f
-          ? 0.0f : state_1_[i + 1];
-      state_2_[i + 1] = __builtin_fabsf(state_2_[i + 1]) < 1.0e-20f
-          ? 0.0f : state_2_[i + 1];
-#endif
-#endif
     }
     if (size > 1) {
       input_x2_ = input_last2;
@@ -1388,7 +1045,6 @@ class ResonatorSvf {
 #endif
     return true;
   }
-#endif
 
   template<stmlib::FilterMode mode, bool add, bool capture>
   void RenderHybridScalarMode(
@@ -1414,15 +1070,10 @@ class ResonatorSvf {
         if (add || i > 0) out[j] += contribution;
         else out[j] = contribution;
       }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       state_1_[i] = __builtin_fabsf(state_1) < 1.0e-20f
           ? 0.0f : state_1;
       state_2_[i] = __builtin_fabsf(state_2) < 1.0e-20f
           ? 0.0f : state_2;
-#else
-      state_1_[i] = state_1;
-      state_2_[i] = state_2;
-#endif
       if (capture) {
         cached_g[i] = work->cache_g;
         cached_r_plus_g[i] = work->cache_r_plus_g;
@@ -1536,13 +1187,11 @@ class ResonatorSvf {
       float input_prev1,
       float input_prev2,
       bool low_rate) {
-#if FM1_MODAL_PAIRED_DIRECT_FORM
     ProcessHybridDirectFormPaired<mode, add, capture, cached>(
         f, q, gain, in, out, size, cached_g, cached_r_plus_g,
         cached_h, cached_gain, input_last1, input_last2,
         input_prev1, input_prev2, low_rate);
     return;
-#endif
     for (int i = 0; i < batch_size; ++i) {
       float g;
       float r_plus_g;
@@ -1587,7 +1236,6 @@ class ResonatorSvf {
           g <= FM1_MODAL_HYBRID_DIRECT_FORM_MAX_TAN &&
           reciprocal_q >= 1.02f / FM1_MODAL_HYBRID_DIRECT_FORM_MAX_Q &&
           g * reciprocal_q >= FM1_MODAL_HYBRID_DIRECT_FORM_MIN_TAN_R;
-#if FM1_MODAL_HYBRID_DEFER_TPT_SYNC
       // Keep the normal coefficient-change state remap, but perform the
       // direct-to-TPT half lazily at the next coefficient miss. This skips
       // a redundant transform on cache-hit blocks while preserving the
@@ -1597,14 +1245,11 @@ class ResonatorSvf {
         DirectStateToTptState(
             direct_transform_[i], direct_y1_[i], direct_y2_[i],
             input_x1_, input_x2_, &state_1_[i], &state_2_[i]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
         state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
             ? 0.0f : state_1_[i];
         state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
             ? 0.0f : state_2_[i];
-#endif
       }
-#endif
       DirectStateTransform next_transform;
       const bool transform_is_current = cached && direct_transform_valid_[i];
       if (use_direct && !transform_is_current) {
@@ -1613,20 +1258,16 @@ class ResonatorSvf {
       }
 
       if (!use_direct) {
-#if FM1_MODAL_HYBRID_DEFER_TPT_SYNC
         // Rebuild TPT coordinates only when leaving the direct recurrence.
         if (direct_state_valid_[i] && direct_transform_valid_[i]) {
           DirectStateToTptState(
               direct_transform_[i], direct_y1_[i], direct_y2_[i],
               input_x1_, input_x2_, &state_1_[i], &state_2_[i]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
           state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
               ? 0.0f : state_1_[i];
           state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
               ? 0.0f : state_2_[i];
-#endif
         }
-#endif
         direct_state_valid_[i] = false;
         direct_transform_valid_[i] = false;
 
@@ -1648,15 +1289,10 @@ class ResonatorSvf {
             out[j] = contribution;
           }
         }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
         state_1_[i] = __builtin_fabsf(state_1) < 1.0e-20f
             ? 0.0f : state_1;
         state_2_[i] = __builtin_fabsf(state_2) < 1.0e-20f
             ? 0.0f : state_2;
-#else
-        state_1_[i] = state_1;
-        state_2_[i] = state_2;
-#endif
         if (capture) {
           cached_g[i] = g;
           cached_r_plus_g[i] = r_plus_g;
@@ -1676,7 +1312,6 @@ class ResonatorSvf {
             input_x1_, input_x2_, &direct_y1_[i], &direct_y2_[i]);
       }
 
-#if FM1_MODAL_HYBRID_RECURRENCE_COEFF_CACHE
       float b0;
       float a1;
       float a2;
@@ -1695,14 +1330,6 @@ class ResonatorSvf {
         a1 = direct_recurrence_a1_[i];
         a2 = direct_recurrence_a2_[i];
       }
-#else
-      const float g2 = g * g;
-      const float b0 = g * h;
-      const float common = 2.0f * h * g * r_plus_g;
-      const float doubled_g2 = 2.0f * h * g2;
-      const float a1 = -2.0f + common + doubled_g2;
-      const float a2 = 1.0f - common + doubled_g2;
-#endif
       float y1 = direct_y1_[i];
       float y2 = direct_y2_[i];
 #if FM1_MODAL_DF_KERNEL_RAM
@@ -1735,23 +1362,10 @@ class ResonatorSvf {
         y1 = y;
       }
 #endif
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       y1 = __builtin_fabsf(y1) < 1.0e-20f ? 0.0f : y1;
       y2 = __builtin_fabsf(y2) < 1.0e-20f ? 0.0f : y2;
-#endif
       direct_y1_[i] = y1;
       direct_y2_[i] = y2;
-#if !FM1_MODAL_HYBRID_DEFER_TPT_SYNC
-      DirectStateToTptState(
-          direct_transform_[i], y1, y2, input_last1, input_last2,
-          &state_1_[i], &state_2_[i]);
-#if STMLIB_FLUSH_TINY_FILTER_STATES
-      state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
-          ? 0.0f : state_1_[i];
-      state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
-          ? 0.0f : state_2_[i];
-#endif
-#endif
       direct_state_valid_[i] = true;
       if (capture) {
         cached_g[i] = g;
@@ -1761,9 +1375,7 @@ class ResonatorSvf {
       }
     }
   }
-#endif
 
-#endif
 
   template<stmlib::FilterMode mode, bool add, bool capture, bool cached>
   void ProcessModeFirst(
@@ -1777,12 +1389,6 @@ class ResonatorSvf {
       float* cached_r_plus_g,
       float* cached_h,
       float* cached_gain) {
-#if !FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
-    float accumulated[kMaxBlockSize];
-    for (size_t j = 0; j < size; ++j) {
-      accumulated[j] = 0.0f;
-    }
-#endif
 
     for (int i = 0; i < batch_size; ++i) {
       float g;
@@ -1835,51 +1441,26 @@ class ResonatorSvf {
         state_2 = g_bp + lp;
         const float contribution = mode_gain *
             ((mode == stmlib::FILTER_MODE_LOW_PASS) ? lp : bp);
-#if FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
         if (add || i > 0) {
           out[j] += contribution;
         } else {
           out[j] = contribution;
         }
-#else
-        accumulated[j] += contribution;
-#endif
       }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       state_1_[i] = __builtin_fabsf(state_1) < 1.0e-20f
           ? 0.0f : state_1;
       state_2_[i] = __builtin_fabsf(state_2) < 1.0e-20f
           ? 0.0f : state_2;
-#else
-      state_1_[i] = state_1;
-      state_2_[i] = state_2;
-#endif
     }
 
-#if !FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
-    for (size_t j = 0; j < size; ++j) {
-      if (add) {
-        out[j] += accumulated[j];
-      } else {
-        out[j] = accumulated[j];
-      }
-    }
-#endif
   }
 
-#if FM1_MODAL_CACHE_AOS
   template<stmlib::FilterMode mode, bool add>
   void ProcessModeFirstPacked(
       const ModalCachedCoefficients* cached,
       const float* in,
       float* out,
       size_t size) {
-#if !FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
-    float accumulated[kMaxBlockSize];
-    for (size_t j = 0; j < size; ++j) {
-      accumulated[j] = 0.0f;
-    }
-#endif
 
     for (int i = 0; i < batch_size; ++i) {
       const float g = cached[i].g;
@@ -1898,38 +1479,19 @@ class ResonatorSvf {
         state_2 = g_bp + lp;
         const float contribution = mode_gain *
             ((mode == stmlib::FILTER_MODE_LOW_PASS) ? lp : bp);
-#if FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
         if (add || i > 0) {
           out[j] += contribution;
         } else {
           out[j] = contribution;
         }
-#else
-        accumulated[j] += contribution;
-#endif
       }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       state_1_[i] = __builtin_fabsf(state_1) < 1.0e-20f
           ? 0.0f : state_1;
       state_2_[i] = __builtin_fabsf(state_2) < 1.0e-20f
           ? 0.0f : state_2;
-#else
-      state_1_[i] = state_1;
-      state_2_[i] = state_2;
-#endif
     }
 
-#if !FM1_MODAL_MODE_FIRST_DIRECT_ACCUM
-    for (size_t j = 0; j < size; ++j) {
-      if (add) {
-        out[j] += accumulated[j];
-      } else {
-        out[j] = accumulated[j];
-      }
-    }
-#endif
   }
-#endif
 
   template<stmlib::FilterMode mode, bool add, bool capture, bool cached>
   void ProcessInternal(
@@ -1943,16 +1505,8 @@ class ResonatorSvf {
       float* cached_r_plus_g,
       float* cached_h,
       float* cached_gain
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      , bool low_rate
-#endif
       ) {
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    const bool process_low_rate = low_rate;
-#else
     const bool process_low_rate = false;
-#endif
-#if FM1_MODAL_DIRECT_FORM
     const float* process_input = in;
     float input_copy[kMaxBlockSize];
     if (in == out && size <= kMaxBlockSize) {
@@ -1961,36 +1515,19 @@ class ResonatorSvf {
       }
       process_input = input_copy;
     }
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    const float input_prev1 = process_low_rate ? rate2_input_x1_ : input_x1_;
-    const float input_prev2 = process_low_rate ? rate2_input_x2_ : input_x2_;
-#else
     const float input_prev1 = input_x1_;
     const float input_prev2 = input_x2_;
-#endif
     const float input_last1 = size ? process_input[size - 1] : input_prev1;
     const float input_last2 = size > 1 ? process_input[size - 2] : input_prev1;
     if (mode == stmlib::FILTER_MODE_BAND_PASS &&
         batch_size == kModeBatchSize && size <= kMaxBlockSize) {
-#if FM1_MODAL_HYBRID_DIRECT_FORM
       ProcessHybridDirectForm<mode, add, capture, cached>(
           f, q, gain, process_input, out, size,
           cached_g, cached_r_plus_g, cached_h, cached_gain,
           input_last1, input_last2, input_prev1, input_prev2,
           process_low_rate);
-#else
-      ProcessDirectForm<mode, add, capture, cached>(
-          f, q, gain, process_input, out, size,
-          cached_g, cached_r_plus_g, cached_h, cached_gain,
-          input_last1, input_last2);
-#endif
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      float* history_x1 = process_low_rate ? &rate2_input_x1_ : &input_x1_;
-      float* history_x2 = process_low_rate ? &rate2_input_x2_ : &input_x2_;
-#else
       float* history_x1 = &input_x1_;
       float* history_x2 = &input_x2_;
-#endif
       if (size > 1) {
         *history_x2 = input_last2;
         *history_x1 = input_last1;
@@ -2004,14 +1541,11 @@ class ResonatorSvf {
       direct_state_valid_[i] = false;
       direct_transform_valid_[i] = false;
     }
-#endif
-#if FM1_MODAL_MODE_FIRST
     if (batch_size == kModeBatchSize && size <= kMaxBlockSize &&
-        (!FM1_MODAL_MODE_FIRST_DIRECT_ACCUM || in != out)) {
+        (!1 || in != out)) {
       ProcessModeFirst<mode, add, capture, cached>(
           f, q, gain, in, out, size,
           cached_g, cached_r_plus_g, cached_h, cached_gain);
-#if FM1_MODAL_DIRECT_FORM
       if (size > 1) {
         input_x2_ = input_last2;
         input_x1_ = input_last1;
@@ -2019,10 +1553,8 @@ class ResonatorSvf {
         input_x2_ = input_x1_;
         input_x1_ = input_last1;
       }
-#endif
       return;
     }
-#endif
     float g[batch_size];
     float r[batch_size];
     float r_plus_g[batch_size];
@@ -2030,11 +1562,6 @@ class ResonatorSvf {
     float state_1[batch_size];
     float state_2[batch_size];
     float gains[batch_size];
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    const size_t process_size = size;
-    const bool rate_changed = process_size && rate_state_valid_ &&
-        low_rate != last_low_rate_;
-#endif
     for (int i = 0; i < batch_size; ++i) {
       if (cached) {
         g[i] = cached_g[i];
@@ -2070,31 +1597,8 @@ class ResonatorSvf {
           cached_gain[i] = gains[i];
         }
       }
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-      if (rate_changed) {
-        const float current_frequency = low_rate ? 0.5f * f[i] : f[i];
-        const float frequency_scale = current_frequency > last_frequency_[i]
-            ? current_frequency : last_frequency_[i];
-        const float q_scale = q[i] > last_q_[i] ? q[i] : last_q_[i];
-        const bool coefficients_continuous =
-            __builtin_fabsf(current_frequency - last_frequency_[i]) <=
-                1.0e-3f * frequency_scale &&
-            __builtin_fabsf(q[i] - last_q_[i]) <= 1.0e-3f * q_scale;
-        if (coefficients_continuous) {
-          state_1[i] = last_bp_[i] + g[i] * last_hp_[i];
-          state_2[i] = last_lp_[i] + g[i] * last_bp_[i];
-        } else {
-          state_1[i] = state_1_[i];
-          state_2[i] = state_2_[i];
-        }
-      } else {
-        state_1[i] = state_1_[i];
-        state_2[i] = state_2_[i];
-      }
-#else
       state_1[i] = state_1_[i];
       state_2[i] = state_2_[i];
-#endif
     }
     while (size--) {
       float s_in = *in++;
@@ -2108,13 +1612,6 @@ class ResonatorSvf {
         const float lp = g_bp + state_2[i];
         state_2[i] = g_bp + lp;
         s_out += gains[i] * ((mode == stmlib::FILTER_MODE_LOW_PASS) ? lp : bp);
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-        if (!size) {
-          last_hp_[i] = hp;
-          last_bp_[i] = bp;
-          last_lp_[i] = lp;
-        }
-#endif
       }
       if (add) {
         *out++ += s_out;
@@ -2122,28 +1619,12 @@ class ResonatorSvf {
         *out++ = s_out;
       }
     }
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-    if (process_size) {
-      rate_state_valid_ = true;
-      last_low_rate_ = low_rate;
-      for (int i = 0; i < batch_size; ++i) {
-        last_frequency_[i] = low_rate ? 0.5f * f[i] : f[i];
-        last_q_[i] = q[i];
-      }
-    }
-#endif
     for (int i = 0; i < batch_size; ++i) {
-#if STMLIB_FLUSH_TINY_FILTER_STATES
       state_1_[i] = __builtin_fabsf(state_1[i]) < 1.0e-20f
           ? 0.0f : state_1[i];
       state_2_[i] = __builtin_fabsf(state_2[i]) < 1.0e-20f
           ? 0.0f : state_2[i];
-#else
-      state_1_[i] = state_1[i];
-      state_2_[i] = state_2[i];
-#endif
     }
-#if FM1_MODAL_DIRECT_FORM
     if (size > 1) {
       input_x2_ = input_last2;
       input_x1_ = input_last1;
@@ -2151,46 +1632,20 @@ class ResonatorSvf {
       input_x2_ = input_x1_;
       input_x1_ = input_last1;
     }
-#endif
   }
 
   float state_1_[batch_size];
   float state_2_[batch_size];
-#if FM1_MODAL_DIRECT_FORM
   float input_x1_;
   float input_x2_;
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-  float rate2_input_x1_;
-  float rate2_input_x2_;
-  bool direct_low_rate_[batch_size];
-  bool rate2_coeff_valid_[batch_size];
-  float rate2_g_[batch_size];
-  float rate2_r_plus_g_[batch_size];
-  float rate2_h_[batch_size];
-  float rate2_b0_[batch_size];
-  float rate2_a1_[batch_size];
-  float rate2_a2_[batch_size];
-#endif
   float direct_y1_[batch_size];
   float direct_y2_[batch_size];
   DirectStateTransform direct_transform_[batch_size];
   bool direct_state_valid_[batch_size];
   bool direct_transform_valid_[batch_size];
-#if FM1_MODAL_HYBRID_RECURRENCE_COEFF_CACHE
   float direct_recurrence_b0_[batch_size];
   float direct_recurrence_a1_[batch_size];
   float direct_recurrence_a2_[batch_size];
-#endif
-#endif
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-  float last_hp_[batch_size];
-  float last_bp_[batch_size];
-  float last_lp_[batch_size];
-  float last_frequency_[batch_size];
-  float last_q_[batch_size];
-  bool rate_state_valid_;
-  bool last_low_rate_;
-#endif
   
   DISALLOW_COPY_AND_ASSIGN(ResonatorSvf);
 };
@@ -2216,51 +1671,18 @@ class Resonator {
   float mode_amplitude_[kMaxNumModes];
   ResonatorSvf<kModeBatchSize> mode_filters_[kMaxNumModes / kModeBatchSize];
 
-#if FM1_MODAL_EXACT_CACHE || FM1_MODAL_BOUNDED_CACHE
   bool coefficient_cache_valid_;
   uint32_t coefficient_cache_rate_hz_;
   float coefficient_source_[4];
-#if FM1_MODAL_CACHE_AOS
   ModalCachedCoefficients coefficient_cache_[kMaxNumModes];
   static_assert(sizeof(coefficient_cache_) ==
                     4 * sizeof(float) * kMaxNumModes,
                 "AoS modal cache must preserve the existing storage size");
-#else
-  float coefficient_g_[kMaxNumModes];
-  float coefficient_r_plus_g_[kMaxNumModes];
-  float coefficient_h_[kMaxNumModes];
-  float coefficient_gain_[kMaxNumModes];
-#endif
-#endif
 
-#if FM1_MODAL_EXACT_CACHE
-  uint32_t coefficient_key_[6];
-#endif
 
-#if FM1_MODAL_BOUNDED_CACHE
   float coefficient_mode_f_[kMaxNumModes];
   float coefficient_mode_q_[kMaxNumModes];
-#endif
 
-#if FM1_MODAL_MULTIRATE_LOW_MODES
-  size_t DecimateForLowModes(
-      const float* input, size_t size, float* low_input);
-  void ProcessCachedMultirate(
-      const float* process_input, const float* low_input,
-      float* low_output, float* high_output, size_t low_size, size_t size);
-  void MixMultirateOutputs(
-      const float* low_output, const float* high_output,
-      float* out, size_t size, size_t low_size);
-  float multirate_input_history_[16];
-  uint8_t multirate_input_write_;
-  uint8_t multirate_decimation_phase_;
-  float multirate_low_history_[8];
-  uint8_t multirate_low_write_;
-  uint8_t multirate_interpolation_phase_;
-  float multirate_high_delay_[14];
-  uint8_t multirate_high_delay_write_;
-  bool multirate_batch_low_[kMaxNumModes / kModeBatchSize];
-#endif
   
   DISALLOW_COPY_AND_ASSIGN(Resonator);
 };

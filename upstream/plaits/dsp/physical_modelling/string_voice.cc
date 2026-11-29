@@ -63,11 +63,9 @@ void StringVoice::Render(
     float* out,
     float* aux,
     size_t size) {
-#if FM1_PLAITS_TRIGGER_ALWAYS_PATCHED
   // Out of line, so the engine's constant does not reach here; drop the
   // unreachable sustain (unpatched trigger) exciter (plaits_config.h).
   sustain = false;
-#endif
   const float density = brightness * brightness;
 
   brightness += 0.25f * accent * (1.0f - brightness);

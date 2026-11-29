@@ -31,14 +31,7 @@
 
 /* Experimental host/target aliasing hint. Production callers provide drum
  * output buffers disjoint from the engine object and from each other. */
-#ifndef FM1_PLAITS_KIT_RENDER_OUT_RESTRICT
-#define FM1_PLAITS_KIT_RENDER_OUT_RESTRICT 1
-#endif
-#if FM1_PLAITS_KIT_RENDER_OUT_RESTRICT
 #define PLAITS_RENDER_OUT_RESTRICT __restrict__
-#else
-#define PLAITS_RENDER_OUT_RESTRICT
-#endif
 
 #include "stmlib/stmlib.h"
 #include "plaits_config.h"
@@ -49,25 +42,7 @@ namespace plaits {
  * Native-rate profiles render without a source-rate converter; lower-rate
  * profiles retain their explicit selectors. */
 #ifndef PLAITS_INTERNAL_SAMPLE_RATE
-#define PLAITS_INTERNAL_SAMPLE_RATE 32000
-#endif
-#ifndef FM1_PLAITS_SOURCE_RATE_32K
-#define FM1_PLAITS_SOURCE_RATE_32K 1
-#endif
-#ifndef FM1_PLAITS_SOURCE_RATE_44100
-#define FM1_PLAITS_SOURCE_RATE_44100 0
-#endif
-#ifndef FM1_PLAITS_SOURCE_RATE_38400
-#define FM1_PLAITS_SOURCE_RATE_38400 0
-#endif
-#ifndef FM1_PLAITS_SOURCE_RATE_48000
-#define FM1_PLAITS_SOURCE_RATE_48000 0
-#endif
-#ifndef FM1_NATIVE_OUTPUT_48K
-#define FM1_NATIVE_OUTPUT_48K 0
-#endif
-#ifndef FM1_PLAITS_RENDER_CHUNK24
-#define FM1_PLAITS_RENDER_CHUNK24 0
+#define PLAITS_INTERNAL_SAMPLE_RATE 44100
 #endif
 #ifndef FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK
 #define FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK 0x00001000u
@@ -75,7 +50,7 @@ namespace plaits {
 #ifndef FM1_MODAL20_RENDER_CHUNK24
 #define FM1_MODAL20_RENDER_CHUNK24 1
 #endif
-#if FM1_PLAITS_RENDER_CHUNK24 || FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK || \
+#if 0 || FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK || \
     FM1_MODAL20_RENDER_CHUNK24
 #define PLAITS_USE_RENDER_CHUNK24 1
 #else
@@ -88,18 +63,12 @@ namespace plaits {
     PLAITS_INTERNAL_SAMPLE_RATE != 48000
 #error "Plaits adapters currently support only 32 kHz, 38.4 kHz, 44.1 kHz, and 48 kHz source rates"
 #endif
-#if FM1_PLAITS_RATE_TIME_CALIBRATION && \
+#if 1 && \
     PLAITS_INTERNAL_SAMPLE_RATE != 32000 && \
     PLAITS_INTERNAL_SAMPLE_RATE != 38400 && \
     PLAITS_INTERNAL_SAMPLE_RATE != 44100 && \
     PLAITS_INTERNAL_SAMPLE_RATE != 48000
 #error "FM1_PLAITS_RATE_TIME_CALIBRATION requires a calibrated source rate"
-#endif
-#if PLAITS_INTERNAL_SAMPLE_RATE == 44100 && !FM1_PLAITS_SOURCE_RATE_44100
-#error "44.1 kHz Plaits units require the explicit 44.1 kHz source selector"
-#endif
-#if FM1_PLAITS_SOURCE_RATE_44100 && FM1_NATIVE_OUTPUT_48K
-#error "The 44.1 kHz Plaits source selector cannot be used with native 48 kHz output"
 #endif
 
 static const uint32_t kSampleRateHz = PLAITS_INTERNAL_SAMPLE_RATE;
@@ -118,8 +87,8 @@ static const float kSampleRate = static_cast<float>(kSampleRateHz);
  * measured 47,872.34 Hz frame clock. Explicit 44.1 kHz and FM-1 native48
  * source profiles use their nominal source rates; their physical clocks are
  * measured separately. */
-#if FM1_PLAITS_SOURCE_RATE_44100 || \
-    (FM1_NATIVE_OUTPUT_48K && FM1_PLAITS_SOURCE_RATE_48000)
+#if 1 || \
+    (0 && 0)
 static const float kCorrectedSampleRate = kSampleRate;
 #else
 static const float kCorrectedSampleRate =

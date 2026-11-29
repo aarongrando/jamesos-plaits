@@ -33,10 +33,7 @@
 #include "plaits/resources.h"
 #include "plaits/wave_inflate_probe.h"
 #include "plaits_host.h"
-/* (the Braids wavetable hook comes from the port header) */
-#if FM1_BRAIDS_PACK_WT_WAVES && !FM1_PLAITS_PACK_WAVES
-#error "Braids wavetable packing requires pre-CPU1 resource initialization"
-#endif
+/* (the fast-constant and Braids wavetable hooks come from the port header) */
 #if FM1_PLAITS_PACK_SINE
 #include <string.h>
 #endif
@@ -4269,7 +4266,7 @@ int16_t wav_integrated_waves[FM1_PLAITS_WAVE_SAMPLE_COUNT]
 
 #if !FM1_PLAITS_WAVES_STACK_SCRATCH
 #if FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS
-#if defined(FM1_PATTERN_DEVICE_CANDIDATE) && FM1_PATTERN_DEVICE_CANDIDATE
+#if defined(FM1_PATTERN_DEVICE) && FM1_PATTERN_DEVICE
 extern "C" uint8_t br_ps_target_arena[];
 #define fm1_waves_delta_scratch br_ps_target_arena
 static_assert(FM1_PLAITS_WAVES_MAX_DELTA_BYTES <= 7756u, "boot workspace too small");
@@ -10740,7 +10737,7 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR bool fm1_plaits_syx_init() {
 #if FM1_PLAITS_PACK_WAVES
 extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
     uint32_t *crc32_out) {
-#if defined(FM1_PATTERN_DEVICE_CANDIDATE) && FM1_PATTERN_DEVICE_CANDIDATE && FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS && !FM1_PLAITS_WAVES_STACK_SCRATCH
+#if defined(FM1_PATTERN_DEVICE) && FM1_PATTERN_DEVICE && FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS && !FM1_PLAITS_WAVES_STACK_SCRATCH
   /* Scratch aliases the pattern bank after boot. Never touch it twice. */
   static uint8_t scratch_consumed;
   if (scratch_consumed) return 0;
@@ -10816,9 +10813,6 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
 #if FM1_SIX_OP_SINE_SLOPE_TABLE
   plaits::fm1_lut_sine_slopes_init();
 #endif
-#endif
-#if FM1_BRAIDS_PACK_WT_WAVES
-  if (!fm1_braids_wt_waves_init()) return 0;
 #endif
   return 1;
 }

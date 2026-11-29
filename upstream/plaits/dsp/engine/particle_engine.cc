@@ -58,11 +58,9 @@ void ParticleEngine::Render(
   const float density_sqrt = NoteToFrequency(
       60.0f + parameters.timbre * parameters.timbre * 72.0f);
   float density = density_sqrt * density_sqrt * (1.0f / kNumParticles);
-#if FM1_PLAITS_RATE_TIME_CALIBRATION
   /* Convert the normalized-frequency-squared event probability back to the
    * 44.1 kHz event rate per second. */
   density *= kSampleRate * (1.0f / 44100.0f);
-#endif
   float density_sqrt_for_gain = 0.0f;
   bool density_sqrt_ready = false;
   const float gain = 1.0f / density;
@@ -77,7 +75,7 @@ void ParticleEngine::Render(
       ? raw_diffusion
       : 0.0f;
   const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
-#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_SHARED_GATE
+#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
   const ParticleRandomGate random_gate = PrepareParticleRandomGate(density, sync);
 #endif
   
@@ -102,14 +100,11 @@ void ParticleEngine::Render(
 #endif
   fill(&out[0], &out[size], 0.0f);
   fill(&aux[0], &aux[size], 0.0f);
-#if FM1_PLAITS_PARTICLE_LOCAL_RNG
   uint32_t local_random_state = Random::state();
-#endif
   
   for (int i = 0; i < kNumParticles; ++i) {
-#if FM1_PLAITS_PARTICLE_LOCAL_RNG
     particle_[i].Render(
-#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_SHARED_GATE
+#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
         random_gate,
 #else
         sync,
@@ -125,24 +120,6 @@ void ParticleEngine::Render(
         aux,
         size,
         &local_random_state);
-#else
-    particle_[i].Render(
-#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_SHARED_GATE
-        random_gate,
-#else
-        sync,
-        density,
-#endif
-        &density_sqrt_for_gain,
-        &density_sqrt_ready,
-        gain,
-        f0,
-        spread,
-        q,
-        out,
-        aux,
-        size);
-#endif
   }
   
   post_filter_.set_f_q<FREQUENCY_DIRTY>(min(f0, 0.49f), 0.5f);
@@ -165,10 +142,8 @@ void ParticleEngine::Render(
       state_2 = g * bp + lp;
       *p++ = lp;
     }
-#if STMLIB_FLUSH_TINY_FILTER_STATES
     if (__builtin_fabsf(state_1) < 1.0e-20f) state_1 = 0.0f;
     if (__builtin_fabsf(state_2) < 1.0e-20f) state_2 = 0.0f;
-#endif
     post_state_1_ = state_1;
     post_state_2_ = state_2;
   }
@@ -178,9 +153,7 @@ void ParticleEngine::Render(
       0.5f * diffusion + 0.25f,
       out,
       size);
-#if FM1_PLAITS_PARTICLE_LOCAL_RNG
   Random::Seed(local_random_state);
-#endif
 }
 
 }  // namespace plaits

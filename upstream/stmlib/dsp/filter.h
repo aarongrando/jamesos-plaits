@@ -36,9 +36,6 @@
 #include <cmath>
 #include <algorithm>
 
-#ifndef STMLIB_FLUSH_TINY_FILTER_STATES
-#define STMLIB_FLUSH_TINY_FILTER_STATES 1
-#endif
 
 namespace stmlib {
 
@@ -186,9 +183,6 @@ class OnePole {
 
 
 
-#ifndef FM1_SVF_WORD_CACHE_TAG
-#define FM1_SVF_WORD_CACHE_TAG 1
-#endif
 
 class Svf {
  public:
@@ -209,14 +203,12 @@ class Svf {
         __builtin_fabsf(state_2_) < 1.0e-20f;
   }
 
-#if STMLIB_FLUSH_TINY_FILTER_STATES
   // Clear inaudible denormal-scale tails once at a block boundary. This avoids
   // modifying the floating-point control register or truncating audible state.
   inline void FlushTinyState() {
     if (__builtin_fabsf(state_1_) < 1.0e-20f) state_1_ = 0.0f;
     if (__builtin_fabsf(state_2_) < 1.0e-20f) state_2_ = 0.0f;
   }
-#endif
   
   // Copy settings from another filter.
   inline void set(const Svf& f) {
@@ -633,19 +625,13 @@ class Svf {
   float state_2_;
   uint32_t cached_f_bits_;
   uint32_t cached_resonance_bits_;
-#if FM1_SVF_WORD_CACHE_TAG
   uint32_t cached_approximation_tag_;
-#else
-  uint8_t cached_approximation_tag_;
-#endif
   
   DISALLOW_COPY_AND_ASSIGN(Svf);
 };
 
-#if FM1_SVF_WORD_CACHE_TAG
 static_assert(sizeof(Svf) == 32, "word cache tag must not grow Svf");
 static_assert(alignof(Svf) == 4, "word cache tag requires existing word alignment");
-#endif
 
 // Naive Chamberlin SVF.
 class NaiveSvf {

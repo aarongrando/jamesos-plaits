@@ -31,17 +31,8 @@
 #ifndef PLAITS_DSP_OSCILLATOR_HARMONIC_OSCILLATOR_H_
 #define PLAITS_DSP_OSCILLATOR_HARMONIC_OSCILLATOR_H_
 
-#ifndef FM1_HARMONIC_SHARED_RECURRENCE
-#define FM1_HARMONIC_SHARED_RECURRENCE 1
-#endif
 
-#ifndef FM1_HARMONIC_TRIPLE_RECURRENCE
-#define FM1_HARMONIC_TRIPLE_RECURRENCE 1
-#endif
 
-#ifndef FM1_HARMONIC_TEMPORAL_RECURRENCE
-#define FM1_HARMONIC_TEMPORAL_RECURRENCE 1
-#endif
 
 #ifndef FM1_HARMONIC_TEMPORAL_BLOCK_SIZE
 #define FM1_HARMONIC_TEMPORAL_BLOCK_SIZE 12
@@ -66,51 +57,30 @@
 #define FM1_HARMONIC_TEMPORAL_RAM_PLACEMENT 0
 #endif
 
-#ifndef FM1_HARMONIC_TEMPORAL_RECURSIVE_COEFFICIENTS
-#define FM1_HARMONIC_TEMPORAL_RECURSIVE_COEFFICIENTS 0
-#endif
 
-#ifndef FM1_HARMONIC_TEMPORAL_UNBRANCHED_PARTIAL_LOOP
-#define FM1_HARMONIC_TEMPORAL_UNBRANCHED_PARTIAL_LOOP 0
-#endif
 #ifndef FM1_HARMONIC_CLENSHAW
 #define FM1_HARMONIC_CLENSHAW 1
 #endif
-#ifndef FM1_HARMONIC_CLENSHAW_SEPARATE_BANKS
-#define FM1_HARMONIC_CLENSHAW_SEPARATE_BANKS 1
-#endif
-#ifndef FM1_HARMONIC_CLENSHAW_SHARED_STEP
-#define FM1_HARMONIC_CLENSHAW_SHARED_STEP 1
-#endif
-#if FM1_HARMONIC_CLENSHAW_SHARED_STEP != 0 && \
-    FM1_HARMONIC_CLENSHAW_SHARED_STEP != 1
+#if 1 != 0 && \
+    1 != 1
 #error "FM1_HARMONIC_CLENSHAW_SHARED_STEP must be 0 or 1"
 #endif
-#ifndef FM1_HARMONIC_CLENSHAW_SHARED_STEP_KEEP_FREQ_DIV
-#define FM1_HARMONIC_CLENSHAW_SHARED_STEP_KEEP_FREQ_DIV 1
-#endif
-#if FM1_HARMONIC_CLENSHAW_SHARED_STEP_KEEP_FREQ_DIV != 0 && \
-    FM1_HARMONIC_CLENSHAW_SHARED_STEP_KEEP_FREQ_DIV != 1
+#if 1 != 0 && \
+    1 != 1
 #error "FM1_HARMONIC_CLENSHAW_SHARED_STEP_KEEP_FREQ_DIV must be 0 or 1"
-#endif
-#ifndef FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
-#define FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH 1
 #endif
 #ifndef FM1_HARMONIC_STABLE_AMPLITUDE_EPSILON
 #define FM1_HARMONIC_STABLE_AMPLITUDE_EPSILON 1.0e-7f
 #endif
-#ifndef FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
-#define FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH 1
-#endif
 #ifndef FM1_HARMONIC_SETTLED_AMPLITUDE_EPSILON
 #define FM1_HARMONIC_SETTLED_AMPLITUDE_EPSILON 1.0e-6f
 #endif
-#if FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH && \
-    !FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
+#if 1 && \
+    !1
 #error "Settled amplitude path requires stable amplitude fastpath"
 #endif
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH && \
-    (!FM1_HARMONIC_CLENSHAW || !FM1_HARMONIC_CLENSHAW_SEPARATE_BANKS)
+#if 1 && \
+    (!FM1_HARMONIC_CLENSHAW || !1)
 #error "Stable amplitude fastpath requires separate-bank Clenshaw"
 #endif
 
@@ -128,15 +98,13 @@
 #define FM1_HARMONIC_TRIPLE_RAM_CODE
 #endif
 
-#if FM1_HARMONIC_TEMPORAL_RECURRENCE && \
+#if 1 && \
     FM1_HARMONIC_TEMPORAL_BLOCK_SIZE != 12 && \
     FM1_HARMONIC_TEMPORAL_BLOCK_SIZE != 24
 #error "Temporal harmonic recurrence supports 12- or 24-frame blocks"
 #endif
 
-#if FM1_HARMONIC_SHARED_RECURRENCE || FM1_HARMONIC_TRIPLE_RECURRENCE
 #include <stdint.h>
-#endif
 
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/parameter_interpolator.h"
@@ -174,12 +142,8 @@ class HarmonicOscillator {
   void Init() {
     phase_ = 0.0f;
     frequency_ = 0.0f;
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
     stable_target_valid_ = false;
-#if FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
     stable_amplitude_settled_ = false;
-#endif
-#endif
     for (int i = 0; i < num_harmonics; ++i) {
       amplitude_[i] = 0.0f;
     }
@@ -191,13 +155,8 @@ class HarmonicOscillator {
       const float* amplitudes,
       float* out,
       size_t size) {
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
     stable_target_valid_ = false;
-#if FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
     stable_amplitude_settled_ = false;
-#endif
-#endif
-#if FM1_HARMONIC_TEMPORAL_RECURRENCE
 #if FM1_HARMONIC_TEMPORAL_RAM && defined(FM1_DEVICE)
     if (first_harmonic_index != 1) {
 #if FM1_HARMONIC_TEMPORAL_RAM_PLACEMENT && defined(FM1_DEVICE)
@@ -219,7 +178,6 @@ class HarmonicOscillator {
     if (RenderTemporal<first_harmonic_index>(frequency, amplitudes, out, size)) {
       return;
     }
-#endif
 #endif
 
     if (frequency >= 0.5f) {
@@ -269,7 +227,6 @@ class HarmonicOscillator {
     }
   }
 
-#if FM1_HARMONIC_SHARED_RECURRENCE
   bool HasSamePhaseAndFrequency(
       const HarmonicOscillator<num_harmonics>& other) const {
     return SameBits(phase_, other.phase_) &&
@@ -288,14 +245,10 @@ class HarmonicOscillator {
       const float* other_amplitudes,
       float* other_out,
       size_t size) {
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
     stable_target_valid_ = false;
     other.stable_target_valid_ = false;
-#if FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
     stable_amplitude_settled_ = false;
     other.stable_amplitude_settled_ = false;
-#endif
-#endif
     if (out == other_out ||
         !SameBits(phase_, other.phase_) ||
         !SameBits(frequency_, other.frequency_)) {
@@ -368,7 +321,6 @@ class HarmonicOscillator {
     other.frequency_ = frequency_;
     return true;
   }
-#if FM1_HARMONIC_SHARED_RECURRENCE || FM1_HARMONIC_TRIPLE_RECURRENCE
   // Render the 1..N bank, its 1..N companion and the following N..2N bank
   // together. Share the base sine and phase increment, while retaining direct
   // high-bank seeds so the recurrence stays bit-identical to separate renders.
@@ -415,29 +367,11 @@ class HarmonicOscillator {
         float high;
         float companion;
       } increment[num_harmonics];
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
-#if FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
       bool stable_amplitudes = false;
       bool cached_targets_match = stable_target_valid_ &&
           high.stable_target_valid_ && companion.stable_target_valid_;
-#else
-      bool stable_amplitudes = stable_target_valid_ &&
-          high.stable_target_valid_ && companion.stable_target_valid_ &&
-          FM1_HARMONIC_STABLE_AMPLITUDE_EPSILON > 0.0f &&
-          FM1_HARMONIC_STABLE_AMPLITUDE_EPSILON <= 1.0e-3f;
-#endif
-#endif
-#if FM1_HARMONIC_CLENSHAW_SHARED_STEP
       const float interpolation_step = 1.0f / static_cast<float>(size);
-#if FM1_HARMONIC_CLENSHAW_SHARED_STEP_KEEP_FREQ_DIV
       stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
-#else
-      stmlib::ParameterInterpolator fm;
-      fm.InitWithStep(&frequency_, frequency, interpolation_step);
-#endif
-#else
-      stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
-#endif
 
       for (int i = 0; i < num_harmonics; ++i) {
         float low_f = frequency * static_cast<float>(first_harmonic_index + i);
@@ -451,8 +385,8 @@ class HarmonicOscillator {
         }
         const float low_attenuation = HarmonicAmplitudeAttenuation(low_f);
         const float high_attenuation = HarmonicAmplitudeAttenuation(high_f);
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH && \
-    FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
+#if 1 && \
+    1
         const float low_target = amplitudes[i] * low_attenuation;
         const float high_target = high_amplitudes[i] * high_attenuation;
         const float companion_target =
@@ -465,7 +399,7 @@ class HarmonicOscillator {
         }
         // The common settled path only compares targets. It does not stage
         // them or write cache rows; misses recompute targets in the slow path.
-#elif FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
+#else
         const float low_target = amplitudes[i] * low_attenuation;
         const float high_target = high_amplitudes[i] * high_attenuation;
         const float companion_target =
@@ -503,49 +437,15 @@ class HarmonicOscillator {
         stable_target_[i] = low_target;
         high.stable_target_[i] = high_target;
         companion.stable_target_[i] = companion_target;
-#if FM1_HARMONIC_CLENSHAW_SHARED_STEP
         increment[i].low =
             (low_target - amplitude_[i]) * interpolation_step;
         increment[i].high =
             (high_target - high.amplitude_[i]) * interpolation_step;
         increment[i].companion =
             (companion_target - companion.amplitude_[i]) * interpolation_step;
-#else
-        increment[i].low =
-            (low_target - amplitude_[i]) / static_cast<float>(size);
-        increment[i].high =
-            (high_target - high.amplitude_[i]) / static_cast<float>(size);
-        increment[i].companion =
-            (companion_target - companion.amplitude_[i]) /
-            static_cast<float>(size);
-#endif
-#else
-#if FM1_HARMONIC_CLENSHAW_SHARED_STEP
-        increment[i].low =
-            (amplitudes[i] * low_attenuation - amplitude_[i]) *
-            interpolation_step;
-        increment[i].high =
-            (high_amplitudes[i] * high_attenuation - high.amplitude_[i]) *
-            interpolation_step;
-        increment[i].companion =
-            (companion_amplitudes[i] * low_attenuation -
-             companion.amplitude_[i]) * interpolation_step;
-#else
-        increment[i].low =
-            (amplitudes[i] * low_attenuation - amplitude_[i]) /
-            static_cast<float>(size);
-        increment[i].high =
-            (high_amplitudes[i] * high_attenuation - high.amplitude_[i]) /
-            static_cast<float>(size);
-        increment[i].companion =
-            (companion_amplitudes[i] * low_attenuation -
-             companion.amplitude_[i]) / static_cast<float>(size);
-#endif
 #endif
       }
 
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
-#if FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
       bool settled_shortcut = false;
       if (cached_targets_match && stable_amplitude_settled_ &&
           high.stable_amplitude_settled_ &&
@@ -600,7 +500,6 @@ class HarmonicOscillator {
                 companion_error <= companion_bound)) {
             within_settle_bound = false;
           }
-#if FM1_HARMONIC_CLENSHAW_SHARED_STEP
           increment[i].low =
               (low_target - amplitude_[i]) * interpolation_step;
           increment[i].high =
@@ -608,14 +507,6 @@ class HarmonicOscillator {
           increment[i].companion =
               (companion_target - companion.amplitude_[i]) *
               interpolation_step;
-#else
-          increment[i].low = (low_target - amplitude_[i]) /
-              static_cast<float>(size);
-          increment[i].high = (high_target - high.amplitude_[i]) /
-              static_cast<float>(size);
-          increment[i].companion = (companion_target -
-              companion.amplitude_[i]) / static_cast<float>(size);
-#endif
           if (!cached_targets_match) {
             stable_target_[i] = low_target;
             high.stable_target_[i] = high_target;
@@ -637,27 +528,10 @@ class HarmonicOscillator {
       stable_target_valid_ = true;
       high.stable_target_valid_ = true;
       companion.stable_target_valid_ = true;
-#else
-      stable_target_valid_ = true;
-      high.stable_target_valid_ = true;
-      companion.stable_target_valid_ = true;
-      if (stable_amplitudes) {
-        // Settle the tiny remaining interpolation error once, then leave these
-        // coefficients unchanged throughout the sample loop below.
-        for (int i = 0; i < num_harmonics; ++i) {
-          amplitude_[i] = stable_target_[i];
-          high.amplitude_[i] = high.stable_target_[i];
-          companion.amplitude_[i] = companion.stable_target_[i];
-        }
-      }
-#endif
-#endif
 
-#if FM1_HARMONIC_CLENSHAW_SEPARATE_BANKS
       // Keep low MAIN, upper MAIN, and AUX as independent 12-term chains.
       // The upper-bank final form uses its original T_12/T_13 seeds; this
       // limits recurrence dependency depth while retaining all partials.
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
       if (skip) {
         // One output is not read. Its chains are left out of the sample
         // loop; the chains that are read use the statements of the full
@@ -766,7 +640,6 @@ class HarmonicOscillator {
           *companion_out++ = x * companion_b1 - companion_b2;
         }
       } else {
-#endif
       while (size--) {
         phase_ += fm.Next();
         if (phase_ >= 1.0f) {
@@ -812,120 +685,6 @@ class HarmonicOscillator {
             (high_current * high_b1 - high_previous * high_b2);
         *companion_out++ = x * companion_b1 - companion_b2;
       }
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
-      }
-#endif
-#else
-      while (size--) {
-        phase_ += fm.Next();
-        if (phase_ >= 1.0f) {
-          phase_ -= 1.0f;
-        }
-        const float x = SineNoWrap(phase_);
-        const float two_x = 2.0f * x;
-
-        // MAIN covers T_1..T_(2N): first consume the upper coefficient bank
-        // T_(N+1)..T_(2N), then continue the same recurrence through T_N..T_1.
-        // AUX is an independent T_1..T_N series and can be interleaved with
-        // the upper-bank part of MAIN.
-        float main_b1 = 0.0f;
-        float main_b2 = 0.0f;
-        float companion_b1 = 0.0f;
-        float companion_b2 = 0.0f;
-        for (int i = num_harmonics - 1; i >= 0; --i) {
-          high.amplitude_[i] += increment[i].high;
-          companion.amplitude_[i] += increment[i].companion;
-
-          const float main_b =
-              high.amplitude_[i] + two_x * main_b1 - main_b2;
-          const float companion_b =
-              companion.amplitude_[i] + two_x * companion_b1 - companion_b2;
-          main_b2 = main_b1;
-          main_b1 = main_b;
-          companion_b2 = companion_b1;
-          companion_b1 = companion_b;
-        }
-
-        for (int i = num_harmonics - 1; i >= 0; --i) {
-          amplitude_[i] += increment[i].low;
-          const float main_b =
-              amplitude_[i] + two_x * main_b1 - main_b2;
-          main_b2 = main_b1;
-          main_b1 = main_b;
-        }
-        *out++ = x * main_b1 - main_b2;
-        *companion_out++ = x * companion_b1 - companion_b2;
-      }
-#endif
-#endif
-#else
-      struct TripleAmplitudeIncrement {
-        float low;
-        float high;
-        float companion;
-      } increment[num_harmonics];
-      stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
-
-      for (int i = 0; i < num_harmonics; ++i) {
-        float low_f = frequency * static_cast<float>(first_harmonic_index + i);
-        if (low_f >= 0.5f) {
-          low_f = 0.5f;
-        }
-        float high_f = frequency * static_cast<float>(
-            first_harmonic_index + num_harmonics + i);
-        if (high_f >= 0.5f) {
-          high_f = 0.5f;
-        }
-        const float low_attenuation =
-            HarmonicAmplitudeAttenuation(low_f);
-        const float high_attenuation =
-            HarmonicAmplitudeAttenuation(high_f);
-        increment[i].low =
-            (amplitudes[i] * low_attenuation - amplitude_[i]) /
-            static_cast<float>(size);
-        increment[i].high =
-            (high_amplitudes[i] * high_attenuation - high.amplitude_[i]) /
-            static_cast<float>(size);
-        increment[i].companion =
-            (companion_amplitudes[i] * low_attenuation -
-             companion.amplitude_[i]) / static_cast<float>(size);
-      }
-
-      while (size--) {
-        phase_ += fm.Next();
-        if (phase_ >= 1.0f) {
-          phase_ -= 1.0f;
-        }
-        const float two_x = 2.0f * SineNoWrap(phase_);
-        float previous = 1.0f;
-        float current = two_x * 0.5f;
-        float sum = 0.0f;
-        float companion_sum = 0.0f;
-        for (int i = 0; i < num_harmonics; ++i) {
-          const float temp = current;
-          amplitude_[i] += increment[i].low;
-          sum += amplitude_[i] * current;
-          companion.amplitude_[i] += increment[i].companion;
-          companion_sum += companion.amplitude_[i] * current;
-          current = two_x * current - previous;
-          previous = temp;
-        }
-
-        previous = Sine(phase_ * static_cast<float>(
-            first_harmonic_index + num_harmonics - 1) + 0.25f);
-        current = Sine(phase_ * static_cast<float>(
-            first_harmonic_index + num_harmonics));
-        float high_sum = 0.0f;
-        for (int i = 0; i < num_harmonics; ++i) {
-          const float temp = current;
-          high.amplitude_[i] += increment[i].high;
-          high_sum += high.amplitude_[i] * current;
-          current = two_x * current - previous;
-          previous = temp;
-        }
-        *out++ = sum;
-        *companion_out++ = companion_sum;
-        out[-1] += high_sum;
       }
 #endif
     }
@@ -934,10 +693,8 @@ class HarmonicOscillator {
     high.frequency_ = companion.frequency_ = frequency_;
     return true;
   }
-#endif
 
  private:
-#if FM1_HARMONIC_TEMPORAL_RECURRENCE
 #if FM1_HARMONIC_TEMPORAL_RAM && defined(FM1_DEVICE)
   __attribute__((always_inline))
 #endif
@@ -1115,68 +872,16 @@ class HarmonicOscillator {
         previous = temp;
       }
 
-#if FM1_HARMONIC_TEMPORAL_RECURSIVE_COEFFICIENTS
-      // Seed the bounded cosine bank twice, then generate the remaining
-      // Chebyshev coefficients with multiply/subtracts instead of one wrapped
-      // sine-table interpolation per partial.
-      const float coefficient_two_x =
-          2.0f * TemporalSine(average_frequency + 0.25f);
-      if (__builtin_fabsf(coefficient_two_x) < 1.8f) {
-        float coefficient_previous = 2.0f * TemporalSine(
-            average_frequency * static_cast<float>(first_harmonic_index - 1) +
-            0.25f);
-        float coefficient_current = 2.0f * TemporalSine(
-            average_frequency * static_cast<float>(first_harmonic_index) +
-            0.25f);
-        for (int i = 0; i < num_harmonics; ++i) {
-          recurrence[i] = coefficient_current;
-          const float temp = coefficient_current;
-          coefficient_current = coefficient_two_x * coefficient_current -
-              coefficient_previous;
-          coefficient_previous = temp;
-        }
-      } else {
-        for (int i = 0; i < num_harmonics; ++i) {
-          const float partial_frequency = average_frequency *
-              static_cast<float>(first_harmonic_index + i);
-          recurrence[i] = 2.0f * TemporalSine(partial_frequency + 0.25f);
-        }
-      }
-#else
       for (int i = 0; i < num_harmonics; ++i) {
         const float partial_frequency = average_frequency *
             static_cast<float>(first_harmonic_index + i);
           recurrence[i] = 2.0f * TemporalSine(partial_frequency + 0.25f);
       }
-#endif
 
       for (size_t j = 0; j < count; ++j) {
         sums[j] = 0.0f;
       }
       for (int i = 0; i < num_harmonics; ++i) {
-#if FM1_HARMONIC_TEMPORAL_UNBRANCHED_PARTIAL_LOOP
-        float wave_previous = first_sample[i];
-        float wave_current = second_sample[i];
-        float amplitude = amplitude_[i];
-        const float coefficient = recurrence[i];
-        amplitude += amplitude_increment[i];
-        sums[0] += amplitude * wave_previous;
-        if (count > 1) {
-          amplitude += amplitude_increment[i];
-          sums[1] += amplitude * wave_current;
-          float next = coefficient * wave_current - wave_previous;
-          wave_previous = wave_current;
-          wave_current = next;
-          for (size_t j = 2; j < count; ++j) {
-            amplitude += amplitude_increment[i];
-            sums[j] += amplitude * wave_current;
-            next = coefficient * wave_current - wave_previous;
-            wave_previous = wave_current;
-            wave_current = next;
-          }
-        }
-        amplitude_[i] = amplitude;
-#else
         float wave_previous = first_sample[i];
         float wave_current = second_sample[i];
         float amplitude = amplitude_[i];
@@ -1192,7 +897,6 @@ class HarmonicOscillator {
           }
         }
         amplitude_[i] = amplitude;
-#endif
       }
 
       if (first_harmonic_index == 1) {
@@ -1209,9 +913,7 @@ class HarmonicOscillator {
     frequency_ = frequency_value;
     return true;
   }
-#endif
 
-#if FM1_HARMONIC_SHARED_RECURRENCE || FM1_HARMONIC_TRIPLE_RECURRENCE
 #if FM1_HARMONIC_TRIPLE_RAM
   static inline __attribute__((always_inline)) bool SameBits(const float& a, const float& b) {
 #else
@@ -1225,7 +927,6 @@ class HarmonicOscillator {
     __builtin_memcpy(&b_bits, &b, sizeof(b_bits));
     return a_bits == b_bits;
   }
-#endif
 
   // Oscillator state.
   float phase_;
@@ -1233,13 +934,9 @@ class HarmonicOscillator {
   // For interpolation of parameters.
   float frequency_;
   float amplitude_[num_harmonics];
-#if FM1_HARMONIC_STABLE_AMPLITUDE_FASTPATH
   float stable_target_[num_harmonics];
   bool stable_target_valid_;
-#if FM1_HARMONIC_SETTLED_AMPLITUDE_FASTPATH
   bool stable_amplitude_settled_;
-#endif
-#endif
   
   DISALLOW_COPY_AND_ASSIGN(HarmonicOscillator);
 };
