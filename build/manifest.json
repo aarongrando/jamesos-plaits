@@ -34,7 +34,7 @@
     }
   },
   "llvm_tu_flags": {
-    "about": "pi32v2-llvm only. Without it the RAM code does not fit its 32,512 byte budget in JamesOS.",
+    "about": "pi32v2-llvm only. Without it the RAM code does not fit its 32,512 byte budget in JamesOS. The value is the FM-1's; the SMK-37 Pro is built with 100. JamesOS's LLVM wrapper applies it.",
     "sources": {
       "upstream/plaits/dsp/engine/additive_engine.cc": "-mllvm -unroll-threshold=150"
     }
