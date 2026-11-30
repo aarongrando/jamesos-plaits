@@ -59,8 +59,12 @@ time constants and fast paths. The other eighteen are within 2 steps of the
 
 ## Licence
 
+The package as a whole is distributed under the GNU General Public License,
+version 3 only (`LICENSE`), the licence of JamesOS.
+
 Upstream Plaits and stmlib are MIT (`upstream/MIT-LICENSE.txt`,
-`upstream/stmlib/LICENSE`). Three files carry a GPL-3.0-only notice:
-`upstream/plaits_config.h`, `upstream/plaits/wavetable_pack.h` and
-`upstream/plaits/dsp/drums/kit_random.h`. The licence of the package as a
-whole is not yet decided; do not publish it before it is.
+`upstream/stmlib/LICENSE`), and the files taken from them keep their MIT
+notices, as do the interface and build files marked MIT. Three files are
+GPL-3.0-only: `upstream/plaits_config.h`, `upstream/plaits/wavetable_pack.h`
+and `upstream/plaits/dsp/drums/kit_random.h`. Each file's own notice says
+which applies to it.
