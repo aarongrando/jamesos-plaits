@@ -50,6 +50,78 @@ drum and modal engines of this package through their C++ headers.
    edit that file. `python3 build/profile.py fm1` prints the same set as `-D`
    flags.
 
+## Performance on the unit
+
+Measured on an FM-1 on 30 Nov 2026, package commit 68ce7c4, against official
+Plaits 1.2 built for the same unit. Times are nanoseconds per output sample;
+lower is better. The percentages compare with official Plaits in the same
+test.
+
+Sum over the 24 engines:
+
+| Test | Official Plaits, 360 MHz | JamesOS, 360 MHz | JamesOS, 396 MHz |
+| --- | ---: | ---: | ---: |
+| Both outputs, controls held | 49,800 | 41,105 (−17.5 %) | 37,353 (−25.0 %) |
+| Both outputs, controls swept | 50,818 | 50,810 (0.0 %) | 46,187 (−9.1 %) |
+| Main output only, controls held | 49,817 | 35,086 (−29.6 %) | 31,887 (−36.0 %) |
+| Main output only, controls swept | 50,790 | 42,972 (−15.4 %) | 39,054 (−23.1 %) |
+
+JamesOS runs the unit at 396 MHz; official Plaits was run at the unit's stock
+360 MHz. The 360 MHz column is this package at the same clock as the
+reference, so it shows the code alone. "Main output only" is the case where
+the firmware does not read the second output, which this package then does
+not render.
+
+Per engine, JamesOS at 396 MHz against official Plaits at 360 MHz:
+
+| Engine | Official, held | Official, swept | JamesOS, held | JamesOS, swept | JamesOS main only, held | JamesOS main only, swept |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Analog VCF | 1,590 | 1,612 | 1,035 (−34.9 %) | 1,545 (−4.2 %) | 1,035 (−34.9 %) | 1,544 (−4.2 %) |
+| Phase Distortion | 2,233 | 2,261 | 1,219 (−45.4 %) | 1,669 (−26.2 %) | 735 (−67.1 %) | 994 (−56.0 %) |
+| FM Bank 1 | 2,444 | 2,425 | 2,140 (−12.4 %) | 2,157 (−11.1 %) | 2,138 (−12.6 %) | 2,156 (−11.1 %) |
+| FM Bank 2 | 2,394 | 2,456 | 2,079 (−13.2 %) | 2,207 (−10.1 %) | 2,078 (−13.3 %) | 2,206 (−10.1 %) |
+| FM Bank 3 | 2,395 | 2,435 | 2,169 (−9.4 %) | 2,125 (−12.7 %) | 2,167 (−9.6 %) | 2,122 (−12.8 %) |
+| Wave Terrain | 1,933 | 2,094 | 1,146 (−40.7 %) | 1,273 (−39.2 %) | 1,056 (−45.6 %) | 1,169 (−44.2 %) |
+| String Machine | 2,520 | 2,567 | 2,278 (−9.6 %) | 2,332 (−9.2 %) | 2,280 (−9.5 %) | 2,332 (−9.2 %) |
+| Chip Chord | 587 | 591 | 551 (−6.1 %) | 560 (−5.2 %) | 290 (−50.6 %) | 307 (−47.8 %) |
+| Dual Wave | 1,760 | 1,814 | 991 (−43.7 %) | 1,887 (+4.0 %) | 561 (−68.3 %) | 915 (−49.6 %) |
+| Wavefolder | 1,070 | 1,089 | 965 (−9.8 %) | 985 (−9.6 %) | 618 (−42.2 %) | 636 (−41.3 %) |
+| 2-op FM | 2,056 | 2,072 | 1,680 (−18.3 %) | 1,756 (−15.3 %) | 1,195 (−41.9 %) | 1,294 (−37.5 %) |
+| Formant | 2,024 | 1,937 | 1,271 (−37.2 %) | 1,659 (−14.4 %) | 716 (−64.7 %) | 825 (−57.3 %) |
+| Harmonic | 2,826 | 2,842 | 1,699 (−39.9 %) | 2,941 (+3.5 %) | 1,268 (−55.1 %) | 2,528 (−11.0 %) |
+| Wavetable | 1,661 | 1,687 | 1,659 (−0.1 %) | 1,679 (−0.5 %) | 1,660 (0.0 %) | 1,677 (−0.5 %) |
+| Chords | 2,318 | 2,047 | 2,048 (−11.6 %) | 1,999 (−2.3 %) | 2,051 (−11.6 %) | 1,997 (−2.4 %) |
+| Speech | 459 | 1,266 | 381 (−17.0 %) | 1,127 (−11.0 %) | 381 (−17.0 %) | 1,125 (−11.3 %) |
+| Grain Cloud | 2,001 | 2,002 | 2,031 (+1.5 %) | 2,047 (+2.2 %) | 2,027 (+1.4 %) | 2,047 (+2.5 %) |
+| Filter Noise | 2,866 | 2,883 | 800 (−72.1 %) | 2,653 (−8.0 %) | 801 (−72.0 %) | 2,655 (−7.8 %) |
+| Particles | 2,322 | 2,358 | 2,057 (−11.4 %) | 2,070 (−12.2 %) | 2,057 (−11.3 %) | 2,071 (−12.1 %) |
+| String | 2,673 | 2,641 | 2,169 (−18.9 %) | 2,175 (−17.6 %) | 2,170 (−18.7 %) | 2,170 (−17.9 %) |
+| Modal | 3,181 | 3,198 | 2,137 (−32.8 %) | 3,599 (+12.5 %) | 2,136 (−32.9 %) | 3,601 (+12.6 %) |
+| Kick | 1,883 | 1,899 | 1,666 (−11.5 %) | 1,722 (−9.3 %) | 879 (−53.3 %) | 907 (−52.2 %) |
+| Snare | 2,526 | 2,527 | 1,698 (−32.8 %) | 2,094 (−17.1 %) | 1,003 (−60.3 %) | 1,122 (−55.5 %) |
+| Hi-hat | 2,077 | 2,114 | 1,485 (−28.5 %) | 1,927 (−8.8 %) | 586 (−71.8 %) | 653 (−69.1 %) |
+
+Slower than official by more than 1 % with both outputs: Dual Wave swept (+4.0 %), Harmonic swept (+3.5 %), Grain Cloud held (+1.5 %), Grain Cloud swept (+2.2 %), Modal swept (+12.5 %).
+
+How it was measured:
+
+- Each engine's `Render` is called directly in 12-sample blocks at 44.1 kHz
+  (this package renders Harmonic and Modal in 24-sample chunks, as it does in
+  JamesOS). A test is 24,576 samples after a warm-up, with the controls held
+  or swept. It is repeated three times and the fastest is taken; each image
+  was run twice, and the two runs agree within 0.5 %.
+- Time is read from a timer on the unit's 24 MHz crystal.
+- Every image is compiled entirely by pi32v2-llvm 23.1.6 (with the two fixes
+  JamesOS builds with). Official Plaits is built at `-O2`; this package with
+  JamesOS's own flags, per-file levels and RAM placement.
+- Sound was compared in the same run: of the 48 tests with both outputs,
+  4 give bit-identical audio to official Plaits, 41 differ by less than 0.1 % in
+  level, and 3 differ more (Modal held and swept, Harmonic swept). This
+  package gives the same audio at both clocks.
+
+Not measured here: the voice interface (`plaits_c_api`) and its resampler,
+polyphony, the SMK-37 Pro, and other compilers.
+
 ## Sound
 
 With JamesOS's switches the output is not bit-identical to official Plaits in
