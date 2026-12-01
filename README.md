@@ -124,10 +124,79 @@ polyphony, the SMK-37 Pro, and other compilers.
 
 ## Sound
 
-With JamesOS's switches the output is not bit-identical to official Plaits in
-six engines (Harmonic, Particles, Modal, Kick, Snare, Hi-hat): rate-calibrated
-time constants and fast paths. The other eighteen are within 2 steps of the
-16-bit output.
+How far each engine is from official Plaits 1.2, both rendered at 44.1 kHz
+with the same notes and control movements as the timing test above (24,576
+samples, controls held or swept, both outputs).
+
+Sixteen engines are bit-identical to official Plaits on both outputs, held and
+swept: Analog VCF, Phase Distortion, FM Bank 1, FM Bank 2, FM Bank 3, Wave
+Terrain, String Machine, Chip Chord, Wavefolder, 2-op FM, Wavetable, Chords,
+Speech, Grain Cloud, String, Hi-hat.
+
+The other eight:
+
+| Engine | Controls | Main output | Second output |
+| --- | --- | --- | --- |
+| Dual Wave | held | under 0.001 %, peak 1 | identical |
+| Dual Wave | swept | under 0.001 %, peak under 1 | identical |
+| Formant | held | under 0.001 %, peak 1 | identical |
+| Formant | swept | identical | identical |
+| Filter Noise | held | under 0.001 %, peak 1 | under 0.001 %, peak 1 |
+| Filter Noise | swept | under 0.001 %, peak 1 | under 0.001 %, peak 1 |
+| Particles | held | under 0.001 %, peak 1 | identical |
+| Particles | swept | 0.004 %, peak 10 | identical |
+| Snare | held | identical | 0.070 %, peak 20 |
+| Snare | swept | identical | 0.067 %, peak 33 |
+| Kick | held | 0.177 %, peak 99 | identical |
+| Kick | swept | 0.033 %, peak 50 | identical |
+| Harmonic | held | 0.113 %, 6 samples late | 0.113 %, 6 samples late |
+| Harmonic | swept | 48.8 %, 11 samples late | 23.5 %, 11 samples late |
+| Modal | held | 3.4 %, peak 1,400 | under 0.001 %, peak under 1 |
+| Modal | swept | 53.7 %, peak 24,760 | 2.0 %, peak 442 |
+
+How to read it:
+
+- The percentage is the size of the difference signal against the official
+  signal (RMS), after the two are matched in level and lined up in time. 0 %
+  is the same waveform; near 100 % means the waveforms no longer line up
+  sample by sample, which a different phase alone can cause.
+- Peak is the largest difference at one sample, in steps of the 16-bit
+  output (65,536 steps from bottom to top). It is left out where the output
+  is delayed, because it was taken before lining up.
+- "Samples late" is the delay at which the two line up best.
+
+What the numbers mean in practice:
+
+- **Dual Wave, Formant, Filter Noise, Particles:** rounding only. The largest
+  difference is 10 steps, in Particles with the controls swept; the rest are
+  1 step.
+- **Snare, Kick:** below 0.2 %, at most 99 steps at one sample (0.15 % of
+  full scale). The main output of Snare is identical; the difference is on
+  its second output.
+- **Harmonic:** the output comes 6 samples late (0.14 ms) on a held note.
+  Lined up, it differs by 0.11 %. With the controls swept the waveform does
+  not follow official Plaits sample by sample (49 % on the main output, 23 %
+  on the second, 11 samples late).
+- **Modal:** a held note differs by 3.4 % on the main output and not
+  measurably on the second. With the controls swept the main output differs
+  by 54 % and the second by 2.0 %.
+
+This package computes Harmonic and Modal in 24-sample chunks and uses faster
+paths in both, in Kick and in Snare; those are the deliberate departures from
+the official code. Which of them accounts for how much of each figure was not
+separated.
+
+Harmonic and Modal are the two engines to listen to if exact agreement with
+official Plaits matters. These figures do not say whether a difference is
+audible: no listening test is part of this measurement.
+
+The comparison was made on a computer, from the same engine code that the
+unit runs. On the unit itself the bench records only a checksum and the level
+of each output: there, 4 of the 48 tests have the same checksum as official
+Plaits, 41 differ by less than 0.1 % in level and 3 by more (Modal held and
+swept, Harmonic swept). Why fewer are bit-identical on the unit than on the
+computer was not investigated; a difference in floating-point rounding
+between the two builds for the unit is the likely reason.
 
 ## Licence
 
