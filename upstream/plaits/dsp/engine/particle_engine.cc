@@ -61,19 +61,7 @@ void ParticleEngine::Render(
   /* Convert the normalized-frequency-squared event probability back to the
    * 44.1 kHz event rate per second. */
   density *= kSampleRate * (1.0f / 44100.0f);
-  float density_sqrt_for_gain = 0.0f;
-  bool density_sqrt_ready = false;
   const float gain = 1.0f / density;
-  const float q_sqrt = SemitonesToRatio(parameters.morph >= 0.5f
-      ? (parameters.morph - 0.5f) * 120.0f
-      : 0.0f);
-  const float q = 0.5f + q_sqrt * q_sqrt;
-  const float spread = 48.0f * parameters.harmonics * parameters.harmonics;
-  const float raw_diffusion_sqrt = 2.0f * __builtin_fabsf(parameters.morph - 0.5f);
-  const float raw_diffusion = raw_diffusion_sqrt * raw_diffusion_sqrt;
-  const float diffusion = parameters.morph < 0.5f
-      ? raw_diffusion
-      : 0.0f;
   const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
 #if FM1_PARTICLE_FAST_RANDOM_GATE && 1
   const ParticleRandomGate random_gate = PrepareParticleRandomGate(density, sync);
@@ -98,31 +86,65 @@ void ParticleEngine::Render(
     return;
   }
 #endif
-  fill(&out[0], &out[size], 0.0f);
-  fill(&aux[0], &aux[size], 0.0f);
+  if (size == kBlockSize) {
+    for (size_t i = 0; i < kBlockSize; ++i) out[i] = aux[i] = 0.0f;
+  } else {
+    fill(&out[0], &out[size], 0.0f);
+    fill(&aux[0], &aux[size], 0.0f);
+  }
   uint32_t local_random_state = Random::state();
   
-  for (int i = 0; i < kNumParticles; ++i) {
-    particle_[i].Render(
-#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
-        random_gate,
-#else
-        sync,
-        density,
-#endif
-        &density_sqrt_for_gain,
-        &density_sqrt_ready,
-        gain,
-        f0,
-        spread,
-        q,
-        out,
-        aux,
-        size,
-        &local_random_state);
+  // Probe the leading run before computing parameters used only by
+  // new impulses. Impulse-free blocks still advance every active filter.
+  int i = 0;
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+  const bool can_render_tails = size == kBlockSize &&
+      !random_gate.force_first_event && !random_gate.always &&
+      !random_gate.disable;
+  if (can_render_tails) {
+    i = Particle::RenderTails<kNumParticles>(
+        particle_, 0, random_gate.threshold, out, &local_random_state);
   }
-  
-  post_filter_.set_f_q<FREQUENCY_DIRTY>(min(f0, 0.49f), 0.5f);
+#endif
+  if (i < kNumParticles) {
+    float density_sqrt_for_gain = 0.0f;
+    bool density_sqrt_ready = false;
+    const float q_sqrt = SemitonesToRatio(parameters.morph >= 0.5f
+        ? (parameters.morph - 0.5f) * 120.0f
+        : 0.0f);
+    const float q = 0.5f + q_sqrt * q_sqrt;
+    const float spread = 48.0f * parameters.harmonics * parameters.harmonics;
+    do {
+      particle_[i].Render(
+#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
+          random_gate,
+#else
+          sync,
+          density,
+#endif
+          &density_sqrt_for_gain,
+          &density_sqrt_ready,
+          gain,
+          f0,
+          spread,
+          q,
+          out,
+          aux,
+          size,
+          &local_random_state);
+      ++i;
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+      if (can_render_tails && i < kNumParticles) {
+        i = Particle::RenderTails<kNumParticles>(
+            particle_, i, random_gate.threshold, out, &local_random_state);
+      }
+#endif
+    } while (i < kNumParticles);
+  }
+
+  // With a fixed resonance and a cubic tangent approximation, compute
+  // the coefficients directly and avoid maintaining a cache key.
+  post_filter_.set_f_q_uncached<FREQUENCY_DIRTY>(min(f0, 0.49f), 0.5f);
   {
     // Low-pass Svf on block-local coefficients and states: the members would
     // be reloaded every sample because the output buffer may alias them.
@@ -133,6 +155,9 @@ void ParticleEngine::Render(
     float state_2 = post_state_2_;
     float* p = out;
     size_t n = size;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
     while (n--) {
       const float in = *p;
       const float hp = (in - r * state_1 - g * state_1 - state_2) * h;
@@ -148,6 +173,11 @@ void ParticleEngine::Render(
     post_state_2_ = state_2;
   }
   
+  const float raw_diffusion_sqrt = 2.0f * __builtin_fabsf(parameters.morph - 0.5f);
+  const float raw_diffusion = raw_diffusion_sqrt * raw_diffusion_sqrt;
+  const float diffusion = parameters.morph < 0.5f
+      ? raw_diffusion
+      : 0.0f;
   diffuser_.Process(
       0.8f * diffusion * diffusion,
       0.5f * diffusion + 0.25f,

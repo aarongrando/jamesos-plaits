@@ -68,15 +68,43 @@ class Diffuser {
   // may alias it.
   void Process(float amount, float rt, float* in_out, size_t size) {
     typedef DataType<FORMAT_12_BIT> D12;
-    // Delay line bases: each line starts after the previous one (+ 1).
+    // Carry the first four allpasses in the delay memory's Q12 units.
+    // Convert back before the feedback path so very small filter tails
+    // keep their original rounding.
+    struct RawTap {
+      static inline float Decompress(uint16_t v) {
+        return static_cast<float>(static_cast<int16_t>(v));
+      }
+      static inline float Interpolate(
+          const uint16_t* buf, uint32_t index, float fraction,
+          uint32_t tap_mask = kSize - 1) {
+        const int32_t a = static_cast<int16_t>(buf[index & tap_mask]);
+        const int32_t b = static_cast<int16_t>(buf[(index + 1) & tap_mask]);
+        return static_cast<float>(a) + (b - a) * fraction;
+      }
+      static inline uint16_t Compress(float v) {
+        const int32_t sample = static_cast<int32_t>(v);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        int32_t clipped;
+        __asm__("%0 = sat16(%1) (s)" : "=r"(clipped) : "r"(sample) : "cc");
+        return static_cast<uint16_t>(clipped);
+#else
+        return static_cast<uint16_t>(
+            std::min<int32_t>(32767, std::max<int32_t>(-32768, sample)));
+#endif
+      }
+    };
+    // A fixed tap reads its oldest cell before the next delay writes
+    // there. Share that address so each fixed tap needs just one index.
+    // Keep both interpolated taps clear of the next delay line.
     enum {
       kAp1Base = 0, kAp1Len = 126,
-      kAp2Base = kAp1Base + kAp1Len + 1, kAp2Len = 180,
-      kAp3Base = kAp2Base + kAp2Len + 1, kAp3Len = 269,
-      kAp4Base = kAp3Base + kAp3Len + 1, kAp4Len = 444,
+      kAp2Base = kAp1Base + kAp1Len - 1, kAp2Len = 180,
+      kAp3Base = kAp2Base + kAp2Len - 1, kAp3Len = 269,
+      kAp4Base = kAp3Base + kAp3Len - 1, kAp4Len = 444,
       kDapaBase = kAp4Base + kAp4Len + 1, kDapaLen = 1653,
-      kDapbBase = kDapaBase + kDapaLen + 1, kDapbLen = 2010,
-      kDelBase = kDapbBase + kDapbLen + 1, kDelLen = 3411
+      kDapbBase = kDapaBase + kDapaLen - 1, kDapbLen = 2010,
+      kDelBase = kDapbBase + kDapbLen - 1, kDelLen = 3411
     };
     static_assert(kDelBase + kDelLen <= kSize, "diffuser memory full");
     const int32_t mask = kSize - 1;
@@ -84,94 +112,120 @@ class Diffuser {
     const float kap = 0.625f;
     const float klp = 0.75f;
     float lp = lp_decay_;
-    int32_t wp = write_ptr_;
+    uint32_t wp = (write_ptr_ - 1u) & mask;
     float lfo_value = lfo_.value();
-    while (size--) {
-      --wp;
-      if (wp < 0) {
-        wp += kSize;
-      }
-      if ((wp & 31) == 0) {
-        lfo_value = lfo_.Next();
-      }
-      float acc = 0.0f;
-      float prev = 0.0f;
-      float in = *in_out;
-      acc += in;
+    while (size) {
+      // Read indices count down. At each multiple of 32 the LFO changes
+      // before the read. Both interpolators reuse that position until the
+      // next multiple, including across a delay memory wrap.
+      const int32_t remaining = wp & 31;
+      if (!remaining) lfo_value = lfo_.Next();
+      const float ap = 400.0f + 43.0f * lfo_value;
+      const float del = 3070.0f + 340.0f * lfo_value;
+      MAKE_INTEGRAL_FRACTIONAL(ap);
+      MAKE_INTEGRAL_FRACTIONAL(del);
+      size_t count = std::min(size, size_t(remaining ? remaining : 32));
+      const uint32_t ap_base = kAp4Base + ap_integral;
+      const uint32_t del_base = kDelBase + del_integral;
+      size -= count;
+      // A slice counts down to the next LFO update. When its input
+      // allpasses stay contiguous, direct addressing avoids a wrap mask
+      // on each tap. The wrap case keeps the full ring calculation.
+      auto run = [&](uint32_t tap_mask) __attribute__((always_inline)) {
+        do {
+          float acc = 0.0f;
+          float prev = 0.0f;
+          float in = *in_out * 4096.0f;
+          acc += in;
 
-      // ap1
-      float r = D12::Decompress(buf[(wp + kAp1Base + kAp1Len - 1) & mask]);
-      prev = r;
-      acc += r * kap;
-      buf[(wp + kAp1Base) & mask] = D12::Compress(acc);
-      acc *= -kap;
-      acc += prev;
-      // ap2
-      r = D12::Decompress(buf[(wp + kAp2Base + kAp2Len - 1) & mask]);
-      prev = r;
-      acc += r * kap;
-      buf[(wp + kAp2Base) & mask] = D12::Compress(acc);
-      acc *= -kap;
-      acc += prev;
-      // ap3
-      r = D12::Decompress(buf[(wp + kAp3Base + kAp3Len - 1) & mask]);
-      prev = r;
-      acc += r * kap;
-      buf[(wp + kAp3Base) & mask] = D12::Compress(acc);
-      acc *= -kap;
-      acc += prev;
-      // ap4, modulated read
-      {
-        float offset = 400.0f;
-        offset += 43.0f * lfo_value;
-        MAKE_INTEGRAL_FRACTIONAL(offset);
-        float a = D12::Decompress(buf[(wp + offset_integral + kAp4Base) & mask]);
-        float b = D12::Decompress(
-            buf[(wp + offset_integral + kAp4Base + 1) & mask]);
-        float x = a + (b - a) * offset_fractional;
-        prev = x;
-        acc += x * kap;
+          // ap1
+          float r = RawTap::Decompress(buf[(wp + kAp1Base + kAp1Len - 1) & tap_mask]);
+          prev = r;
+          acc += r * kap;
+          buf[(wp + kAp1Base) & tap_mask] = RawTap::Compress(acc);
+          acc *= -kap;
+          acc += prev;
+          // ap2
+          r = RawTap::Decompress(buf[(wp + kAp2Base + kAp2Len - 1) & tap_mask]);
+          prev = r;
+          acc += r * kap;
+          buf[(wp + kAp2Base) & tap_mask] = RawTap::Compress(acc);
+          acc *= -kap;
+          acc += prev;
+          // ap3
+          r = RawTap::Decompress(buf[(wp + kAp3Base + kAp3Len - 1) & tap_mask]);
+          prev = r;
+          acc += r * kap;
+          buf[(wp + kAp3Base) & tap_mask] = RawTap::Compress(acc);
+          acc *= -kap;
+          acc += prev;
+          // ap4, modulated read
+          prev = RawTap::Interpolate(buf, wp + ap_base, ap_fractional, tap_mask);
+          acc += prev * kap;
+          buf[(wp + kAp4Base) & tap_mask] = RawTap::Compress(acc);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+          {
+#pragma clang fp reassociate(off)
+            // Keep the R3 feedback sum in its original rounding order.
+            // The delayed samples are signed 16-bit integers. Their difference
+            // fits in binary32, so the common Q12 scale can follow interpolation.
+            const float delta = (prev * (1.0f / 4096.0f) - lp)
+                + acc * (-kap / 4096.0f);
+            const float delayed = RawTap::Interpolate(
+                buf, wp + del_base, del_fractional);
+            lp += klp * (delta + delayed * (1.0f / 4096.0f) * rt);
+          }
+#else
+          acc *= 1.0f / 4096.0f;
+          prev *= 1.0f / 4096.0f;
+          acc *= -kap;
+          acc += prev;
+          // del, modulated read
+          {
+            float a = D12::Decompress(buf[(wp + del_base) & mask]);
+            float b = D12::Decompress(
+                buf[(wp + del_base + 1) & mask]);
+            float x = a + (b - a) * del_fractional;
+            prev = x;
+            acc += x * rt;
+          }
+          lp += klp * (acc - lp);
+#endif
+          acc = lp;
+          // dapa
+          r = D12::Decompress(buf[(wp + kDapaBase + kDapaLen - 1) & mask]);
+          prev = r;
+          acc += r * -kap;
+          buf[(wp + kDapaBase) & mask] = RawTap::Compress(acc * 4096.0f);
+          acc *= kap;
+          acc += prev;
+          // dapb
+          r = D12::Decompress(buf[(wp + kDapbBase + kDapbLen - 1) & mask]);
+          prev = r;
+          acc += r * kap;
+          buf[(wp + kDapbBase) & mask] = RawTap::Compress(acc * 4096.0f);
+          acc *= -kap;
+          acc += prev;
+          // del write, wet
+          buf[(wp + kDelBase) & mask] = RawTap::Compress(acc * 4096.0f);
+          acc *= 2.0f;
+          const float wet = acc;
+          *in_out += amount * (wet - *in_out);
+          ++in_out;
+          wp = (wp - 1) & mask;
+        } while (--count);
+      };
+      // At a nonzero write position the slice length never exceeds wp.
+      // The upper interpolation cell is the last input allpass address.
+      // Feedback taps lie beyond it and always retain their own mask.
+      if (wp != 0 && wp + ap_base + 1 <= mask) {
+        run(~0u);
+      } else {
+        run(mask);
       }
-      buf[(wp + kAp4Base) & mask] = D12::Compress(acc);
-      acc *= -kap;
-      acc += prev;
-      // del, modulated read
-      {
-        float offset = 3070.0f;
-        offset += 340.0f * lfo_value;
-        MAKE_INTEGRAL_FRACTIONAL(offset);
-        float a = D12::Decompress(buf[(wp + offset_integral + kDelBase) & mask]);
-        float b = D12::Decompress(
-            buf[(wp + offset_integral + kDelBase + 1) & mask]);
-        float x = a + (b - a) * offset_fractional;
-        prev = x;
-        acc += x * rt;
-      }
-      lp += klp * (acc - lp);
-      acc = lp;
-      // dapa
-      r = D12::Decompress(buf[(wp + kDapaBase + kDapaLen - 1) & mask]);
-      prev = r;
-      acc += r * -kap;
-      buf[(wp + kDapaBase) & mask] = D12::Compress(acc);
-      acc *= kap;
-      acc += prev;
-      // dapb
-      r = D12::Decompress(buf[(wp + kDapbBase + kDapbLen - 1) & mask]);
-      prev = r;
-      acc += r * kap;
-      buf[(wp + kDapbBase) & mask] = D12::Compress(acc);
-      acc *= -kap;
-      acc += prev;
-      // del write, wet
-      buf[(wp + kDelBase) & mask] = D12::Compress(acc);
-      acc *= 2.0f;
-      const float wet = acc;
-      *in_out += amount * (wet - *in_out);
-      ++in_out;
     }
     lp_decay_ = lp;
-    write_ptr_ = wp;
+    write_ptr_ = (wp + 1) & mask;
   }
   
  private:

@@ -135,17 +135,21 @@ class Voice {
       // equivalent to have an operator with a level above 99.
       level_headroom_[i] = float(127 - level);
 
-      // Pre-compute frequency ratios. Encode the base frequency
-      // (1Hz or the root note) as the sign of the ratio.
-      float sign = op.mode == 0 ? 1.0f : -1.0f;
-      ratios_[i] = sign * FrequencyRatio(op);
+      // A positive ratio follows pitch. On R3 a negative entry stores
+      // the fixed frequency, already normalized to the sample rate.
+      const float ratio = FrequencyRatio(op);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      ratios_[i] = op.mode == 0 ? ratio : -one_hz_ * ratio;
+#else
+      ratios_[i] = op.mode == 0 ? ratio : -ratio;
+#endif
 
       // These are invariant for a loaded patch and can be reused for every
       // render until the next SetPatch/Setup.
       operator_scaling_[i].amp_mod_sensitivity =
           AmpModSensitivity(op.amp_mod_sensitivity);
-      operator_scaling_[i].is_modulator =
-          algorithms_->is_modulator(patch_->algorithm, i);
+      operator_scaling_[i].brightness_mask =
+          algorithms_->is_modulator(patch_->algorithm, i) ? ~0u : 0u;
     }
     scaling_dirty_ = true;
     dirty_ = false;
@@ -178,7 +182,7 @@ class Voice {
   /* Only SixOp's own allocator supplies the disjoint scratch contract. */
   inline void RenderSixOp(const Parameters& parameters, float* temp, size_t size) {
     float* buffers[4] = { temp, temp + size, temp + 2 * size, temp + 2 * size };
-    Render(parameters, buffers, size, true);
+    RenderBlock<true>(parameters, buffers, size);
   }
 #endif
   inline void Render(
@@ -189,10 +193,27 @@ class Voice {
       , bool internal_disjoint = false
 #endif
       ) {
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+    if (internal_disjoint) {
+      RenderBlock<true>(parameters, buffers, size);
+      return;
+    }
+#endif
+    RenderBlock<false>(parameters, buffers, size);
+  }
+
+ private:
+  // Keep the allocator contract known when compiling the SixOp path.
+  // The general entry point still takes the caller's disjointness flag.
+  template<bool internal_six>
+  inline void RenderBlock(
+      const Parameters& parameters,
+      float* buffers[4],
+      size_t size) {
     // SixOpEngine (the only user) sets sustain only for an unpatched trigger,
     // which this firmware never produces (plaits_config.h).
     const bool sustain = false;
-    if (Setup()) {
+    if (__builtin_expect(dirty_, 0) && Setup()) {
       // This prevents a CPU overrun, since there is not enough CPU to perform
       // both a patch setup and a full render in the time alloted for
       // a render. As a drawback, this causes a 0.5ms blank before a new
@@ -261,21 +282,29 @@ class Voice {
       for (int i = 0; i < num_operators; ++i) {
         const Patch::Operator& op = patch_->op[i];
         operator_scaling_[i].rate = RateScaling(note_, op.rate_scaling);
-        operator_scaling_[i].keyboard =
-            KeyboardScaling(note_, op.keyboard_scaling);
-        operator_scaling_[i].velocity = normalized_velocity_ *
+        operator_scaling_[i].key_offset =
+            KeyboardScaling(note_, op.keyboard_scaling) + normalized_velocity_ *
             float(op.velocity_sensitivity);
       }
       scaling_dirty_ = false;
     }
 
+    // Only modulators receive brightness. Select the exact float bits
+    // with the mask prepared alongside the patch's other constants.
+    const float mod_brightness = (parameters.brightness - 0.5f) * 32.0f;
+    uint32_t brightness_bits;
+    __builtin_memcpy(&brightness_bits, &mod_brightness, sizeof brightness_bits);
     // Compute frequencies and amplitudes.
-    float f[num_operators];
-    float a[num_operators];
+    // Keep a fixed offset between each operator's two target pointers.
+    float targets[2 * num_operators];
+    float* const f = targets;
+    float* const a = f + num_operators;
     for (int i = 0; i < num_operators; ++i) {
-      const Patch::Operator& op = patch_->op[i];
-      
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      f[i] = ratios_[i] < 0.0f ? -ratios_[i] : f0 * ratios_[i];
+#else
       f[i] = ratios_[i] * (ratios_[i] < 0.0f ? -one_hz_ : f0);
+#endif
 
       const float rate_scaling = operator_scaling_[i].rate;
       float level = sustain
@@ -285,14 +314,13 @@ class Voice {
                 envelope_rate * rate_scaling,
                 ad_scale,
                 r_scale);
-      const float kb_scaling = operator_scaling_[i].keyboard;
-      const float velocity_scaling = operator_scaling_[i].velocity;
-      const float brightness = operator_scaling_[i].is_modulator
-          ? (parameters.brightness - 0.5f) * 32.0f
-          : 0.0f;
-      
+      const float key_offset = operator_scaling_[i].key_offset;
+      const uint32_t masked = brightness_bits & operator_scaling_[i].brightness_mask;
+      float brightness;
+      __builtin_memcpy(&brightness, &masked, sizeof brightness);
+
       level += 0.125f * std::min(
-          kb_scaling + velocity_scaling + brightness,
+          key_offset + brightness,
           level_headroom_[i]);
       
       level_[i] = level;
@@ -305,19 +333,26 @@ class Voice {
       // At zero depth, Pow2Fast<2>(-6.4f) has exponent -7.
       constexpr float fraction = 7.0f - 6.4f;
       constexpr float unmodulated = 1.0f - Pow2Fraction2(fraction) * (1.0f / 128.0f);
-      const float level_mod = sensitivity == 0.0f || parameters.amp_mod == 0.0f
+      const float level_mod = __builtin_expect(sensitivity == 0.0f, 1) ||
+          parameters.amp_mod == 0.0f
           ? unmodulated
           : 1.0f - Pow2Fast<2>(6.4f * (sensitivity * parameters.amp_mod - 1.0f));
       a[i] = Pow2Fast<2>(-14.0f + level * level_mod);
 #endif  // FAST_LINEAR_AMPLITUDE_MODULATION
     }
     
-    for (int i = 0; i < num_operators; ) {
-      const typename Algorithms<num_operators>::RenderCall& call = \
-          algorithms_->render_call(patch_->algorithm, i);
+    const int feedback = patch_->feedback;
+    const auto* calls = &algorithms_->render_call(patch_->algorithm, 0);
 #if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
-      if (internal_disjoint && num_operators == 6 && patch_->feedback == 0 &&
-          call.n == 1 && call.render_fn == &RenderOperators<1, 0, false> &&
+    // A compiled call always has a renderer. Use null to disable the
+    // shortcut, leaving just one identity test per dispatch.
+    const RenderFn try_zero_feedback = internal_six && num_operators == 6 &&
+        feedback == 0 && size == 24u ? &RenderOperators<1, 0, false> : nullptr;
+#endif
+    for (int i = 0; i < num_operators; ) {
+      const auto& call = calls[i];
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+      if (__builtin_expect(call.render_fn == try_zero_feedback, 0) &&
           TryRenderFeedbackZero(&operator_[i], &f[i], &a[i], feedback_state_,
                                 buffers[call.output_index], size)) {
         i += call.n;
@@ -329,7 +364,7 @@ class Voice {
           &f[i],
           &a[i],
           feedback_state_,
-          patch_->feedback,
+          feedback,
           buffers[call.input_index],
           buffers[call.output_index],
           size);
@@ -337,7 +372,6 @@ class Voice {
     }
   }
   
- private:
   const Algorithms<num_operators>* algorithms_;
   float sample_rate_;
   float one_hz_;
@@ -354,10 +388,9 @@ class Voice {
 
   struct OperatorScaling {
     float rate;
-    float keyboard;
-    float velocity;
+    float key_offset;
     float amp_mod_sensitivity;
-    bool is_modulator;
+    uint32_t brightness_mask;
   };
   OperatorScaling operator_scaling_[num_operators];
   bool scaling_dirty_;

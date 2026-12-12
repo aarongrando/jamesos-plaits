@@ -34,6 +34,7 @@
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
 
+#include "plaits/dsp/dsp.h"
 #include "plaits/dsp/oscillator/oscillator.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
 
@@ -74,6 +75,9 @@ class GrainletOscillator {
   }
   
   // Both synchronized formants use the same carrier and modulation ramps.
+  // The engine consumes the sum. Other callers may still request
+  // separate formants in the two output buffers.
+  template<bool sum = false>
   void RenderPair(
       GrainletOscillator& other,
       float carrier_frequency,
@@ -97,7 +101,7 @@ class GrainletOscillator {
           Near(other_target, other.formant_frequency_) &&
           Near(carrier_shape, carrier_shape_) &&
           Near(carrier_bleed, carrier_bleed_)) {
-        RenderPairSteady(other, out, aux, size);
+        RenderPairSteady<sum>(other, out, aux, size);
         other.carrier_phase_ = carrier_phase_;
         other.carrier_frequency_ = carrier_frequency_;
         other.carrier_shape_ = carrier_shape_;
@@ -118,47 +122,64 @@ class GrainletOscillator {
       float other_formant = other.formant_phase_;
       float next = next_sample_;
       float other_next = other.next_sample_;
-      while (size--) {
-        float sample = next;
-        float other_sample = other_next;
-        next = 0.0f;
-        other_next = 0.0f;
-        const float f0 = carrier_frequency_modulation.Next();
-        const float f1 = formant_frequency_modulation.Next();
-        const float f2 = other_frequency_modulation.Next();
-        phase += f0;
-        if (phase >= 1.0f) {
-          phase -= 1.0f;
-          const float t = phase / f0;
-          const float u = 1.0f - t;
-          const float before_carrier = Carrier(1.0f, shape_modulation.subsample(u));
-          const float before_bleed = bleed_modulation.subsample(u);
-          const float before = Grainlet(before_carrier, formant + u * f1, before_bleed);
-          const float other_before = Grainlet(before_carrier, other_formant + u * f2, before_bleed);
-          const float after = Grainlet(Carrier(0.0f, shape_modulation.subsample(1.0f)),
-                                      0.0f, bleed_modulation.subsample(1.0f));
-          const float step = after - before;
-          const float other_step = after - other_before;
-          const float blep = stmlib::ThisBlepSample(t);
-          const float next_blep = stmlib::NextBlepSample(t);
-          sample += step * blep;
-          other_sample += other_step * blep;
-          next += step * next_blep;
-          other_next += other_step * next_blep;
-          formant = t * f1;
-          other_formant = t * f2;
-        } else {
-          formant += f1;
-          if (formant >= 1.0f) formant -= 1.0f;
-          other_formant += f2;
-          if (other_formant >= 1.0f) other_formant -= 1.0f;
+      auto render = [&](bool may_reset) __attribute__((always_inline)) {
+        while (size--) {
+          float sample = next;
+          float other_sample = other_next;
+          next = 0.0f;
+          other_next = 0.0f;
+          const float f0 = carrier_frequency_modulation.Next();
+          const float f1 = formant_frequency_modulation.Next();
+          const float f2 = other_frequency_modulation.Next();
+          const float shape = shape_modulation.Next();
+          phase += f0;
+          if (__builtin_expect(may_reset && phase >= 1.0f, 0)) {
+            phase -= 1.0f;
+            const float t = phase / f0;
+            // Sample before advancing the bleed ramp. The target rounds
+            // the reset denominator separately from the next grainlet.
+            const float bleed = bleed_modulation.subsample(1.0f);
+            const float step = ResetStep(shape, bleed);
+            const float front = step * stmlib::ThisBlepSample(t);
+            const float tail = step * stmlib::NextBlepSample(t);
+            sample += front;
+            other_sample += front;
+            next += tail;
+            other_next += tail;
+            formant = t * f1;
+            other_formant = t * f2;
+          } else {
+            formant += f1;
+            if (__builtin_expect(formant >= 1.0f, 0)) formant -= 1.0f;
+            other_formant += f2;
+            if (__builtin_expect(other_formant >= 1.0f, 0)) other_formant -= 1.0f;
+          }
+          if (sum) {
+            *out++ = sample + other_sample;
+          } else {
+            *out++ = sample;
+            *aux++ = other_sample;
+          }
+          const float carrier = Carrier(phase, shape);
+          const float bleed = bleed_modulation.Next();
+          // Both formants are back in [0, 1). Keep the BLEP tails and
+          // advance every ramp even when the carrier is silent.
+          if (carrier != 0.0f && bleed == 0.0f) {
+            next += carrier * ReadFormant(formant);
+            other_next += carrier * ReadFormant(other_formant);
+          } else if (carrier != 0.0f) {
+            next += carrier * (ReadFormant(formant) + bleed) / (1.0f + bleed);
+            other_next += carrier * (ReadFormant(other_formant) + bleed) / (1.0f + bleed);
+          }
         }
-        const float carrier = Carrier(phase, shape_modulation.Next());
-        const float bleed = bleed_modulation.Next();
-        next += Grainlet(carrier, formant, bleed);
-        other_next += Grainlet(carrier, other_formant, bleed);
-        *out++ = sample;
-        *aux++ = other_sample;
+      };
+      // Bound the monotone pitch ramp by its larger endpoint. The 0.0001
+      // cycle margin covers rounding of the ramp and phase over 24 samples.
+      const float max_f0 = std::max(carrier_frequency_, carrier_target);
+      if (size <= kMaxBlockSize && phase + size * max_f0 < 0.9999f) {
+        render(false);
+      } else {
+        render(true);
       }
       carrier_phase_ = phase;
       formant_phase_ = formant;
@@ -174,6 +195,21 @@ class GrainletOscillator {
   }
 
  private:
+  static inline float ReadFormant(float phase) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Keep two table bases for R3 scaled-index loads. Both formants
+    // already wrap their phases before entering this interpolation.
+    const float cell = phase * kSineLUTSize;
+    MAKE_INTEGRAL_FRACTIONAL(cell);
+    const float a = lut_sine[cell_integral];
+    const float* second = lut_sine + 1;
+    __asm__("" : "+r"(second));
+    return a + (second[cell_integral] - a) * cell_fractional;
+#else
+    return SineNoWrap(phase);
+#endif
+  }
+
   static inline bool Near(float target, float state) {
     float d = target - state;
     if (d < 0.0f) d = -d;
@@ -183,6 +219,7 @@ class GrainletOscillator {
 
   // Block with steady controls: no ramps; the carrier shape curve and the
   // grainlet normalisation are set up once per block from the current state.
+  template<bool sum>
   void RenderPairSteady(
       GrainletOscillator& other, float* out, float* aux, size_t size) {
     const float f0 = carrier_frequency_;
@@ -207,67 +244,94 @@ class GrainletOscillator {
       const float t2 = 1.0f - t;
       k2 = 0.5f + t2 * t2 * t2 * 14.5f;
     }
+#if !defined(FM1_TOOLCHAIN_PI32V2_LLVM) || !FM1_TOOLCHAIN_PI32V2_LLVM
     const float inv_norm = 1.0f / (1.0f + bleed);
+#endif
 
     float phase = carrier_phase_;
     float formant = formant_phase_;
     float other_formant = other.formant_phase_;
     float next = next_sample_;
     float other_next = other.next_sample_;
-    while (size--) {
-      float sample = next;
-      float other_sample = other_next;
-      next = 0.0f;
-      other_next = 0.0f;
-      phase += f0;
-      if (phase >= 1.0f) {
-        phase -= 1.0f;
-        const float tt = phase / f0;
-        const float u = 1.0f - tt;
-        const float before_carrier = Carrier(1.0f, shape);
-        const float before = Grainlet(before_carrier, formant + u * f1, bleed);
-        const float other_before =
-            Grainlet(before_carrier, other_formant + u * f2, bleed);
-        const float after = Grainlet(Carrier(0.0f, shape), 0.0f, bleed);
-        const float step = after - before;
-        const float other_step = after - other_before;
-        const float blep = stmlib::ThisBlepSample(tt);
-        const float next_blep = stmlib::NextBlepSample(tt);
-        sample += step * blep;
-        other_sample += other_step * blep;
-        next += step * next_blep;
-        other_next += other_step * next_blep;
-        formant = tt * f1;
-        other_formant = tt * f2;
-      } else {
-        formant += f1;
-        if (formant >= 1.0f) formant -= 1.0f;
-        other_formant += f2;
-        if (other_formant >= 1.0f) other_formant -= 1.0f;
-      }
-      float p;
-      if (mode == 0) {
-        p = phase * k0;
-        if (p >= 1.0f) {
-          p = 1.0f;
-        }
-        p += 0.75f;
-      } else if (mode == 1) {
-        if (phase < bp) {
-          p = phase * k1a;
+    const auto render = [&](bool same) __attribute__((always_inline)) {
+      while (size--) {
+        float sample = next;
+        float other_sample = other_next;
+        next = 0.0f;
+        other_next = 0.0f;
+        phase += f0;
+        if (__builtin_expect(phase >= 1.0f, 0)) {
+          phase -= 1.0f;
+          const float tt = phase / f0;
+          const float step = ResetStep(shape, bleed);
+          const float front = step * stmlib::ThisBlepSample(tt);
+          const float tail = step * stmlib::NextBlepSample(tt);
+          sample += front;
+          other_sample += front;
+          next += tail;
+          other_next += tail;
+          formant = tt * f1;
+          if (!same) other_formant = tt * f2;
         } else {
-          p = 0.5f + (phase - bp) * k1b;
+          formant += f1;
+          if (__builtin_expect(formant >= 1.0f, 0)) formant -= 1.0f;
+          if (!same) {
+            other_formant += f2;
+            if (__builtin_expect(other_formant >= 1.0f, 0)) other_formant -= 1.0f;
+          }
         }
-        p += 0.75f;
-      } else {
-        p = 0.25f + phase * k2;
-        if (p >= 0.75f) p = 0.75f;
+        float p;
+        if (mode == 0) {
+          p = phase * k0;
+          if (p >= 1.0f) {
+            p = 1.0f;
+          }
+          p += 0.75f;
+        } else if (mode == 1) {
+          if (phase < bp) {
+            p = phase * k1a;
+          } else {
+            p = 0.5f + (phase - bp) * k1b;
+          }
+          p += 0.75f;
+        } else {
+          p = 0.25f + phase * k2;
+          if (p >= 0.75f) p = 0.75f;
+        }
+        const float carrier = (ReadWrappedSine<true>(p) + 1.0f) * 0.25f;
+        // At unison both formants often visit the very same table position.
+        // Keep their BLEP tails separate even when this sample is shared.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // R3 previously rounded the normalized carrier once for both
+        // formants. Keep that division in both specializations.
+        float gain = carrier / (1.0f + bleed);
+        __asm__("" : "+r"(gain));
+        const float value = gain * (ReadFormant(formant) + bleed);
+        next += value;
+        other_next += (same || formant == other_formant)
+            ? value : gain * (ReadFormant(other_formant) + bleed);
+#else
+        const float value = carrier * (ReadFormant(formant) + bleed) * inv_norm;
+        next += value;
+        other_next += (same || formant == other_formant)
+            ? value : carrier * (ReadFormant(other_formant) + bleed) * inv_norm;
+#endif
+        if (sum) {
+          *out++ = sample + other_sample;
+        } else {
+          *out++ = sample;
+          *aux++ = other_sample;
+        }
       }
-      const float carrier = (Sine(p) + 1.0f) * 0.25f;
-      next += carrier * (Sine(formant) + bleed) * inv_norm;
-      other_next += carrier * (Sine(other_formant) + bleed) * inv_norm;
-      *out++ = sample;
-      *aux++ = other_sample;
+    };
+    // Equal phase and increment keep both formants synchronized
+    // through wraps and resets. The two pending samples can still
+    // differ at block entry, so the loop adds them independently.
+    if (sum && formant == other_formant && f1 == f2) {
+      render(true);
+      other_formant = formant;
+    } else {
+      render(false);
     }
     carrier_phase_ = phase;
     formant_phase_ = formant;
@@ -276,6 +340,8 @@ class GrainletOscillator {
     other.next_sample_ = other_next;
   }
 
+  // The two clipped phases, 1.75 and 0.75, both land exactly on
+  // lut_sine[384] = -1. Their shifted and scaled carrier is zero.
   inline float Carrier(float phase, float shape) {
     shape *= 3.0f;
     MAKE_INTEGRAL_FRACTIONAL(shape);
@@ -284,7 +350,7 @@ class GrainletOscillator {
     if (shape_integral == 0) {
       phase = phase * (1.0f + t * t * t * 15.0f);
       if (phase >= 1.0f) {
-        phase = 1.0f;
+        return 0.0f;
       }
       phase += 0.75f;
     } else if (shape_integral == 1) {
@@ -298,13 +364,16 @@ class GrainletOscillator {
     } else {
       t = 1.0f - t;
       phase = 0.25f + phase * (0.5f + t * t * t * 14.5f);
-      if (phase >= 0.75f) phase = 0.75f;
+      if (phase >= 0.75f) return 0.0f;
     }
-    return (Sine(phase) + 1.0f) * 0.25f;
+    return (SineWrappedCell(phase) + 1.0f) * 0.25f;
   }
 
-  inline float Grainlet(float carrier, float formant_phase, float bleed) {
-    return carrier * (Sine(formant_phase) + bleed) / (1.0f + bleed);
+  // At the carrier wrap the grainlet ends at zero in all three modes.
+  // The first two also restart at zero. The third starts at the positive
+  // sine peak, while both formants restart at sin(0).
+  static inline float ResetStep(float shape, float bleed) {
+    return shape * 3.0f >= 2.0f ? 0.5f * bleed / (1.0f + bleed) : 0.0f;
   }
 
   // Oscillator state.

@@ -63,6 +63,25 @@ void SnareDrumEngine::Render(
   const fm1_drum_profile_scope_t main_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_MAIN, static_cast<uint32_t>(size));
 #endif
+  // A fixed trip count lets LLVM compose twelve LCG draws into one
+  // multiply and add. Keep the remaining draws for short kit chunks.
+  const auto skip_noise = [&]() {
+    if (size == 12) {
+      // Twelve KitRandomWord steps composed modulo 2^32.
+      local_random_state = local_random_state * 2941245873u + 3167820124u;
+      return;
+    }
+    size_t n = size;
+    while (n >= 12) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(full)
+#endif
+      for (int j = 0; j < 12; ++j) KitRandomWord(&local_random_state);
+      n -= 12;
+    }
+    while (n--) KitRandomWord(&local_random_state);
+  };
+
   // OUT is the analog snare and AUX the synthetic one. The snare the caller
   // does not read is not rendered. Each draws one random number per sample
   // from the shared sequence, so the skipped one's draws are still taken and
@@ -71,7 +90,7 @@ void SnareDrumEngine::Render(
   if (parameters.resume & ENGINE_SKIP_OUT) analog_snare_drum_.Init();
   if (parameters.resume & ENGINE_SKIP_AUX) synthetic_snare_drum_.Init();
   if (parameters.skip & ENGINE_SKIP_OUT) {
-    for (size_t i = 0; i < size; ++i) KitRandomWord(&local_random_state);
+    skip_noise();
   } else
   analog_snare_drum_.Render(
       sustain,
@@ -92,7 +111,7 @@ void SnareDrumEngine::Render(
 #endif
   
   if (parameters.skip & ENGINE_SKIP_AUX) {
-    for (size_t i = 0; i < size; ++i) KitRandomWord(&local_random_state);
+    skip_noise();
   } else
   synthetic_snare_drum_.Render(
       sustain,

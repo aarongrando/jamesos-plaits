@@ -14,17 +14,11 @@
     "about": "Units compiled at -Os instead of the DSP level (JamesOS selector FM1_PLAITS_COLD_TU_OS). Only the -O level changes. Do not add shared DSP code, the drum engines or anything placed in a RAM section. Bytes are linked O3 to Os savings, FM-1 and SMK-37 alike.",
     "sources": {
       "upstream/plaits/dsp/engine/fm_engine.cc": "",
-      "upstream/plaits/dsp/engine/string_engine.cc": "",
-      "upstream/plaits/dsp/engine2/chiptune_engine.cc": "",
       "upstream/plaits/dsp/engine2/six_op_engine.cc": "",
       "upstream/plaits/resources.cc": "boot-only wave inflate: -682 B",
       "upstream/plaits/dsp/engine/chord_engine.cc": "-86 B",
-      "upstream/plaits/dsp/engine/particle_engine.cc": "-246 B",
-      "upstream/plaits/dsp/engine/swarm_engine.cc": "-206 B",
       "upstream/plaits/dsp/engine/wavetable_engine.cc": "-228 B",
-      "upstream/plaits/dsp/engine2/string_machine_engine.cc": "-246 B",
-      "upstream/plaits/dsp/engine2/wave_terrain_engine.cc": "-38 B",
-      "upstream/plaits/dsp/speech/sam_speech_synth.cc": "-98 B"
+      "upstream/plaits/dsp/engine2/string_machine_engine.cc": "-246 B"
     }
   },
   "poly_size_os": {

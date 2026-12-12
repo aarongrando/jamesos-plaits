@@ -34,4 +34,8 @@
 #define FM1_SIX_OP_SINE_SLOPE_TABLE 1   /* six-operator FM: sine with a slope table */
 #endif
 
+#ifndef FM1_PLAITS_SCALE_SINE_SLOPES
+#define FM1_PLAITS_SCALE_SINE_SLOPES 1   /* FM: fold phase normalization into sine slopes */
+#endif
+
 #endif

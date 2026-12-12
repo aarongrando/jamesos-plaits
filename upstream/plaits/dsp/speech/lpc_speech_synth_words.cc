@@ -31,7 +31,7 @@
 namespace plaits {
 
 /* extern */
-const uint8_t bank_0[] = {
+constexpr uint8_t bank_0[] = {
   // red
   0x30, 0x4a, 0x57, 0xd8, 0x23, 0x2c, 0xc9, 0xa9,
   0x62, 0xa1, 0x88, 0xb2, 0x36, 0xa7, 0xca, 0x95,
@@ -199,7 +199,7 @@ const uint8_t bank_0[] = {
 };
 
 /* extern */
-const uint8_t bank_1[] = {
+constexpr uint8_t bank_1[] = {
   // zero
   0x69, 0xfc, 0x59, 0xdd, 0x51, 0xd5, 0xd7, 0xa1,
   0x8f, 0x0a, 0x78, 0xc0, 0x52, 0x01, 0x0f, 0x50,
@@ -333,7 +333,7 @@ const uint8_t bank_1[] = {
 };
 
 /* extern */
-const uint8_t bank_2[] = {
+constexpr uint8_t bank_2[] = {
   // a
   0xa5, 0x2f, 0x96, 0xad, 0x7b, 0x6a, 0x9f, 0x6a,
   0xe4, 0x20, 0x8d, 0x9c, 0x73, 0xf3, 0x9b, 0xdd,
@@ -570,7 +570,7 @@ const uint8_t bank_2[] = {
 };
 
 /* extern */
-const uint8_t bank_3[] = {
+constexpr uint8_t bank_3[] = {
   // alpha
   0x63, 0xac, 0x21, 0xb4, 0x3c, 0x16, 0xaf, 0xb2,
   0x84, 0xd2, 0x0a, 0x5f, 0xb3, 0xf2, 0xe2, 0xda,
@@ -927,7 +927,7 @@ const uint8_t bank_3[] = {
 };
 
 /* extern */
-const uint8_t bank_4[] = {
+constexpr uint8_t bank_4[] = {
   // analog
   0xa7, 0xa8, 0x51, 0xc3, 0x3b, 0xa4, 0x9c, 0xbc,
   0x66, 0x73, 0x8f, 0xb2, 0x73, 0xf2, 0x1a, 0x35,
@@ -1561,13 +1561,66 @@ const uint8_t bank_4[] = {
   0xe0, 0xff
 };
 
-/* extern */
+namespace {
+
+// TI words start on byte boundaries. Walk their headers at compile time,
+// recording offsets for both the compressed bytes and the decoded frames.
+template<size_t N>
+constexpr size_t IndexBank(const uint8_t (&data)[N], LPCSpeechSynthWord* index) {
+  static_assert(N <= 65535, "LPC bank byte offset");
+  size_t count = 0;
+  uint16_t frames = 0;
+  const uint8_t* p = data;
+  while (p != data + N) {
+    if (index) index[count] = {static_cast<uint16_t>(p - data), frames};
+    ++count;
+    BitStream stream(p);
+    while (true) {
+      const uint32_t energy = stream.GetSerialBits<4>();
+      if (energy == 15) break;
+      if (++frames > kLPCSpeechSynthMaxFrames) return kLPCSpeechSynthMaxWords + 1;
+      if (!energy) continue;
+      const uint32_t header = stream.GetSerialBits<7>();
+      if (header & 1) continue;
+      stream.GetSerialBits<18>();
+      if (header >> 1) stream.GetSerialBits<21>();
+    }
+    p = stream.ptr();
+  }
+  if (index) index[count] = {static_cast<uint16_t>(N), frames};
+  return count;
+}
+
+template<size_t Count>
+struct WordIndex {
+  static_assert(Count <= kLPCSpeechSynthMaxWords, "LPC word or frame limit");
+  LPCSpeechSynthWord entries[Count + 1];
+
+  template<size_t N>
+  constexpr explicit WordIndex(const uint8_t (&data)[N]) : entries{} {
+    IndexBank(data, entries);
+  }
+
+  template<size_t N>
+  constexpr LPCSpeechSynthWordBankData Bank(const uint8_t (&data)[N]) const {
+    return {data, N, entries, Count};
+  }
+};
+
+constexpr WordIndex<IndexBank(bank_0, nullptr)> index_0(bank_0);
+constexpr WordIndex<IndexBank(bank_1, nullptr)> index_1(bank_1);
+constexpr WordIndex<IndexBank(bank_2, nullptr)> index_2(bank_2);
+constexpr WordIndex<IndexBank(bank_3, nullptr)> index_3(bank_3);
+constexpr WordIndex<IndexBank(bank_4, nullptr)> index_4(bank_4);
+
+}  // namespace
+
 const LPCSpeechSynthWordBankData word_banks_[] = {
-  { bank_0, 1233 },
-  { bank_1, 900 },
-  { bank_2, 1552 },
-  { bank_3, 2524 },
-  { bank_4, 4802 },
+  index_0.Bank(bank_0),
+  index_1.Bank(bank_1),
+  index_2.Bank(bank_2),
+  index_3.Bank(bank_3),
+  index_4.Bank(bank_4),
 };
 
 }  // namespace plaits

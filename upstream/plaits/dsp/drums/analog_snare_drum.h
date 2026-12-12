@@ -137,10 +137,16 @@ class AnalogSnareDrum {
 #else
 #error "Snare noise decay has no rate calibration for this source rate"
 #endif
-    const float exciter_leak = snappy * (2.0f - snappy) * 0.1f;
+    float exciter_leak;
+    {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#endif
+      exciter_leak = snappy * (2.0f - snappy) * 0.1f;
+    }
     
     snappy = snappy * 1.1f - 0.05f;
-    CONSTRAIN(snappy, 0.0f, 1.0f);
+    snappy = FiniteClamp(snappy, 0.0f, 1.0f);
     
     if (trigger) {
       pulse_remaining_samples_ = kTriggerPulseDuration;
@@ -158,18 +164,18 @@ class AnalogSnareDrum {
     float f[kNumModes];
     float gain[kNumModes];
     
-    // Each private filter keeps its coefficients between calls.  A matching
-    // pair makes every individual coefficient-cache lookup a hit as well.
+    // These private filters all use the same block key. Check it once
+    // and bypass the individual caches when refreshing coefficients.
     uint32_t f0_bits;
     __builtin_memcpy(&f0_bits, &f0, sizeof(f0_bits));
     const bool filters_changed = !filter_key_valid_ ||
         filter_f0_bits_ != f0_bits || !same_decay;
     for (int i = 0; i < kNumModes; ++i) {
       if (sustain || filters_changed) {
-        f[i] = std::min(f0 * kModeFrequencies[i], 0.499f);
+        f[i] = FiniteMin(f0 * kModeFrequencies[i], 0.499f);
       }
       if (filters_changed) {
-        resonator_[i].set_f_q<stmlib::FREQUENCY_FAST>(
+        resonator_[i].set_f_q_uncached<stmlib::FREQUENCY_FAST>(
             f[i],
             1.0f + f[i] * (i == 0 ? q : q * 0.25f));
       }
@@ -195,7 +201,7 @@ class AnalogSnareDrum {
     if (filters_changed) {
       float f_noise = f0 * 16.0f;
       CONSTRAIN(f_noise, 0.0f, 0.499f);
-      noise_filter_.set_f_q<stmlib::FREQUENCY_FAST>(
+      noise_filter_.set_f_q_uncached<stmlib::FREQUENCY_FAST>(
           f_noise, 1.0f + f_noise * 1.5f);
       filter_f0_bits_ = f0_bits;
       filter_key_valid_ = true;
@@ -207,7 +213,7 @@ class AnalogSnareDrum {
         accent * decay,
         size);
     
-    while (size--) {
+    const auto next_pulse = [&]() {
       // Q45 / Q46
       float pulse = 0.0f;
       if (pulse_remaining_samples_) {
@@ -218,9 +224,7 @@ class AnalogSnareDrum {
         pulse_ *= 1.0f - 1.0f / kPulseDecayTime;
         pulse = pulse_;
       }
-      
-      float sustain_gain_value = sustain_gain.Next();
-      
+
       // R189 / C57 / R190 + C58 / C59 / R197 / R196 / IC14
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
       ONE_POLE(pulse_lp_, pulse, 0.85199170f);
@@ -234,7 +238,82 @@ class AnalogSnareDrum {
 #else
 #error "Snare pulse low-pass has no rate calibration for this source rate"
 #endif
+      return pulse;
+    };
+    const auto next_noise = [&](float& envelope, float sustain_gain_value) {
+      // C56 / R194 / Q48 / C54 / R188 / D54
+      float noise = 2.0f * KitRandomFloat<local_random>(local_random_state) - 1.0f;
+      if (noise < 0.0f) noise = 0.0f;
+      envelope *= noise_envelope_decay;
+      noise *= (sustain ? sustain_gain_value : envelope) * snappy * 2.0f;
+      return noise;
+    };
+    const auto mix = [&](float shell, float sustain_gain_value) {
+      shell = stmlib::SoftClip(shell);
+      float noise = next_noise(noise_envelope_, sustain_gain_value);
+      // C66 / R201 / C67 / R202 / R203 / Q49
+      noise = noise_filter_.Process<stmlib::FILTER_MODE_BAND_PASS>(noise);
       
+      // IC13
+      *out++ = noise + shell * (1.0f - snappy);
+    };
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Process one resonator at a time. The four upper modes share a
+    // pulse train. Accumulate in the original mode order before clipping.
+    if (!sustain) {
+      while (size) {
+        const size_t n = std::min(size, size_t(kMaxBlockSize));
+        float excitation[kMaxBlockSize];
+        // With no pulse pending, equal pulse and low-pass states stay
+        // equal once the pulse decay itself has reached a fixed point.
+        // If the larger 0.026 drive rounds to zero, so does 0.006.
+        // All five modes still ring, even when their gain is zero.
+        const bool settled = !pulse_remaining_samples_ && pulse_ == pulse_lp_ &&
+            pulse_ * (1.0f - 1.0f / kPulseDecayTime) == pulse_ &&
+            0.026f * pulse_ == 0.0f;
+        stmlib::Svf::BandPass fundamental(resonator_[0]);
+        if (settled) {
+          for (size_t j = 0; j < n; ++j) {
+            sustain_gain.Next();
+            out[j] = gain[0] * fundamental.Next(0.0f);
+          }
+        } else {
+          for (size_t j = 0; j < n; ++j) {
+            const float pulse = next_pulse();
+            sustain_gain.Next();
+            const float x = (pulse - pulse_lp_) + 0.006f * pulse;
+            out[j] = gain[0] * (fundamental.Next(x) + x * exciter_leak);
+            excitation[j] = 0.026f * pulse;
+          }
+        }
+        fundamental.Save(resonator_[0]);
+        for (int i = 1; i < kNumModes; ++i) {
+          resonator_[i].AccumulateBandPass(
+              settled ? nullptr : excitation, out, n, gain[i], exciter_leak);
+        }
+        stmlib::Svf::BandPass noise(noise_filter_);
+        float env = noise_envelope_;
+        for (size_t j = 0; j < n; ++j) {
+          // Both rails have the same threshold. Keep the in-range
+          // path straight through the original soft-limit curve.
+          const float value = *out;
+          const float shell = __builtin_expect(__builtin_fabsf(value) > 3.0f, 0)
+              ? __builtin_copysignf(1.0f, value)
+              : stmlib::SoftLimit(value);
+          const float x = next_noise(env, 0.0f);
+          *out++ = noise.Next(x) + shell * (1.0f - snappy);
+        }
+        noise.Save(noise_filter_);
+        noise_envelope_ = env;
+        size -= n;
+      }
+      return;
+    }
+#endif
+    while (size--) {
+      const float pulse = next_pulse();
+      const float sustain_gain_value = sustain_gain.Next();
       float shell = 0.0f;
       for (int i = 0; i < kNumModes; ++i) {
         float excitation = i == 0
@@ -245,19 +324,7 @@ class AnalogSnareDrum {
             : resonator_[i].Process<stmlib::FILTER_MODE_BAND_PASS>(
                   excitation) + excitation * exciter_leak);
       }
-      shell = stmlib::SoftClip(shell);
-      
-      // C56 / R194 / Q48 / C54 / R188 / D54
-      float noise = 2.0f * KitRandomFloat<local_random>(local_random_state) - 1.0f;
-      if (noise < 0.0f) noise = 0.0f;
-      noise_envelope_ *= noise_envelope_decay;
-      noise *= (sustain ? sustain_gain_value : noise_envelope_) * snappy * 2.0f;
-
-      // C66 / R201 / C67 / R202 / R203 / Q49
-      noise = noise_filter_.Process<stmlib::FILTER_MODE_BAND_PASS>(noise);
-      
-      // IC13
-      *out++ = noise + shell * (1.0f - snappy);
+      mix(shell, sustain_gain_value);
     }
   }
 

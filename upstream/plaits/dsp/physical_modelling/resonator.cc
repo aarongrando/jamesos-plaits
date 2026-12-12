@@ -126,35 +126,34 @@ void Resonator::Process(
   const float requested_structure = structure;
   const float requested_brightness = brightness;
   const float requested_damping = damping;
-  const uint32_t key[6] = {
+  const uint32_t key[4] = {
       FloatBits(requested_f0),
       FloatBits(requested_structure),
       FloatBits(requested_brightness),
       FloatBits(requested_damping),
-      static_cast<uint32_t>(resolution_),
-      static_cast<uint32_t>(kSampleRateHz),
   };
 
   bool bounded_hit = false;
-  if (coefficient_cache_valid_ &&
-      static_cast<uint32_t>(resolution_) == key[4] &&
-      coefficient_cache_rate_hz_ == key[5]) {
+  // Resolution is fixed by Init, which clears coefficient_cache_valid_.
+  // The sample rate is a compile-time constant.
+  if (coefficient_cache_valid_) {
     const float source_f0 = coefficient_source_[0];
     const float frequency_tolerance = 0.0001f;
-    const bool f0_near = FloatBits(requested_f0) == FloatBits(source_f0);
-    const bool raw_parameters_exact =
-        FloatBits(requested_f0) == FloatBits(source_f0) &&
-        FloatBits(requested_structure) == FloatBits(coefficient_source_[1]) &&
-        FloatBits(requested_brightness) == FloatBits(coefficient_source_[2]) &&
-        FloatBits(requested_damping) == FloatBits(coefficient_source_[3]);
+    const bool f0_exact = key[0] == FloatBits(source_f0);
+    const bool other_parameters_exact =
+        f0_exact &&
+        key[2] == FloatBits(coefficient_source_[2]) &&
+        key[3] == FloatBits(coefficient_source_[3]);
+    const bool structure_verified =
+        key[1] == FloatBits(coefficient_source_[1]) ||
+        key[1] == verified_structure_;
     const bool raw_parameters_near =
-        f0_near &&
+        f0_exact &&
         __builtin_fabsf(requested_structure - coefficient_source_[1]) <= 0.01f &&
         __builtin_fabsf(requested_brightness - coefficient_source_[2]) <= 0.01f &&
         __builtin_fabsf(requested_damping - coefficient_source_[3]) <= 0.01f;
-    if (raw_parameters_exact) {
-      // Exact raw inputs imply the entire derived coefficient vector matches;
-      // skip reconstructing and checking every mode on the common steady path.
+    if (other_parameters_exact && structure_verified) {
+      // This exact request has already passed the full mode comparison.
       bounded_hit = true;
     } else if (raw_parameters_near) {
       float stiffness = Interpolate(lut_stiffness, requested_structure, 64.0f);
@@ -168,56 +167,97 @@ void Resonator::Process(
       candidate_brightness *= 1.0f - requested_damping * 0.3f;
       const float q_loss = candidate_brightness *
           (2.0f - candidate_brightness) * 0.85f + 0.15f;
+      const float stiffness_decay = stiffness < 0.0f ? 0.93f : 0.98f;
       bounded_hit = true;
       for (int i = 0; i < resolution_; ++i) {
         float mode_frequency = harmonic * stretch_factor;
         if (mode_frequency >= 0.499f) {
           mode_frequency = 0.499f;
         }
-        const float mode_attenuation = 1.0f - mode_frequency * 2.0f;
-        const float mode_gain = mode_amplitude_[i] * mode_attenuation;
         const float mode_q = 1.0f + mode_frequency * q;
         const float cached_f = coefficient_mode_f_[i];
         const float cached_q = coefficient_mode_q_[i];
-        const float cached_gain = coefficient_cache_[i].gain;
         const float f_scale = max(__builtin_fabsf(cached_f), 1.0e-8f);
         const float q_scale = max(__builtin_fabsf(cached_q), 1.0f);
-        const float gain_scale = max(__builtin_fabsf(cached_gain), 1.0e-4f);
         if (__builtin_fabsf(mode_frequency - cached_f) >
                 f_scale * frequency_tolerance ||
-            __builtin_fabsf(mode_q - cached_q) > q_scale * 0.0005f ||
-            __builtin_fabsf(mode_gain - cached_gain) > gain_scale * 0.0005f) {
+            __builtin_fabsf(mode_q - cached_q) > q_scale * 0.0005f) {
           bounded_hit = false;
           break;
         }
-        stretch_factor += stiffness;
-        if (stiffness < 0.0f) {
-          stiffness *= 0.93f;
-        } else {
-          stiffness *= 0.98f;
+        // At 0 <= f <= 0.4, passing the frequency test bounds the change
+        // in (1 - 2*f) by 0.00008 against an attenuation of at least 0.2.
+        // Its relative change is at most 0.0004 before rounding, safely
+        // below the 0.0005 gain tolerance. The amplitude is fixed by Init.
+        // Negative frequencies take the full check via the sign bit.
+        if (FloatBits(cached_f) > FloatBits(0.4f)) {
+          const float cached_gain = coefficient_cache_[i].gain;
+          const float mode_gain =
+              mode_amplitude_[i] * (1.0f - mode_frequency * 2.0f);
+          const float gain_scale = max(__builtin_fabsf(cached_gain), 1.0e-4f);
+          if (__builtin_fabsf(mode_gain - cached_gain) > gain_scale * 0.0005f) {
+            bounded_hit = false;
+            break;
+          }
         }
+        stretch_factor += stiffness;
+        stiffness *= stiffness_decay;
         harmonic += compensated_f0;
         q *= q_loss;
       }
+      if (bounded_hit && other_parameters_exact) verified_structure_ = key[1];
     }
   }
-  if (bounded_hit) {
-    // Check the excitation once for all mode batches. If output can overwrite
-    // input, later batches must still read the values produced by earlier ones.
-    const uintptr_t src = reinterpret_cast<uintptr_t>(process_input);
-    const uintptr_t dst = reinterpret_cast<uintptr_t>(out);
-    const bool disjoint = (src < dst ? dst - src : src - dst) >= size * sizeof(float);
-    uint32_t bits = 0;
-    if (disjoint) {
-      for (size_t j = 0; j < size; ++j) bits |= FloatBits(process_input[j]);
+  // Check the excitation once for all mode batches. If output can overwrite
+  // input, later batches must still read the values produced by earlier ones.
+  const uintptr_t src = reinterpret_cast<uintptr_t>(process_input);
+  const uintptr_t dst = reinterpret_cast<uintptr_t>(out);
+  const bool disjoint = (src < dst ? dst - src : src - dst) >= size * sizeof(float);
+  uint32_t bits = 0;
+  if (disjoint) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(8)
+#endif
+    for (size_t j = 0; j < size; ++j) bits |= FloatBits(process_input[j]);
+  }
+  const bool zero_block = disjoint && bits == 0;
+
+  // Reuse the alias-copy space for the common two-sample difference.
+  // Partial overlap in a previous block can leave histories out of sync.
+  const float* drive = nullptr;
+#if FM1_MODAL_DF_KERNEL_RAM
+  if (disjoint && process_input != input_copy && size >= 2 &&
+      size <= kMaxBlockSize && !(size & 1)) {
+    const float x1 = mode_filters_[0].input_x1_;
+    const float x2 = mode_filters_[0].input_x2_;
+    if (!zero_block || x1 != 0.0f || x2 != 0.0f) {
+      int batch = 1;
+      for (; batch < resolution_ / kModeBatchSize; ++batch) {
+        if (FloatBits(x1) != FloatBits(mode_filters_[batch].input_x1_) ||
+            FloatBits(x2) != FloatBits(mode_filters_[batch].input_x2_)) break;
+      }
+      if (batch >= resolution_ / kModeBatchSize) {
+        // Even blocks let both delay taps advance together.
+        float prev2 = x2, prev1 = x1;
+        for (size_t i = 0; i < size; i += 2) {
+          const float a = process_input[i];
+          const float b = process_input[i + 1];
+          input_copy[i] = a - prev2;
+          input_copy[i + 1] = b - prev1;
+          prev2 = a;
+          prev1 = b;
+        }
+        drive = input_copy;
+      }
     }
-    const bool zero_block = disjoint && bits == 0;
+  }
+#endif
+  if (bounded_hit) {
     for (int batch = 0; batch < resolution_ / kModeBatchSize; ++batch) {
       const int offset = batch * kModeBatchSize;
       mode_filters_[batch].ProcessCached<FILTER_MODE_BAND_PASS, true>(
-          &coefficient_cache_[offset], process_input, out, size
-          , zero_block
-          );
+          &coefficient_cache_[offset], process_input, out, size,
+          zero_block, drive);
     }
     return;
   }
@@ -234,52 +274,40 @@ void Resonator::Process(
   brightness *= 1.0f - damping * 0.3f;
   float q_loss = brightness * (2.0f - brightness) * 0.85f + 0.15f;
   
-  float mode_q[kModeBatchSize];
-  float mode_f[kModeBatchSize];
+  // A positive multiplier preserves the stiffness sign. Batch four
+  // consecutive modes while keeping the harmonic and Q steps in order.
   float mode_a[kModeBatchSize];
-  int batch_counter = 0;
-  
-  ResonatorSvf<kModeBatchSize>* batch_processor = &mode_filters_[0];
-  
-  
-  for (int i = 0; i < resolution_; ++i) {
-    float mode_frequency = harmonic * stretch_factor;
-    if (mode_frequency >= 0.499f) {
-      mode_frequency = 0.499f;
-    }
-    const float mode_attenuation = 1.0f - mode_frequency * 2.0f;
-
-    
-    mode_f[batch_counter] = mode_frequency;
-    mode_q[batch_counter] = 1.0f + mode_frequency * q;
-    mode_a[batch_counter] = mode_amplitude_[i] * mode_attenuation;
-    coefficient_mode_f_[i] = mode_frequency;
-    coefficient_mode_q_[i] = mode_q[batch_counter];
-    ++batch_counter;
-    
-    if (batch_counter == kModeBatchSize) {
-      batch_counter = 0;
-      const int offset = (i + 1) - kModeBatchSize;
-      batch_processor->ProcessAndCache<FILTER_MODE_BAND_PASS, true>(
-          mode_f, mode_q, mode_a, process_input, out, size,
-          &coefficient_cache_[offset]);
-      ++batch_processor;
-    }
-    
+  const float stiffness_decay = stiffness < 0.0f ? 0.93f : 0.98f;
+  auto advance_mode = [&](int i, int j) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#endif
+    const float frequency = FiniteMin(harmonic * stretch_factor, 0.499f);
+    coefficient_mode_f_[i] = frequency;
+    coefficient_mode_q_[i] = 1.0f + frequency * q;
+    mode_a[j] = mode_amplitude_[i] * (1.0f - frequency * 2.0f);
     stretch_factor += stiffness;
-    if (stiffness < 0.0f) {
-      // Make sure that the partials do not fold back into negative frequencies.
-      stiffness *= 0.93f;
-    } else {
-      // This helps adding a few extra partials in the highest frequencies.
-      stiffness *= 0.98f;
-    }
+    stiffness *= stiffness_decay;
     harmonic += f0;
     q *= q_loss;
+  };
+  int offset = 0;
+  for (int batch = 0; batch < resolution_ / kModeBatchSize; ++batch) {
+    for (int j = 0; j < kModeBatchSize; ++j) {
+      advance_mode(offset + j, j);
+    }
+    mode_filters_[batch].ProcessAndCache<FILTER_MODE_BAND_PASS, true>(
+        &coefficient_mode_f_[offset], &coefficient_mode_q_[offset],
+        mode_a, process_input, out, size, &coefficient_cache_[offset],
+        zero_block, drive);
+    offset += kModeBatchSize;
+  }
+  // An incomplete batch contributes to the cache checks only.
+  for (int i = offset; i < resolution_; ++i) {
+    advance_mode(i, i - offset);
   }
 
-
-  coefficient_cache_rate_hz_ = key[5];
+  verified_structure_ = key[1];
   coefficient_source_[0] = requested_f0;
   coefficient_source_[1] = requested_structure;
   coefficient_source_[2] = requested_brightness;

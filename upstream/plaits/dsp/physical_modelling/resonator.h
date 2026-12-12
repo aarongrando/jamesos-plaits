@@ -245,6 +245,9 @@ class ResonatorSvf {
         cached_g, cached_r_plus_g, cached_h, cached_gain
         );
   }
+
+  // The resonator owns a packed coefficient cache. Feed it directly to
+  // the paired path so no intermediate arrays travel through the hot loop.
   template<stmlib::FilterMode mode, bool add>
   void ProcessAndCache(
       const float* f,
@@ -253,16 +256,50 @@ class ResonatorSvf {
       const float* in,
       float* out,
       size_t size,
-      ModalCachedCoefficients* cached
-      ) {
+      ModalCachedCoefficients* cached, bool zero_block = false) {
+    ProcessAndCache<mode, add>(
+        f, q, gain, in, out, size, cached, zero_block, nullptr);
+  }
+
+  template<stmlib::FilterMode mode, bool add>
+  void ProcessCached(
+      const ModalCachedCoefficients* cached,
+      const float* in,
+      float* out,
+      size_t size, bool zero_block = false) {
+    ProcessCached<mode, add>(
+        cached, in, out, size, zero_block, nullptr);
+  }
+
+ private:
+  friend class Resonator;
+
+  // Only Resonator supplies a shared drive. It is disjoint from the
+  // output and spans an even number of samples.
+  template<stmlib::FilterMode mode, bool add>
+  __attribute__((always_inline)) inline void ProcessAndCache(
+      const float* f,
+      const float* q,
+      const float* gain,
+      const float* in,
+      float* out,
+      size_t size,
+      ModalCachedCoefficients* cached, bool zero_block,
+      const float* drive) {
+    if (__builtin_expect(
+            mode == stmlib::FILTER_MODE_BAND_PASS && in != out &&
+            batch_size == kModeBatchSize && size <= kMaxBlockSize, 1)) {
+      ProcessHybridDirectFormPaired<mode, add, true>(
+          f, q, gain, in, out, size, nullptr, cached, zero_block, drive);
+      return;
+    }
     float cached_g[batch_size];
     float cached_r_plus_g[batch_size];
     float cached_h[batch_size];
     float cached_gain[batch_size];
     ProcessInternal<mode, add, true, false>(
         f, q, gain, in, out, size,
-        cached_g, cached_r_plus_g, cached_h, cached_gain
-        );
+        cached_g, cached_r_plus_g, cached_h, cached_gain, zero_block);
     for (int i = 0; i < batch_size; ++i) {
       cached[i].g = cached_g[i];
       cached[i].r_plus_g = cached_r_plus_g[i];
@@ -272,14 +309,23 @@ class ResonatorSvf {
   }
 
   template<stmlib::FilterMode mode, bool add>
-  void ProcessCached(
+  __attribute__((always_inline)) inline void ProcessCached(
       const ModalCachedCoefficients* cached,
       const float* in,
       float* out,
-      size_t size
-      , bool zero_block = false) {
+      size_t size, bool zero_block,
+      const float* drive) {
     if (batch_size == kModeBatchSize && size <= kMaxBlockSize &&
-        TryProcessCachedDirectForm<mode, add>(cached, in, out, size, zero_block)) return;
+        TryProcessCachedDirectForm<mode, add>(
+            cached, in, out, size, zero_block, drive)) return;
+    if (__builtin_expect(
+            mode == stmlib::FILTER_MODE_BAND_PASS && in != out &&
+            batch_size == kModeBatchSize && size <= kMaxBlockSize, 1)) {
+      ProcessHybridDirectFormPaired<mode, add, true>(
+          nullptr, nullptr, nullptr, in, out, size, cached, nullptr,
+          zero_block, drive);
+      return;
+    }
     float cached_g[batch_size];
     float cached_r_plus_g[batch_size];
     float cached_h[batch_size];
@@ -292,19 +338,19 @@ class ResonatorSvf {
     }
     ProcessInternal<mode, add, false, true>(
         NULL, NULL, NULL, in, out, size,
-        cached_g, cached_r_plus_g, cached_h, cached_gain
-        );
+        cached_g, cached_r_plus_g, cached_h, cached_gain, zero_block);
   }
 
- private:
   struct DirectStateTransform {
     float m0;
     float m1;
     float n0;
     float n1;
-    float alpha;
     float beta;
     float determinant_inverse;
+
+    // The input coefficient is exactly the negative of the state term.
+    float alpha() const { return -m1; }
   };
 
 
@@ -312,30 +358,30 @@ class ResonatorSvf {
       float g,
       float r_plus_g,
       float h,
-      DirectStateTransform* transform) const {
+      DirectStateTransform* transform, bool bounded = false) const {
     // Closed-form backward observability map of the same TPT bandpass.
     // This only changes transform construction; the TPT fallback remains.
     const float r = r_plus_g - g;
     const float gg = g * g;
     const float rg = r * g;
     const float e = 1.0f - rg + gg;
-    if (!__builtin_isfinite(e) || !__builtin_isfinite(g) ||
-        g <= 0.0f || __builtin_fabsf(e * h) < 1.0e-12f)
+    if (__builtin_expect(!bounded, 0) &&
+        (!__builtin_isfinite(e) || !__builtin_isfinite(g) ||
+         g <= 0.0f || __builtin_fabsf(e * h) < 1.0e-12f))
       return false;
     const float inv_e = 1.0f / e;
     const float inv_e2 = inv_e * inv_e;
     const float determinant = 2.0f * g * inv_e2;
-    if (!__builtin_isfinite(determinant) ||
-        __builtin_fabsf(determinant) < 1.0e-7f)
+    if (__builtin_expect(!bounded, 0) && (!__builtin_isfinite(determinant) ||
+        __builtin_fabsf(determinant) < 1.0e-7f))
       return false;
     transform->m0 = inv_e;
     transform->m1 = g * inv_e;
     transform->n0 = (1.0f + rg - 3.0f * gg) * inv_e2;
     transform->n1 = g * (3.0f - rg - gg) * inv_e2;
-    transform->alpha = -g * inv_e;
     transform->beta = -2.0f * g * (1.0f - gg) * inv_e2;
     transform->determinant_inverse = 1.0f / determinant;
-    return __builtin_isfinite(transform->determinant_inverse);
+    return bounded || __builtin_isfinite(transform->determinant_inverse);
   }
 
   void TptStateToDirectState(
@@ -346,12 +392,16 @@ class ResonatorSvf {
       float input_x2,
       float* output_y1,
       float* output_y2) const {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#endif
     *output_y1 = transform.m0 * state_1 + transform.m1 * state_2 +
-        transform.alpha * input_x1;
+        transform.alpha() * input_x1;
     *output_y2 = transform.n0 * state_1 + transform.n1 * state_2 +
-        transform.beta * input_x1 + transform.alpha * input_x2;
+        transform.beta * input_x1 + transform.alpha() * input_x2;
   }
 
+  template<bool zero_history = false>
   void DirectStateToTptState(
       const DirectStateTransform& transform,
       float output_y1,
@@ -360,9 +410,19 @@ class ResonatorSvf {
       float input_x2,
       float* state_1,
       float* state_2) const {
-    const float z1 = output_y1 - transform.alpha * input_x1;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+    // With zero delayed inputs the only possible difference in z1 or
+    // z2 is a signed zero. Recovery flushes both tiny states to +0.
+    const float z1 = zero_history ? output_y1 :
+        output_y1 - transform.alpha() * input_x1;
+    const float z2 = zero_history ? output_y2 : output_y2 -
+        (transform.beta * input_x1 + transform.alpha() * input_x2);
+#else
+    const float z1 = output_y1 - transform.alpha() * input_x1;
     const float z2 = output_y2 - transform.beta * input_x1 -
-        transform.alpha * input_x2;
+        transform.alpha() * input_x2;
+#endif
     *state_1 = (z1 * transform.n1 - transform.m1 * z2) *
         transform.determinant_inverse;
     *state_2 = (transform.m0 * z2 - z1 * transform.n0) *
@@ -712,9 +772,6 @@ class ResonatorSvf {
     float r_plus_g;
     float h;
     float mode_gain;
-    float cache_g;
-    float cache_r_plus_g;
-    float cache_h;
     float b0;
     float a1;
     float a2;
@@ -725,80 +782,151 @@ class ResonatorSvf {
     bool use_direct;
   };
 #if FM1_MODAL_DF_KERNEL_RAM
-  /* Keep the existing paired recurrence intact while placing only its
-   * sample loop in the executable RAM bank. Preparation and state handoff
-   * remain in flash; this leaf is called once per direct-form mode pair. */
+  // Both loops advance two samples per iteration. A null drive means
+  // free decay. Gains occupy the two float parameters of the RAM ABI.
   template<bool add>
   static FM1_MODAL_DF_KERNEL_CODE void RenderPairedDirectKernel(
-      const float* in, float* out, size_t size,
+      const float* drive, float* out, size_t size,
       HybridModeWork* a, HybridModeWork* b, int i,
-      float input_prev1, float input_prev2) {
+      float gain_a, float gain_b) {
     const float b0a = a->b0, a1a = a->a1, a2a = a->a2;
-    const float gain_a = a->mode_gain;
     const float b0b = b->b0, a1b = b->a1, a2b = b->a2;
-    const float gain_b = b->mode_gain;
     float y1a = a->y1, y2a = a->y2;
     float y1b = b->y1, y2b = b->y2;
-    for (size_t j = 0; j < size; ++j) {
-      const float x = in[j];
-      const float x2 = j >= 2 ? in[j - 2]
-          : (j == 1 ? input_prev1 : input_prev2);
-      const float ya = b0a * (x - x2) - a1a * y1a - a2a * y2a;
-      const float contribution_a = gain_a * ya;
-      if (add || i > 0) out[j] += contribution_a;
-      else out[j] = contribution_a;
-      const float yb = b0b * (x - x2) - a1b * y1b - a2b * y2b;
-      const float contribution_b = gain_b * yb;
-      out[j] += contribution_b;
-      y2a = y1a; y1a = ya;
-      y2b = y1b; y1b = yb;
+    if (!drive) {
+      // Free decay on a coefficient change. Keep the accumulation order
+      // and state flush threshold of the ordinary driven kernel.
+      for (float* end = out + size; out != end; out += 2) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+        const float ua = -a1a * y1a - a2a * y2a;
+        const float ub = -a1b * y1b - a2b * y2b;
+        const float va = -a1a * ua - a2a * y1a;
+        const float vb = -a1b * ub - a2b * y1b;
+        out[0] += gain_a * ua;
+        out[0] += gain_b * ub;
+        out[1] += gain_a * va;
+        out[1] += gain_b * vb;
+        y1a = va; y2a = ua;
+        y1b = vb; y2b = ub;
+      }
+    } else {
+      // Keep the original rounding of both the feedback and the mix.
+      const float* end = drive + size;
+      for (; drive != end; drive += 2, out += 2) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+        const float ua = (-a2a * y2a - a1a * y1a) + b0a * drive[0];
+        const float ub = (-a2b * y2b - a1b * y1b) + b0b * drive[0];
+        const float va = (-a2a * y1a - a1a * ua) + b0a * drive[1];
+        const float vb = (-a2b * y1b - a1b * ub) + b0b * drive[1];
+#else
+        const float ua = b0a * drive[0] - a1a * y1a - a2a * y2a;
+        const float ub = b0b * drive[0] - a1b * y1b - a2b * y2b;
+        const float va = b0a * drive[1] - a1a * ua - a2a * y1a;
+        const float vb = b0b * drive[1] - a1b * ub - a2b * y1b;
+#endif
+        const float o0 = (add || i > 0) ? out[0] + gain_a * ua : gain_a * ua;
+        out[0] = o0 + gain_b * ub;
+        const float o1 = (add || i > 0) ? out[1] + gain_a * va : gain_a * va;
+        out[1] = o1 + gain_b * vb;
+        y1a = va; y2a = ua;
+        y1b = vb; y2b = ub;
+      }
     }
     a->y1 = y1a; a->y2 = y2a;
     b->y1 = y1b; b->y2 = y2b;
   }
 #endif
 
-  template<bool capture, bool cached>
+  // Match the original state flush, including +0 at either sign.
+  // For nonnegative IEEE float magnitudes the bit order is numeric.
+  // Both operands fit in 31 bits, so the sign of (limit - 1 - abs)
+  // produces an all-ones mask exactly at and above the threshold.
+  static inline float FlushSmall(float x) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    constexpr float threshold = 1.0e-20f;
+    uint32_t word, limit;
+    __builtin_memcpy(&word, &x, sizeof(word));
+    __builtin_memcpy(&limit, &threshold, sizeof(limit));
+    uint32_t keep = limit - 1u - (word & 0x7fffffffu);
+    __asm__("%0 = %0 >>> 31" : "+r"(keep) : : "cc");
+    word &= keep;
+    __builtin_memcpy(&x, &word, sizeof(x));
+    return x;
+#else
+    return __builtin_fabsf(x) < 1.0e-20f ? 0.0f : x;
+#endif
+  }
+
+  template<bool zero_history = false>
+  void RecoverTptState(int i) {
+    float s1, s2;
+    DirectStateToTptState<zero_history>(
+        direct_transform_[i], direct_y1_[i], direct_y2_[i],
+        input_x1_, input_x2_, &s1, &s2);
+    state_1_[i] = FlushSmall(s1);
+    state_2_[i] = FlushSmall(s2);
+  }
+
+  // The four modes share these arguments. Passing one block leaves
+  // the mode, its state and the output record in argument registers.
+  struct HybridParameters {
+    const float* frequency;
+    const float* q;
+    const float* gain;
+    const ModalCachedCoefficients* source;
+    ModalCachedCoefficients* destination;
+  };
+
+  template<bool capture, bool cached, bool zero_history = false>
   void PrepareHybridMode(
-      int i, const float* f, const float* q, const float* gain,
-      float* cached_g, float* cached_r_plus_g, float* cached_h,
-      float* cached_gain, bool low_rate, HybridModeWork* work) {
+      int i, const HybridParameters& p, HybridModeWork* __restrict work) {
+    // Recover the TPT state before replacing the coefficients. Keep
+    // this step separate from preparation to limit live registers.
+    if (!cached && direct_state_valid_[i]) {
+      RecoverTptState<zero_history>(i);
+    }
     float full_g;
     float full_r_plus_g;
     float full_h;
-    float mode_gain;
     if (cached) {
-      full_g = cached_g[i];
-      full_r_plus_g = cached_r_plus_g[i];
-      full_h = cached_h[i];
-      mode_gain = cached_gain[i];
+      full_g = p.source[i].g;
+      full_r_plus_g = p.source[i].r_plus_g;
+      full_h = p.source[i].h;
+      work->mode_gain = p.source[i].gain;
     } else {
 #if FM1_MODAL_CUBIC_TAN_MAX_HZ > 0
-      if (batch_size == kModeBatchSize &&
-          f[i] < static_cast<float>(FM1_MODAL_CUBIC_TAN_MAX_HZ) /
-              kSampleRate) {
-        const float f2 = f[i] * f[i];
+      if (__builtin_expect(
+              batch_size == kModeBatchSize &&
+              p.frequency[i] < static_cast<float>(FM1_MODAL_CUBIC_TAN_MAX_HZ) /
+                  kSampleRate, 1)) {
+        const float f2 = p.frequency[i] * p.frequency[i];
         const float f_max =
             static_cast<float>(FM1_MODAL_CUBIC_TAN_MAX_HZ) / kSampleRate;
         const float cubic = (M_PI_POW_3 / 3.0f) +
             0.88f * (2.0f * M_PI_POW_5 / 15.0f) * f_max * f_max;
-        full_g = f[i] * (M_PI_F + f2 * cubic);
+        full_g = p.frequency[i] * (M_PI_F + f2 * cubic);
       } else {
-        full_g = stmlib::OnePole::tan<stmlib::FREQUENCY_FAST>(f[i]);
+        full_g = stmlib::OnePole::tan<stmlib::FREQUENCY_FAST>(p.frequency[i]);
       }
 #else
-      full_g = stmlib::OnePole::tan<stmlib::FREQUENCY_FAST>(f[i]);
+      full_g = stmlib::OnePole::tan<stmlib::FREQUENCY_FAST>(p.frequency[i]);
 #endif
-      const float r = stmlib::PositiveReciprocal(q[i]);
+      const float r = stmlib::PositiveReciprocal(p.q[i]);
       full_h = stmlib::PositiveReciprocal(1.0f + r * full_g + full_g * full_g);
       full_r_plus_g = r + full_g;
-      mode_gain = gain[i];
+      work->mode_gain = p.gain[i];
     }
 
+    // Both paths use these coefficients even when the mode is at rest.
+    if (capture) {
+      p.destination[i] = {full_g, full_r_plus_g, full_h, work->mode_gain};
+    }
     float g = full_g;
     float r_plus_g = full_r_plus_g;
     float h = full_h;
-    (void)low_rate;
 
     const float reciprocal_q = r_plus_g - g;
     const float minimum_tan =
@@ -808,37 +936,26 @@ class ResonatorSvf {
         g <= FM1_MODAL_HYBRID_DIRECT_FORM_MAX_TAN &&
         reciprocal_q >= 1.02f / FM1_MODAL_HYBRID_DIRECT_FORM_MAX_Q &&
         g * reciprocal_q >= FM1_MODAL_HYBRID_DIRECT_FORM_MIN_TAN_R;
-    const float old_input_x1 = input_x1_;
-    const float old_input_x2 = input_x2_;
-    const float next_input_x1 = input_x1_;
-    const float next_input_x2 = input_x2_;
-    const bool transform_is_current = cached && direct_transform_valid_[i];
+    // A valid direct history always has the transform that produced it.
+    const bool transform_is_current = cached && direct_state_valid_[i];
     DirectStateTransform next_transform;
-    if (!transform_is_current && direct_state_valid_[i] &&
-        direct_transform_valid_[i]) {
-      DirectStateToTptState(
-          direct_transform_[i], direct_y1_[i], direct_y2_[i],
-          old_input_x1, old_input_x2, &state_1_[i], &state_2_[i]);
-      state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
-          ? 0.0f : state_1_[i];
-      state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
-          ? 0.0f : state_2_[i];
+    // On a cache hit the original transform can stay live until the
+    // mode leaves direct form.
+    if (cached && !use_direct && direct_state_valid_[i]) {
+      RecoverTptState(i);
     }
     if (use_direct && !transform_is_current) {
+      // For a freshly computed filter in the ordinary range,
+      // 0.74 <= e <= 37, h >= 1/44 and 2*g/e^2 > 1.4e-6.
+      // Keep the full transform checks for supplied coefficients.
+      const bool bounded = !cached &&
+          g >= 0.001f && g <= 6.0f &&
+          reciprocal_q >= 0.0f && reciprocal_q <= 1.001f;
       use_direct = ComputeDirectStateTransform(
-          g, r_plus_g, h, &next_transform);
+          g, r_plus_g, h, &next_transform, bounded);
     }
 
     if (!use_direct) {
-      if (direct_state_valid_[i] && direct_transform_valid_[i]) {
-        DirectStateToTptState(
-            direct_transform_[i], direct_y1_[i], direct_y2_[i],
-            old_input_x1, old_input_x2, &state_1_[i], &state_2_[i]);
-        state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
-            ? 0.0f : state_1_[i];
-        state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
-            ? 0.0f : state_2_[i];
-      }
       direct_state_valid_[i] = false;
       direct_transform_valid_[i] = false;
       work->tpt_state_1 = state_1_[i];
@@ -851,16 +968,39 @@ class ResonatorSvf {
       if (!transform_is_current) {
         direct_transform_[i] = next_transform;
         direct_transform_valid_[i] = true;
-      }
-      if (!cached || !direct_state_valid_[i] || !transform_is_current) {
-        TptStateToDirectState(
-            direct_transform_[i], state_1_[i], state_2_[i],
-            next_input_x1, next_input_x2, &direct_y1_[i], &direct_y2_[i]);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        if (!cached) {
+#pragma clang fp reassociate(off)
+          const DirectStateTransform& t = direct_transform_[i];
+          // Fresh coefficients and cached ones used different rounding
+          // orders on the target. Preserve each across mode changes.
+          if (zero_history) {
+            // Preserve the signs of both zero input terms.
+            const float a = __builtin_copysignf(0.0f, t.alpha());
+            const float b = __builtin_copysignf(0.0f, t.beta);
+            work->y1 = (t.m0 * state_1_[i] + a) + t.m1 * state_2_[i];
+            work->y2 = (t.n1 * state_2_[i] + b) + t.n0 * state_1_[i] + a;
+          } else {
+            work->y1 = (t.m0 * state_1_[i] + t.alpha() * input_x1_) +
+                t.m1 * state_2_[i];
+            work->y2 = (t.n1 * state_2_[i] + t.beta * input_x1_) +
+                t.n0 * state_1_[i] + t.alpha() * input_x2_;
+          }
+        } else
+#endif
+        {
+          TptStateToDirectState(
+              direct_transform_[i], state_1_[i], state_2_[i],
+              input_x1_, input_x2_, &work->y1, &work->y2);
+        }
+      } else {
+        work->y1 = direct_y1_[i];
+        work->y2 = direct_y2_[i];
       }
       float b0;
       float a1;
       float a2;
-      if (!cached || !transform_is_current) {
+      if (!transform_is_current) {
         const float g2 = g * g;
         b0 = g * h;
         const float common = 2.0f * h * g * r_plus_g;
@@ -878,38 +1018,16 @@ class ResonatorSvf {
       work->b0 = b0;
       work->a1 = a1;
       work->a2 = a2;
-      work->y1 = direct_y1_[i];
-      work->y2 = direct_y2_[i];
       work->use_direct = true;
     }
-    work->cache_g = full_g;
-    work->cache_r_plus_g = full_r_plus_g;
-    work->cache_h = full_h;
-    work->g = g;
-    if (use_direct) {
-      work->r_plus_g = r_plus_g;
-      work->h = h;
-    }
-    work->mode_gain = mode_gain;
   }
 
-  template<bool capture>
-  void FinishHybridDirectMode(
-      int i, float y1, float y2, float g, float r_plus_g, float h,
-      float mode_gain, float input_last1, float input_last2,
-      float* cached_g, float* cached_r_plus_g, float* cached_h,
-      float* cached_gain) {
-    y1 = __builtin_fabsf(y1) < 1.0e-20f ? 0.0f : y1;
-    y2 = __builtin_fabsf(y2) < 1.0e-20f ? 0.0f : y2;
+  void FinishHybridDirectMode(int i, float y1, float y2) {
+    y1 = FlushSmall(y1);
+    y2 = FlushSmall(y2);
     direct_y1_[i] = y1;
     direct_y2_[i] = y2;
     direct_state_valid_[i] = true;
-    if (capture) {
-      cached_g[i] = g;
-      cached_r_plus_g[i] = r_plus_g;
-      cached_h[i] = h;
-      cached_gain[i] = mode_gain;
-    }
   }
 
   static float CachedModeGain(
@@ -922,17 +1040,19 @@ class ResonatorSvf {
   }
 
   template<stmlib::FilterMode mode, bool add, typename CachedGain>
-  __attribute__((always_inline))
-  inline bool TryProcessCachedDirectForm(
+  // Keep pair scratch out of the hybrid path when a cached mode is TPT.
+  __attribute__((noinline))
+  bool TryProcessCachedDirectForm(
       const CachedGain* cached_gain,
       const float* in,
       float* out,
-      size_t size, bool zero_block = false) {
+      size_t size, bool zero_block = false,
+      const float* drive = nullptr) {
     if (batch_size != kModeBatchSize || size > kMaxBlockSize) {
       return false;
     }
     for (int i = 0; i < kModeBatchSize; ++i) {
-      if (!direct_state_valid_[i] || !direct_transform_valid_[i]) {
+      if (!direct_state_valid_[i]) {
         return false;
       }
     }
@@ -979,6 +1099,9 @@ class ResonatorSvf {
         float* po = out;
         float* const po_end = out + (size & ~static_cast<size_t>(1));
         // Two samples per iteration: the delay line rotates without moves.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
         for (; po != po_end; po += 2) {
           const float ya0 = na1a * y1a + na2a * y2a;
           const float ya1 = na1a * ya0 + na2a * y1a;
@@ -1004,6 +1127,18 @@ class ResonatorSvf {
           y2a = y1a; y1a = ya;
           y2b = y1b; y1b = yb;
         }
+#if FM1_MODAL_DF_KERNEL_RAM
+      } else if (drive) {
+        HybridModeWork a, b;
+        a.b0 = b0a; a.a1 = a1a; a.a2 = a2a;
+        b.b0 = b0b; b.a1 = a1b; b.a2 = a2b;
+        a.y1 = y1a; a.y2 = y2a;
+        b.y1 = y1b; b.y2 = y2b;
+        auto volatile kernel = &RenderPairedDirectKernel<add>;
+        kernel(drive, out, size, &a, &b, i, gain_a, gain_b);
+        y1a = a.y1; y2a = a.y2;
+        y1b = b.y1; y2b = b.y2;
+#endif
       } else {
         float input_history_1 = input_x1_;
         float input_history_2 = input_x2_;
@@ -1046,40 +1181,69 @@ class ResonatorSvf {
     return true;
   }
 
-  template<stmlib::FilterMode mode, bool add, bool capture>
+  template<stmlib::FilterMode mode, bool add>
   void RenderHybridScalarMode(
       int i, const float* in, float* out, size_t size,
-      float input_last1, float input_last2,
-      float input_prev1, float input_prev2,
-      float* cached_g, float* cached_r_plus_g, float* cached_h,
-      float* cached_gain, HybridModeWork* work) {
-    if (!work->use_direct) {
+      HybridModeWork* __restrict work, bool silent_input) {
+    if (__builtin_expect(!work->use_direct, 1)) {
       float state_1 = work->tpt_state_1;
       float state_2 = work->tpt_state_2;
-      for (size_t j = 0; j < size; ++j) {
+      // Only skip an additive contribution. A replacing mode must
+      // still clear the destination when its contribution is zero.
+      if ((add || i > 0) && silent_input &&
+          state_1 == 0.0f && state_2 == 0.0f) {
+        state_1_[i] = state_2_[i] = 0.0f;
+        return;
+      }
+      // Specialize the same recurrence for free decay. Keep all
+      // integrator steps, even when excitation samples are zero.
+      const auto step = [&](size_t j, bool silent) __attribute__((always_inline)) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // Keep the original scalar rounding when hoisting coefficients.
+#pragma clang fp reassociate(off)
+#endif
+        const float x = silent ? 0.0f : in[j];
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
         const float hp =
-            (in[j] - work->r_plus_g * state_1 - state_2) * work->h;
+            (x - (work->r_plus_g * state_1 + state_2)) * work->h;
+#else
+        const float hp =
+            (x - work->r_plus_g * state_1 - state_2) * work->h;
+#endif
         const float g_hp = work->g * hp;
         const float bp = g_hp + state_1;
         state_1 = g_hp + bp;
         const float g_bp = work->g * bp;
         const float lp = g_bp + state_2;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        state_2 += (work->g * 2.0f) * bp;
+#else
         state_2 = g_bp + lp;
+#endif
         const float contribution = work->mode_gain *
             ((mode == stmlib::FILTER_MODE_LOW_PASS) ? lp : bp);
         if (add || i > 0) out[j] += contribution;
         else out[j] = contribution;
+      };
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      const uintptr_t src = reinterpret_cast<uintptr_t>(in);
+      const uintptr_t dst = reinterpret_cast<uintptr_t>(out);
+      const uintptr_t gap = src < dst ? dst - src : src - dst;
+      if (size == kMaxBlockSize && gap >= kMaxBlockSize * sizeof(float) &&
+          silent_input && (add || i > 0) &&
+          mode == stmlib::FILTER_MODE_BAND_PASS) {
+#pragma clang loop unroll(full)
+        for (size_t j = 0; j < kMaxBlockSize; ++j) step(j, true);
+      } else
+#endif
+      {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(8)
+#endif
+        for (size_t j = 0; j < size; ++j) step(j, false);
       }
-      state_1_[i] = __builtin_fabsf(state_1) < 1.0e-20f
-          ? 0.0f : state_1;
-      state_2_[i] = __builtin_fabsf(state_2) < 1.0e-20f
-          ? 0.0f : state_2;
-      if (capture) {
-        cached_g[i] = work->cache_g;
-        cached_r_plus_g[i] = work->cache_r_plus_g;
-        cached_h[i] = work->cache_h;
-        cached_gain[i] = work->mode_gain;
-      }
+      state_1_[i] = FlushSmall(state_1);
+      state_2_[i] = FlushSmall(state_2);
       return;
     }
 
@@ -1087,7 +1251,7 @@ class ResonatorSvf {
     float y2 = work->y2;
     for (size_t j = 0; j < size; ++j) {
       const float x2 = j >= 2 ? in[j - 2]
-          : (j == 1 ? input_prev1 : input_prev2);
+          : (j == 1 ? input_x1_ : input_x2_);
       const float y = work->b0 * (in[j] - x2) -
           work->a1 * y1 - work->a2 * y2;
       const float contribution = work->mode_gain * y;
@@ -1096,286 +1260,118 @@ class ResonatorSvf {
       y2 = y1;
       y1 = y;
     }
-    FinishHybridDirectMode<capture>(i, y1, y2,
-        work->cache_g, work->cache_r_plus_g, work->cache_h,
-        work->mode_gain,
-        input_last1, input_last2,
-        cached_g, cached_r_plus_g, cached_h, cached_gain);
+    FinishHybridDirectMode(i, y1, y2);
   }
 
-  template<stmlib::FilterMode mode, bool add, bool capture, bool cached>
+  template<bool add>
+  __attribute__((noinline)) void RenderUnsharedPair(
+      const float* in, float* out, size_t size, HybridModeWork& a,
+      HybridModeWork& b, int i) {
+    const float b0a = a.b0, a1a = a.a1, a2a = a.a2;
+    const float gain_a = a.mode_gain;
+    const float b0b = b.b0, a1b = b.a1, a2b = b.a2;
+    const float gain_b = b.mode_gain;
+    float y1a = a.y1, y2a = a.y2;
+    float y1b = b.y1, y2b = b.y2;
+    // Advance a pointer so an overlapping output remains observable
+    // when the delayed input is read.
+    const float* prev1 = &input_x1_;
+    float x2 = input_x2_;
+    for (size_t j = 0; j < size; ++j) {
+      const float x = in[j];
+      const float ya = b0a * (x - x2) - a1a * y1a - a2a * y2a;
+      const float contribution_a = gain_a * ya;
+      if (add || i > 0) out[j] += contribution_a;
+      else out[j] = contribution_a;
+      const float yb = b0b * (x - x2) - a1b * y1b - a2b * y2b;
+      const float contribution_b = gain_b * yb;
+      out[j] += contribution_b;
+      x2 = *prev1;
+      prev1 = &in[j];
+      y2a = y1a; y1a = ya;
+      y2b = y1b; y1b = yb;
+    }
+    a.y1 = y1a; a.y2 = y2a;
+    b.y1 = y1b; b.y2 = y2b;
+  }
+
+  // Share the render loop between cache hits and misses. A hit supplies
+  // a source, a miss supplies a destination, and uncached calls supply neither.
+  template<stmlib::FilterMode mode, bool add, bool use_cache>
   void ProcessHybridDirectFormPaired(
       const float* f, const float* q, const float* gain,
       const float* in, float* out, size_t size,
-      float* cached_g, float* cached_r_plus_g, float* cached_h,
-      float* cached_gain, float input_last1, float input_last2,
-      float input_prev1, float input_prev2, bool low_rate) {
+      const ModalCachedCoefficients* source,
+      ModalCachedCoefficients* destination, bool zero_block,
+      const float* drive = nullptr) {
+    // Keep both input delays unchanged until every mode has read them.
+    // The scalar and unshared loops read the same delays directly.
+    const HybridParameters parameters = {f, q, gain, source, destination};
+    const float input_prev1 = input_x1_;
+    const float input_prev2 = input_x2_;
+    const float input_last1 = size ? in[size - 1] : input_prev1;
+    const float input_last2 = size > 1 ? in[size - 2] : input_prev1;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Every mode shares the two delayed input samples. A fresh set of
+    // coefficients can skip the input terms in both state conversions
+    // if these samples are +0, even when the current block is driven.
+    uint32_t x1, x2;
+    __builtin_memcpy(&x1, &input_prev1, sizeof(x1));
+    __builtin_memcpy(&x2, &input_prev2, sizeof(x2));
+    const bool zero_history = (x1 | x2) == 0;
+#endif
+    const bool silent_input =
+        zero_block && input_prev1 == 0.0f && input_prev2 == 0.0f;
     for (int i = 0; i < batch_size; i += 2) {
       HybridModeWork a;
       HybridModeWork b;
-      PrepareHybridMode<capture, cached>(i, f, q, gain,
-          cached_g, cached_r_plus_g, cached_h, cached_gain, low_rate, &a);
       const bool has_b = i + 1 < batch_size;
-      if (has_b) {
-        PrepareHybridMode<capture, cached>(i + 1, f, q, gain,
-            cached_g, cached_r_plus_g, cached_h, cached_gain, low_rate, &b);
+      if (__builtin_expect(use_cache && source, 0)) {
+        PrepareHybridMode<false, true>(i, parameters, &a);
+        if (has_b) PrepareHybridMode<false, true>(i + 1, parameters, &b);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      } else if (__builtin_expect(zero_history, 1)) {
+        PrepareHybridMode<use_cache, false, true>(i, parameters, &a);
+        if (has_b) PrepareHybridMode<use_cache, false, true>(i + 1, parameters, &b);
+#endif
+      } else {
+        PrepareHybridMode<use_cache, false>(i, parameters, &a);
+        if (has_b) PrepareHybridMode<use_cache, false>(i + 1, parameters, &b);
       }
       if (has_b && a.use_direct && b.use_direct) {
 #if FM1_MODAL_DF_KERNEL_RAM
-        typedef void (*PairedDirectKernelFn)(
-            const float*, float*, size_t, HybridModeWork*, HybridModeWork*,
-            int, float, float);
-        PairedDirectKernelFn volatile kernel = &RenderPairedDirectKernel<add>;
-        kernel(in, out, size, &a, &b, i, input_prev1, input_prev2);
-        const float y1a = a.y1, y2a = a.y2;
-        const float y1b = b.y1, y2b = b.y2;
-#else
-        float y1a = a.y1, y2a = a.y2;
-        float y1b = b.y1, y2b = b.y2;
-        for (size_t j = 0; j < size; ++j) {
-          const float x = in[j];
-          const float x2 = j >= 2 ? in[j - 2]
-              : (j == 1 ? input_prev1 : input_prev2);
-          const float ya = a.b0 * (x - x2) - a.a1 * y1a - a.a2 * y2a;
-          const float contribution_a = a.mode_gain * ya;
-          if (add || i > 0) out[j] += contribution_a;
-          else out[j] = contribution_a;
-          const float yb = b.b0 * (x - x2) - b.a1 * y1b - b.a2 * y2b;
-          const float contribution_b = b.mode_gain * yb;
-          out[j] += contribution_b;
-          y2a = y1a; y1a = ya;
-          y2b = y1b; y1b = yb;
-        }
-#endif
-        FinishHybridDirectMode<capture>(i, y1a, y2a,
-            a.cache_g, a.cache_r_plus_g, a.cache_h, a.mode_gain,
-            input_last1, input_last2,
-            cached_g, cached_r_plus_g, cached_h, cached_gain);
-        FinishHybridDirectMode<capture>(i + 1, y1b, y2b,
-            b.cache_g, b.cache_r_plus_g, b.cache_h, b.mode_gain,
-            input_last1, input_last2,
-            cached_g, cached_r_plus_g, cached_h, cached_gain);
-      } else {
-        RenderHybridScalarMode<mode, add, capture>(i, in, out, size,
-            input_last1, input_last2,
-            input_prev1, input_prev2,
-            cached_g, cached_r_plus_g, cached_h, cached_gain, &a);
-        if (has_b) {
-          RenderHybridScalarMode<mode, add, capture>(i + 1, in, out, size,
-              input_last1, input_last2,
-              input_prev1, input_prev2,
-              cached_g, cached_r_plus_g, cached_h, cached_gain, &b);
-        }
-      }
-    }
-  }
-
-  template<stmlib::FilterMode mode, bool add, bool capture, bool cached>
-  void ProcessHybridDirectForm(
-      const float* f,
-      const float* q,
-      const float* gain,
-      const float* in,
-      float* out,
-      size_t size,
-      float* cached_g,
-      float* cached_r_plus_g,
-      float* cached_h,
-      float* cached_gain,
-      float input_last1,
-      float input_last2,
-      float input_prev1,
-      float input_prev2,
-      bool low_rate) {
-    ProcessHybridDirectFormPaired<mode, add, capture, cached>(
-        f, q, gain, in, out, size, cached_g, cached_r_plus_g,
-        cached_h, cached_gain, input_last1, input_last2,
-        input_prev1, input_prev2, low_rate);
-    return;
-    for (int i = 0; i < batch_size; ++i) {
-      float g;
-      float r_plus_g;
-      float h;
-      float mode_gain;
-      if (cached) {
-        g = cached_g[i];
-        r_plus_g = cached_r_plus_g[i];
-        h = cached_h[i];
-        mode_gain = cached_gain[i];
-      } else {
-#if FM1_MODAL_CUBIC_TAN_MAX_HZ > 0
-        if (batch_size == kModeBatchSize &&
-            f[i] < static_cast<float>(FM1_MODAL_CUBIC_TAN_MAX_HZ) /
-                kSampleRate) {
-          const float f2 = f[i] * f[i];
-          const float f_max =
-              static_cast<float>(FM1_MODAL_CUBIC_TAN_MAX_HZ) / kSampleRate;
-          const float cubic = (M_PI_POW_3 / 3.0f) +
-              0.88f * (2.0f * M_PI_POW_5 / 15.0f) * f_max * f_max;
-          g = f[i] * (M_PI_F + f2 * cubic);
-        } else {
-          g = stmlib::OnePole::tan<stmlib::FREQUENCY_FAST>(f[i]);
-        }
-#else
-        g = stmlib::OnePole::tan<stmlib::FREQUENCY_FAST>(f[i]);
-#endif
-        const float r = stmlib::PositiveReciprocal(q[i]);
-        h = stmlib::PositiveReciprocal(1.0f + r * g + g * g);
-        r_plus_g = r + g;
-        mode_gain = gain[i];
-      }
-
-      // f and q are null on the packed coefficient-cache hit path. The
-      // TPT cache already contains g=tan(pi*f) and r=1/q, so gate in that
-      // coefficient space on both cache hits and coefficient rebuilds.
-      const float reciprocal_q = r_plus_g - g;
-      const float minimum_tan =
-          1.01f * M_PI_F * FM1_MODAL_HYBRID_DIRECT_FORM_MIN_HZ / kSampleRate;
-      bool use_direct =
-          g >= minimum_tan &&
-          g <= FM1_MODAL_HYBRID_DIRECT_FORM_MAX_TAN &&
-          reciprocal_q >= 1.02f / FM1_MODAL_HYBRID_DIRECT_FORM_MAX_Q &&
-          g * reciprocal_q >= FM1_MODAL_HYBRID_DIRECT_FORM_MIN_TAN_R;
-      // Keep the normal coefficient-change state remap, but perform the
-      // direct-to-TPT half lazily at the next coefficient miss. This skips
-      // a redundant transform on cache-hit blocks while preserving the
-      // existing state trajectory when coefficients change.
-      if (use_direct && !cached && direct_state_valid_[i] &&
-          direct_transform_valid_[i]) {
-        DirectStateToTptState(
-            direct_transform_[i], direct_y1_[i], direct_y2_[i],
-            input_x1_, input_x2_, &state_1_[i], &state_2_[i]);
-        state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
-            ? 0.0f : state_1_[i];
-        state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
-            ? 0.0f : state_2_[i];
-      }
-      DirectStateTransform next_transform;
-      const bool transform_is_current = cached && direct_transform_valid_[i];
-      if (use_direct && !transform_is_current) {
-        use_direct = ComputeDirectStateTransform(
-            g, r_plus_g, h, &next_transform);
-      }
-
-      if (!use_direct) {
-        // Rebuild TPT coordinates only when leaving the direct recurrence.
-        if (direct_state_valid_[i] && direct_transform_valid_[i]) {
-          DirectStateToTptState(
-              direct_transform_[i], direct_y1_[i], direct_y2_[i],
-              input_x1_, input_x2_, &state_1_[i], &state_2_[i]);
-          state_1_[i] = __builtin_fabsf(state_1_[i]) < 1.0e-20f
-              ? 0.0f : state_1_[i];
-          state_2_[i] = __builtin_fabsf(state_2_[i]) < 1.0e-20f
-              ? 0.0f : state_2_[i];
-        }
-        direct_state_valid_[i] = false;
-        direct_transform_valid_[i] = false;
-
-        float state_1 = state_1_[i];
-        float state_2 = state_2_[i];
-        for (size_t j = 0; j < size; ++j) {
-          const float hp = (in[j] - r_plus_g * state_1 - state_2) * h;
-          const float g_hp = g * hp;
-          const float bp = g_hp + state_1;
-          state_1 = g_hp + bp;
-          const float g_bp = g * bp;
-          const float lp = g_bp + state_2;
-          state_2 = g_bp + lp;
-          const float contribution = mode_gain *
-              ((mode == stmlib::FILTER_MODE_LOW_PASS) ? lp : bp);
-          if (add || i > 0) {
-            out[j] += contribution;
-          } else {
-            out[j] = contribution;
+        const bool decay = silent_input && (add || i > 0) && !(size & 1);
+        if (drive || decay) {
+          auto volatile kernel = &RenderPairedDirectKernel<add>;
+          // With zero excitation and both delayed inputs zero, only the
+          // feedback terms remain. A pair at rest can also skip the RAM
+          // kernel. Finish both states even when the kernel did no work.
+          if (!(decay && a.y1 == 0.0f && a.y2 == 0.0f &&
+                b.y1 == 0.0f && b.y2 == 0.0f)) {
+            kernel(decay ? nullptr : drive, out, size, &a, &b, i,
+                   a.mode_gain, b.mode_gain);
           }
-        }
-        state_1_[i] = __builtin_fabsf(state_1) < 1.0e-20f
-            ? 0.0f : state_1;
-        state_2_[i] = __builtin_fabsf(state_2) < 1.0e-20f
-            ? 0.0f : state_2;
-        if (capture) {
-          cached_g[i] = g;
-          cached_r_plus_g[i] = r_plus_g;
-          cached_h[i] = h;
-          cached_gain[i] = mode_gain;
-        }
-        continue;
-      }
-
-      if (!transform_is_current) {
-        direct_transform_[i] = next_transform;
-        direct_transform_valid_[i] = true;
-      }
-      if (!cached || !direct_state_valid_[i]) {
-        TptStateToDirectState(
-            direct_transform_[i], state_1_[i], state_2_[i],
-            input_x1_, input_x2_, &direct_y1_[i], &direct_y2_[i]);
-      }
-
-      float b0;
-      float a1;
-      float a2;
-      if (!cached || !transform_is_current) {
-        const float g2 = g * g;
-        b0 = g * h;
-        const float common = 2.0f * h * g * r_plus_g;
-        const float doubled_g2 = 2.0f * h * g2;
-        a1 = -2.0f + common + doubled_g2;
-        a2 = 1.0f - common + doubled_g2;
-        direct_recurrence_b0_[i] = b0;
-        direct_recurrence_a1_[i] = a1;
-        direct_recurrence_a2_[i] = a2;
-      } else {
-        b0 = direct_recurrence_b0_[i];
-        a1 = direct_recurrence_a1_[i];
-        a2 = direct_recurrence_a2_[i];
-      }
-      float y1 = direct_y1_[i];
-      float y2 = direct_y2_[i];
-#if FM1_MODAL_DF_KERNEL_RAM
-      DirectKernelState kernel_state = {
-        b0, a1, a2, mode_gain, input_x1_, input_x2_, y1, y2
-      };
-      typedef void (*DirectKernelFn)(const float*, float*, size_t, DirectKernelState*);
-      // Explicit indirect call handles the pi32v2 flash/RAM branch distance.
-      if (add || i > 0) {
-        DirectKernelFn volatile kernel = &RenderDirectKernel<true>;
-        kernel(in, out, size, &kernel_state);
-      } else {
-        DirectKernelFn volatile kernel = &RenderDirectKernel<false>;
-        kernel(in, out, size, &kernel_state);
-      }
-      y1 = kernel_state.y1;
-      y2 = kernel_state.y2;
-#else
-      for (size_t j = 0; j < size; ++j) {
-        const float x2 = j >= 2 ? in[j - 2]
-            : (j == 1 ? input_x1_ : input_x2_);
-        const float y = b0 * (in[j] - x2) - a1 * y1 - a2 * y2;
-        const float contribution = mode_gain * y;
-        if (add || i > 0) {
-          out[j] += contribution;
-        } else {
-          out[j] = contribution;
-        }
-        y2 = y1;
-        y1 = y;
-      }
+        } else
 #endif
-      y1 = __builtin_fabsf(y1) < 1.0e-20f ? 0.0f : y1;
-      y2 = __builtin_fabsf(y2) < 1.0e-20f ? 0.0f : y2;
-      direct_y1_[i] = y1;
-      direct_y2_[i] = y2;
-      direct_state_valid_[i] = true;
-      if (capture) {
-        cached_g[i] = g;
-        cached_r_plus_g[i] = r_plus_g;
-        cached_h[i] = h;
-        cached_gain[i] = mode_gain;
+        {
+          RenderUnsharedPair<add>(in, out, size, a, b, i);
+        }
+        FinishHybridDirectMode(i, a.y1, a.y2);
+        FinishHybridDirectMode(i + 1, b.y1, b.y2);
+      } else {
+        RenderHybridScalarMode<mode, add>(
+            i, in, out, size, &a, silent_input);
+        if (has_b) {
+          RenderHybridScalarMode<mode, add>(
+              i + 1, in, out, size, &b, silent_input);
+        }
       }
     }
+    if (size) {
+      input_x2_ = input_last2;
+      input_x1_ = input_last1;
+    }
   }
-
 
   template<stmlib::FilterMode mode, bool add, bool capture, bool cached>
   void ProcessModeFirst(
@@ -1504,36 +1500,41 @@ class ResonatorSvf {
       float* cached_g,
       float* cached_r_plus_g,
       float* cached_h,
-      float* cached_gain
-      ) {
-    const bool process_low_rate = false;
+      float* cached_gain, bool zero_block = false) {
     const float* process_input = in;
     float input_copy[kMaxBlockSize];
-    if (in == out && size <= kMaxBlockSize) {
+    // The exciter has only one mode. It consumes each input once and
+    // saves both trailing inputs before writing any samples.
+    if (batch_size != 1 && in == out && size <= kMaxBlockSize) {
       for (size_t i = 0; i < size; ++i) {
         input_copy[i] = in[i];
       }
       process_input = input_copy;
     }
     const float input_prev1 = input_x1_;
-    const float input_prev2 = input_x2_;
     const float input_last1 = size ? process_input[size - 1] : input_prev1;
     const float input_last2 = size > 1 ? process_input[size - 2] : input_prev1;
     if (mode == stmlib::FILTER_MODE_BAND_PASS &&
         batch_size == kModeBatchSize && size <= kMaxBlockSize) {
-      ProcessHybridDirectForm<mode, add, capture, cached>(
+      // Adapt the separate-array API and the in-place input copy.
+      ModalCachedCoefficients coefficients[batch_size];
+      if (cached) {
+        for (int i = 0; i < batch_size; ++i) {
+          coefficients[i] =
+              {cached_g[i], cached_r_plus_g[i], cached_h[i], cached_gain[i]};
+        }
+      }
+      ProcessHybridDirectFormPaired<mode, add, capture || cached>(
           f, q, gain, process_input, out, size,
-          cached_g, cached_r_plus_g, cached_h, cached_gain,
-          input_last1, input_last2, input_prev1, input_prev2,
-          process_low_rate);
-      float* history_x1 = &input_x1_;
-      float* history_x2 = &input_x2_;
-      if (size > 1) {
-        *history_x2 = input_last2;
-        *history_x1 = input_last1;
-      } else if (size == 1) {
-        *history_x2 = *history_x1;
-        *history_x1 = input_last1;
+          cached ? coefficients : nullptr, capture ? coefficients : nullptr,
+          zero_block);
+      if (capture) {
+        for (int i = 0; i < batch_size; ++i) {
+          cached_g[i] = coefficients[i].g;
+          cached_r_plus_g[i] = coefficients[i].r_plus_g;
+          cached_h[i] = coefficients[i].h;
+          cached_gain[i] = coefficients[i].gain;
+        }
       }
       return;
     }
@@ -1672,7 +1673,9 @@ class Resonator {
   ResonatorSvf<kModeBatchSize> mode_filters_[kMaxNumModes / kModeBatchSize];
 
   bool coefficient_cache_valid_;
-  uint32_t coefficient_cache_rate_hz_;
+  // A bounded hit can certify a second structure value while leaving
+  // the coefficient source and tolerance checks anchored to the first.
+  uint32_t verified_structure_;
   float coefficient_source_[4];
   ModalCachedCoefficients coefficient_cache_[kMaxNumModes];
   static_assert(sizeof(coefficient_cache_) ==

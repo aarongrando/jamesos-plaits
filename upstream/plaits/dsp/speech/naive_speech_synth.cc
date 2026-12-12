@@ -100,8 +100,8 @@ void NaiveSpeechSynth::Render(
     float phoneme,
     float vocal_register,
     float* temp,
-    float* excitation,
-    float* output,
+    float* __restrict excitation,
+    float* __restrict output,
     size_t size) {
   // SpeechEngine passes click = (trigger == TRIGGER_RISING_EDGE), which is
   // never true here: Voice::Render sets TRIGGER_HIGH with every rising edge

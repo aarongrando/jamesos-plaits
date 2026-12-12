@@ -68,30 +68,68 @@ void StringEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
-  const bool trigger_unpatched = false;  // Unreachable here; see plaits_config.h.
+  int triggered = -1;
   if (parameters.trigger & TRIGGER_RISING_EDGE) {
     // 8 in original firmware version.
     // 05.01.18: mic.w: problem with microbrute.
-    f0_[active_string_] = f0_delay_.Read(kF0DelaySamples);
-    active_string_ = (active_string_ + 1) % kNumStrings;
+    f0_[active_string_] = f0_delay_.ReadInteger(kF0DelaySamples);
+    if (++active_string_ == kNumStrings) active_string_ = 0;
+    triggered = active_string_;
   }
   
   const float f0 = NoteToFrequency(parameters.note);
   f0_[active_string_] = f0;
   f0_delay_.Write(f0);
+
+  // ExciteLowPass only declares a fixed point after the noise burst.
+  // The summed auxiliary sample then stays constant until a trigger,
+  // even while pitch, damping or dispersion move. Keep the original
+  // voice order, including the silent filter's skipped addition.
+  static_assert(kNumStrings == 3, "check all voices before reusing excitation");
+  // Overlapping outputs require the original interleaved additions.
+  const uintptr_t main_addr = reinterpret_cast<uintptr_t>(out);
+  const uintptr_t aux_addr = reinterpret_cast<uintptr_t>(aux);
+  const uintptr_t gap = main_addr < aux_addr ?
+      aux_addr - main_addr : main_addr - aux_addr;
+  const bool held = triggered < 0 && size <= kMaxBlockSize &&
+      gap >= size * sizeof(float) &&
+      voice_[0].excitation_held() && voice_[1].excitation_held() &&
+      voice_[2].excitation_held();
+  float excitation = 0.0f;
+  if (held) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#endif
+    for (int i = 0; i < kNumStrings; ++i) {
+      const float sample = voice_[i].excitation_sample();
+      if (sample != 0.0f) excitation += sample;
+    }
+  }
   
-  fill(&out[0], &out[size], 0.0f);
-  fill(&aux[0], &aux[size], 0.0f);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
+  for (size_t i = 0; i < size; ++i) {
+    out[i] = 0.0f;
+    aux[i] = excitation;
+  }
   
+  const StringVoice::Controls controls(
+      parameters.accent, parameters.harmonics,
+      parameters.timbre * parameters.timbre, parameters.morph);
+  const String::Parameters shared(
+      controls.non_linearity, controls.brightness, controls.damping);
+  if (held) {
+    for (int i = 0; i < kNumStrings; ++i) {
+      voice_[i].RenderHeld(f0_[i], shared, out, size);
+    }
+    return;
+  }
   for (int i = 0; i < kNumStrings; ++i) {
-    voice_[i].Render(
-        trigger_unpatched && i == active_string_,
-        parameters.trigger & TRIGGER_RISING_EDGE && i == active_string_,
-        parameters.accent,
+    voice_[i].RenderPrepared(
+        i == triggered,
         f0_[i],
-        parameters.harmonics,
-        parameters.timbre * parameters.timbre,
-        parameters.morph,
+        shared,
         temp_buffer_,
         out,
         aux,

@@ -32,6 +32,7 @@
 #include "stmlib/dsp/filter.h"
 #include "stmlib/utils/buffer_allocator.h"
 
+#include "plaits/dsp/dsp.h"
 #include "plaits/dsp/physical_modelling/string.h"
 
 namespace plaits {
@@ -43,6 +44,33 @@ class StringVoice {
   
   void Init(stmlib::BufferAllocator* allocator);
   void Reset();
+
+  // Every voice sees the same accent and knob settings for the block.
+  struct Controls {
+    __attribute__((always_inline))
+    Controls(float accent, float structure, float b, float d) {
+      brightness = b + 0.25f * accent * (1.0f - b);
+      damping = d + 0.25f * accent * (1.0f - d);
+      non_linearity = structure < 0.24f
+          ? (structure - 0.24f) * 4.166f
+          : (structure > 0.26f ? (structure - 0.26f) * 1.35135f : 0.0f);
+    }
+    float brightness, damping, non_linearity;
+  };
+
+  void RenderTriggered(
+      bool trigger, float f0, const Controls& controls,
+      float* temp, float* out, float* aux, size_t size) {
+    RenderPrepared(trigger, f0, String::Parameters(
+        controls.non_linearity, controls.brightness, controls.damping),
+        temp, out, aux, size);
+  }
+
+  // Share the knob-dependent coefficients across the rotating strings.
+  void RenderPrepared(
+      bool trigger, float f0, const String::Parameters& controls,
+      float* temp, float* out, float* aux, size_t size);
+
   void Render(
       bool sustain,
       bool trigger,
@@ -54,12 +82,33 @@ class StringVoice {
       float* temp,
       float* out,
       float* aux,
-      size_t size);
+      size_t size) {
+    // Unpatched trigger (sustain) is unreachable here. See plaits_config.h.
+    (void)sustain;
+    RenderTriggered(trigger, f0, Controls(accent, structure, brightness, damping),
+                    temp, out, aux, size);
+  }
   
  private:
+  friend class StringEngine;
+
+  // The engine has checked all three filters and ruled out a trigger.
+  // Only the excitation is held. Run the string and its RNG as usual.
+  inline bool excitation_held() const { return excitation_held_; }
+  inline float excitation_sample() const { return constant_excitation_; }
+
+  inline void RenderHeld(float f0, const String::Parameters& controls,
+                         float* out, size_t size) {
+    string_.Process(f0, controls, held_input_, out, size);
+  }
+
   stmlib::Svf excitation_filter_;
   String string_;
   size_t remaining_noise_samples_;
+  float constant_excitation_;
+  bool excitation_held_;
+  // Stored inside Voice's engine union. No extra arena allocation.
+  float held_input_[kMaxBlockSize];
   
   DISALLOW_COPY_AND_ASSIGN(StringVoice);
 };

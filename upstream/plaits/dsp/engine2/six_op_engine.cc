@@ -54,6 +54,9 @@ PLAITS_COLD_INIT_ATTR void FMVoice::Init(fm::Algorithms<6>* algorithms, float sa
   patch_ = NULL;
 }
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+__attribute__((always_inline))
+#endif
 void FMVoice::Render(float* buffer, size_t size) {
   if (!patch_) {
     return;
@@ -75,6 +78,7 @@ void FMVoice::LoadPatch(const fm::Patch* patch) {
 }
 
 const int kNumPatchesPerBank = 32;
+const size_t kVoiceBlocks = 3 * 2;  // Three buses, each twice the render size.
 
 PLAITS_COLD_INIT_ATTR void SixOpEngine::Init(BufferAllocator* allocator) {
   patch_index_quantizer_.Init(32, 0.005f, false);
@@ -83,8 +87,12 @@ PLAITS_COLD_INIT_ATTR void SixOpEngine::Init(BufferAllocator* allocator) {
   for (int i = 0; i < kNumSixOpVoices; ++i) {
     voice_[i].Init(&algorithms_, kCorrectedSampleRate);
   }
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize * 4);
-  acc_buffer_ = allocator->Allocate<float>(kMaxBlockSize * kNumSixOpVoices);
+  // Reserve the last block for preserving the tail across size changes.
+  temp_buffer_ = allocator->Allocate<float>((kVoiceBlocks + 1) * kMaxBlockSize);
+  acc_buffer_ = temp_buffer_ + kVoiceBlocks * kMaxBlockSize;
+  // The first half-block has no accumulated tail. The arena may
+  // still contain the previous model's scratch samples.
+  std::fill(acc_buffer_, acc_buffer_ + kMaxBlockSize, 0.0f);
   patches_ = allocator->Allocate<fm::Patch>(kNumPatchesPerBank);
   
   active_voice_ = kNumSixOpVoices - 1;
@@ -104,16 +112,10 @@ void SixOpEngine::LoadUserData(const uint8_t* user_data) {
   }
 }
 
-// Twelve frames is the normal block size for all three FM banks. Copy two
-// floats at a time without introducing alignment or aliasing requirements.
-static __attribute__((always_inline)) inline void PrepareFour(
-    float* samples, const float* accumulated) {
-  __builtin_memcpy(samples, accumulated, 2 * sizeof(float));
-  __builtin_memcpy(samples + 2, accumulated + 2, 2 * sizeof(float));
-  samples[12] = 0.0f;
-  samples[13] = 0.0f;
-  samples[14] = 0.0f;
-  samples[15] = 0.0f;
+static __attribute__((always_inline)) inline void CopyTail(
+    float* dest, const float* source) {
+#pragma clang loop unroll(full)
+  for (size_t i = 0; i < kBlockSize; ++i) dest[i] = source[i];
 }
 
 void SixOpEngine::Render(
@@ -154,43 +156,71 @@ void SixOpEngine::Render(
     p->note = parameters.note;
     p->velocity = parameters.accent;
     p->envelope_control = parameters.morph;
-    p->brightness = parameters.timbre;
     p->sustain = false;
     p->gate = parameters.trigger & TRIGGER_HIGH;
-    active.mutable_lfo()->Step(float(size));
-    active.set_modulations(active.lfo());
-
     Voice<6>::Parameters* q = other.mutable_parameters();
-    q->brightness = parameters.timbre;
     q->sustain = false;
     q->gate = false;
+
+    // Both oscillators must advance in order for phase and random state.
+    // Evaluate only the modulation source driving this block's voice.
+    Lfo* source = active.mutable_lfo();
+    source->Advance(float(size));
     if (other.patch() != active.patch()) {
-      other.mutable_lfo()->Step(float(size));
-      other.set_modulations(other.lfo());
-    } else {
-      q->pitch_mod = p->pitch_mod;
-      q->amp_mod = p->amp_mod;
+      other.mutable_lfo()->Advance(float(size));
+      if (rendered_voice_ == active_voice_) source = other.mutable_lfo();
     }
+    source->Evaluate();
+    FMVoice& playing = voice_[1 - rendered_voice_];
+    playing.mutable_parameters()->brightness = parameters.timbre;
+    playing.set_modulations(*source);
   }
 
-  float* const temp = temp_buffer_;
-  float* const tail = temp + size;
-  float* const acc = acc_buffer_;
-  if (size == 12) {
-    PrepareFour(temp, acc);
-    PrepareFour(temp + 4, acc + 4);
-    PrepareFour(temp + 8, acc + 8);
+  float* temp = temp_buffer_;
+  float* const saved = temp + kVoiceBlocks * kMaxBlockSize;
+  if (size == kBlockSize) {
+    // Start the new mix directly on the previous tail until there is
+    // no longer room for all three buses. Then wrap to the start.
+    if (acc_buffer_ <= saved - kVoiceBlocks * kBlockSize) {
+      temp = acc_buffer_;
+    } else {
+      CopyTail(temp, acc_buffer_);
+    }
+    acc_buffer_ = temp + kBlockSize;
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < kBlockSize; ++i) temp[kBlockSize + i] = 0.0f;
   } else {
+    // Only the first kBlockSize samples moved. A shorter block keeps
+    // the rest of the saved tail for a subsequent longer block.
+    if (acc_buffer_ != saved) {
+      CopyTail(saved, acc_buffer_);
+      acc_buffer_ = saved;
+    }
     for (size_t i = 0; i < size; ++i) {
-      temp[i] = acc[i];
-      tail[i] = 0.0f;
+      temp[i] = saved[i];
+      temp[i + size] = 0.0f;
     }
   }
   rendered_voice_ = 1 - rendered_voice_;
   voice_[rendered_voice_].Render(temp, 2 * size);
-  for (size_t i = 0; i < size; ++i) {
-    aux[i] = out[i] = SoftClip(temp[i] * 0.25f);
-    acc[i] = tail[i];
+  if (size != kBlockSize) {
+    for (size_t i = 0; i < size; ++i) saved[i] = temp[size + i];
+  }
+
+  const auto output_sample = [&]() {
+    const float x = *temp++ * (0.25f / kOperatorScale);
+    *aux++ = *out++ = __builtin_expect(__builtin_fabsf(x) > 3.0f, 0)
+        ? (x < 0.0f ? -1.0f : 1.0f) : SoftLimit(x);
+  };
+  // For odd lengths, enter halfway through the first pair.
+  if (size) {
+    size_t pairs = (size + 1) / 2;
+    if (size & 1) goto last;
+    do {
+      output_sample();
+    last:
+      output_sample();
+    } while (--pairs);
   }
 }
 

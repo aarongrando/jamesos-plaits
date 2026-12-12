@@ -160,16 +160,72 @@ STMLIB_VCF_DSP_INLINE float SoftClip(float x) {
 #endif
   
 #ifdef TEST
-  inline float Sqrt(float x) {
-    return sqrtf(x);
+// The R3 has binary32 division but no square-root instruction. Refine
+// a root estimate in its original scale, then round by integer residual.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+__attribute__((always_inline))
+#endif
+inline float SqrtInline(float x) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off) contract(off)
+  static_assert(sizeof(float) == sizeof(uint32_t), "binary32 required");
+  uint32_t u;
+  __builtin_memcpy(&u, &x, 4);
+  if (u - 0x00800000u >= 0x7f000000u) return sqrtf(x);
+  // Halve the exponent and fraction bits and add half the exponent bias.
+  // The relative error is at most 6.1%. All intermediates remain normal,
+  // including for the smallest and largest normal inputs.
+  const uint32_t seed = (u >> 1) + 0x1fc00000u;
+  float y;
+  __builtin_memcpy(&y, &seed, 4);
+  for (int i = 0; i < 3; ++i) {
+    // The sum and its half are positive normals. Subtract one
+    // exponent unit to halve it exactly on the R3 integer path.
+    const float sum = y + x / y;
+    uint32_t bits;
+    __builtin_memcpy(&bits, &sum, 4);
+    bits -= 0x00800000u;
+    __builtin_memcpy(&y, &bits, 4);
   }
+  uint32_t v;
+  __builtin_memcpy(&v, &y, 4);
+  // Scale x into [2^46, 2^48) by a power of four. Only its low word n
+  // is needed. Subtract the seed exponent less one from the result bits
+  // to keep the root's leading bit even across a rounding carry.
+  const uint32_t n = u << (24 - ((u >> 23) & 1));
+  const uint32_t offset = ((u >> 1) + 0x1f400000u) & 0x7f800000u;
+  // Three Heron steps leave r within a few units of the root, so n - r^2
+  // fits in a signed word. The exact midpoint test -r < d <= r is one
+  // unsigned range check. Halfway cases are impossible for integral n.
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t r = v - offset;
+    const int32_t d = static_cast<int32_t>(n - r * r);
+    const uint32_t diff = static_cast<uint32_t>(d) + r;
+    if (diff - 1 < 2 * r) break;
+    // The remaining residual is nonzero. Its sign selects +1 or -1.
+    v += 1u - (static_cast<uint32_t>(d) >> 31) * 2u;
+  }
+  __builtin_memcpy(&x, &v, 4);
+  return x;
 #else
-  inline float Sqrt(float x) {
+  return sqrtf(x);
+#endif
+}
+#else
+  inline float SqrtInline(float x) {
     float result;
     __asm ("vsqrt.f32 %0, %1" : "=w" (result) : "w" (x) );
     return result;
   }
 #endif
+
+// Share one out-of-line copy for the block-rate users. Noise also
+// needs the inlined version while its coefficients are moving.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+__attribute__((noinline))
+#endif
+inline float Sqrt(float x) { return SqrtInline(x); }
 
 inline int16_t SoftConvert(float x) {
   return Clip16(static_cast<int32_t>(SoftLimit(x * 0.5f) * 32768.0f));

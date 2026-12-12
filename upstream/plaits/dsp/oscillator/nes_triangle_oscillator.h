@@ -59,11 +59,21 @@ class NESTriangleOscillator {
 
     stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
 
+    float phase = phase_;
     float next_sample = next_sample_;
     while (size--) {
       const float f = fm.Next();
-      phase_ += f;
+      phase += f;
+      // In the stepped region, a sample that stays in the current cell
+      // only consumes any correction left over from the preceding edge.
+      if (__builtin_expect(f <= 0.5f / kNumStepsF &&
+          static_cast<int>(phase * kNumStepsF) == step_, 1)) {
+        *out++ = next_sample * kScale - 1.0f;
+        next_sample = static_cast<float>(step_ < kHalf ? step_ : kTop - step_);
+        continue;
+      }
 
+      phase_ = phase;
       // Outside the crossfade, one waveform has exactly zero gain.
       float this_sample = next_sample;
       if (f <= 0.5f / kNumStepsF) {
@@ -74,8 +84,10 @@ class NESTriangleOscillator {
         const float fade = (f - 0.5f / kNumStepsF) * 2.0f * kNumStepsF;
         next_sample = NextSample<true>(f, 1.0f - fade, fade * 2.0f / kScale, this_sample);
       }
+      phase = phase_;
       *out++ = this_sample * kScale - 1.0f;
     }
+    phase_ = phase;
     next_sample_ = next_sample;
   }
 

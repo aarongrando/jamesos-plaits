@@ -96,6 +96,41 @@ class LowPassGate {
       size_t size,
       size_t stride,
       bool filter_prepared = false) {
+#if FM1_PLAITS_FAST_LPG_INVERSE_SIZE && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    float current = previous_gain_;
+    float add = gain - current;
+    if (size == 12u) add *= 1.0f / 12.0f;
+    else if (size == 24u) add *= 1.0f / 24.0f;
+    else add /= static_cast<float>(size);
+    if (!filter_prepared) filter_.set_f_q<stmlib::FREQUENCY_DIRTY>(frequency, 0.4f);
+    stmlib::Svf::Gate gate(filter_);
+    // Keep each gain increment separately rounded after unrolling.
+    // The R3 multiply-accumulate rounds the product before adding it.
+    auto next = [&]() __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+      current += add;
+      const float s = *in++ * current;
+      const float lp = gate.Next(s);
+      float mixed = lp;
+      __asm__("%0 += %1 * %2 (f)" : "+r"(mixed) : "r"(s - lp), "r"(hf_bleed));
+      return stmlib::Clip16(1 + static_cast<int32_t>(mixed));
+    };
+    // Interleaved voice outputs use 12 or 24 frames.
+    if (stride == 2 && (size & 3) == 0) {
+#pragma clang loop unroll_count(4)
+      while (size--) {
+        *out = next();
+        out += 2;
+      }
+    } else {
+      while (size--) {
+        *out = next();
+        out += stride;
+      }
+    }
+    gate.Save(filter_);
+    previous_gain_ = current;
+#else
     stmlib::ParameterInterpolator gain_modulation;
 #if FM1_PLAITS_FAST_LPG_INVERSE_SIZE
     if (size == 12u) {
@@ -115,6 +150,7 @@ class LowPassGate {
       *out = stmlib::Clip16(1 + static_cast<int32_t>(lp + (s - lp) * hf_bleed));
       out += stride;
     }
+#endif
   }
   
  private:

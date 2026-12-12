@@ -43,7 +43,6 @@ PLAITS_COLD_INIT_ATTR void StringMachineEngine::Init(BufferAllocator* allocator)
   }
   chords_.Init(allocator);
   morph_lp_ = 0.0f;
-  timbre_lp_ = 0.0f;
   svf_[0].Init();
   svf_[1].Init();
   ensemble_.Init(allocator->Allocate<Ensemble::E::T>(1024));
@@ -69,19 +68,6 @@ const float registrations[kRegistrationTableSize][kChordNumHarmonics * 2] = {
   { 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f },    // Square
 };
 
-void StringMachineEngine::ComputeRegistration(
-    float registration,
-    float* amplitudes) {
-  registration *= (kRegistrationTableSize - 1.001f);
-  MAKE_INTEGRAL_FRACTIONAL(registration);
-  
-  for (int i = 0; i < kChordNumHarmonics * 2; ++i) {
-    float a = registrations[registration_integral][i];
-    float b = registrations[registration_integral + 1][i];
-    amplitudes[i] = a + (b - a) * registration_fractional;
-  }
-}
-
 void StringMachineEngine::Render(
     const EngineParameters& parameters,
     float* __restrict out,
@@ -89,27 +75,36 @@ void StringMachineEngine::Render(
     size_t size,
     bool* already_enveloped) {
   ONE_POLE(morph_lp_, parameters.morph, 0.1f);
-  ONE_POLE(timbre_lp_, parameters.timbre, 0.1f);
 
   chords_.set_chord(parameters.harmonics);
 
-  float harmonics[kChordNumHarmonics * 2 + 2];
-  float registration = max(morph_lp_, 0.0f);
-  ComputeRegistration(registration, harmonics);
-  harmonics[kChordNumHarmonics * 2] = 0.0f;
+  StringSynthOscillator::Drawbars drawbars;
+  const float registration = FiniteMax(morph_lp_, 0.0f);
+  drawbars.Interpolate(
+      registration * (kRegistrationTableSize - 1.001f), registrations);
 
   // Render string/organ sound.
-  fill(&out[0], &out[size], 0.0f);
-  fill(&aux[0], &aux[size], 0.0f);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
+  for (size_t i = 0; i < size; ++i) {
+    out[i] = aux[i] = 0.0f;
+  }
   const float f0 = NoteToFrequency(parameters.note) * 0.998f;
+  // Folding the quarter gain into the pitch fade keeps every term
+  // scaled by an exact power of two.
+  const float* ratios = chords_.ratios();
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(2)
+#endif
   for (int note = 0; note < kChordNumNotes; ++note) {
-    const float note_f0 = f0 * chords_.ratio(note);
-    float divide_down_gain = 4.0f - note_f0 * 32.0f;
-    CONSTRAIN(divide_down_gain, 0.0f, 1.0f);
-    divide_down_voice_[note].Render(
+    const float note_f0 = f0 * ratios[note];
+    float divide_down_gain = 1.0f - note_f0 * 8.0f;
+    divide_down_gain = FiniteClamp(divide_down_gain, 0.0f, 0.25f);
+    divide_down_voice_[note].RenderPrepared(
         note_f0,
-        harmonics,
-        0.25f * divide_down_gain,
+        &drawbars,
+        divide_down_gain,
         note & 1 ? aux : out,
         size);
   }
@@ -150,7 +145,8 @@ void StringMachineEngine::Render(
   const float depth = 0.35f + 0.65f * parameters.timbre;
   ensemble_.set_amount(amount);
   ensemble_.set_depth(depth);
-  ensemble_.Process(out, aux, size);
+  ensemble_.Process(
+      out, aux, size, !(parameters.skip & ENGINE_SKIP_AUX));
 }
 
 }  // namespace plaits

@@ -52,6 +52,20 @@ class String {
   String() { }
   ~String() { }
   
+  // Pitch-independent part of the per-block resonator setup.
+  struct Parameters {
+    Parameters(float amount, float brightness, float damping);
+
+    float non_linearity;
+    float brightness;
+    float pitch_high, pitch_low;
+    float to_infinite;
+    float compensation;
+    float stretch_point, stretch_factor;
+    float noise_amount, noise_filter;
+    float ap_gain, bridge_curving;
+  };
+
   void Init(stmlib::BufferAllocator* allocator);
   void Reset();
   void Process(
@@ -61,19 +75,28 @@ class String {
       float damping,
       const float* in,
       float* out,
-      size_t size);
+      size_t size) {
+    Process(f0, Parameters(non_linearity_amount, brightness, damping),
+            in, out, size);
+  }
+  void Process(
+      float f0, const Parameters& p,
+      const float* in, float* out, size_t size) {
+    if (p.non_linearity <= 0.0f) {
+      ProcessInternal<STRING_NON_LINEARITY_CURVED_BRIDGE>(
+          f0, p, in, out, size);
+    } else {
+      ProcessInternal<STRING_NON_LINEARITY_DISPERSION>(
+          f0, p, in, out, size);
+    }
+  }
 
  private:
   template<StringNonLinearity non_linearity>
   void ProcessInternal(
-      float f0,
-      float non_linearity_amount,
-      float brightness,
-      float damping,
-      const float* in,
-      float* out,
-      size_t size);
-  
+      float f0, const Parameters& p,
+      const float* in, float* out, size_t size);
+
   DelayLine<float, kDelayLineSize> string_;
   DelayLine<float, kDelayLineSize / 4> stretch_;
   
@@ -93,7 +116,6 @@ class String {
   // Very crappy linear interpolation upsampler used for low pitches that
   // do not fit the delay line. Rarely used.
   float src_phase_;
-  float out_sample_[2];
 
   DISALLOW_COPY_AND_ASSIGN(String);
 };

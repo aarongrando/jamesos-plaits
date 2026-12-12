@@ -54,14 +54,6 @@ using namespace std;
 using namespace stmlib;
 
 #if FM1_PLAITS_VCF_RENDER_RAM
-#define FM1_VCF_MIN(a, b) VcfRamMinLikeStd((a), (b))
-#define FM1_VCF_MAX(a, b) VcfRamMaxLikeStd((a), (b))
-#else
-#define FM1_VCF_MIN(a, b) min((a), (b))
-#define FM1_VCF_MAX(a, b) max((a), (b))
-#endif
-
-#if FM1_PLAITS_VCF_RENDER_RAM
 /* This is the only oscillator template mode moved with the VCF. The matching
  * extern-template declaration in variable_shape_oscillator.h prevents other
  * translation units from emitting an XIP duplicate. */
@@ -87,10 +79,7 @@ static __attribute__((always_inline)) inline float VcfReciprocal(float x) {
  * the same values as the two range tests. */
 static __attribute__((always_inline)) inline float VcfSoftClip(float x) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  /* pi32v2-llvm (LLVM 23) lowers fmaxf/fminf to libm calls (from RAM code);
-   * JieLi's clang 4 emits the core's fmax/fmin instructions. Emit those. */
-  __asm__("%0 = fmax(%1, %2)" : "=r"(x) : "r"(x), "r"(-3.0f));
-  __asm__("%0 = fmin(%1, %2)" : "=r"(x) : "r"(x), "r"(3.0f));
+  x = FiniteClamp(x, -3.0f, 3.0f);
 #else
   x = __builtin_fminf(__builtin_fmaxf(x, -3.0f), 3.0f);
 #endif
@@ -101,9 +90,7 @@ PLAITS_COLD_INIT_ATTR void VirtualAnalogVCFEngine::Init(BufferAllocator* allocat
   oscillator_.Init();
   sub_oscillator_.Init();
   
-  // Coefficients are always prepared on the first frame of a block.
   for (int i = 0; i < 2; ++i) {
-    stage_[i].g = stage_[i].r = stage_[i].h = 0.0f;
     stage_[i].state_1 = stage_[i].state_2 = 0.0f;
   }
   
@@ -131,15 +118,15 @@ void VirtualAnalogVCFEngine::Render(
   const float f0 = NoteToFrequency(parameters.note);
 
   float shape = (parameters.morph - 0.25f) * 2.0f + 0.5f;
-  CONSTRAIN(shape, 0.5f, 1.0f);
+  shape = FiniteClamp(shape, 0.5f, 1.0f);
 
   float pw = (parameters.morph - 0.5f) * 2.0f + 0.5f;
   if (parameters.morph > 0.75f) {
     pw = 2.5f - parameters.morph * 2.0f;
   }
-  CONSTRAIN(pw, 0.5f, 0.98f);
+  pw = FiniteClamp(pw, 0.5f, 0.98f);
   
-  float sub_gain = FM1_VCF_MAX(
+  float sub_gain = FiniteMax(
       __builtin_fabsf(parameters.morph - 0.5f) - 0.3f, 0.0f) * 5.0f;
 
 #if   FM1_PLAITS_VCF_RENDER_RAM
@@ -148,8 +135,16 @@ void VirtualAnalogVCFEngine::Render(
    * expansion of the two convenience overloads above. */
   oscillator_.Render<false, false, false>(
       0.0f, f0, pw, shape, 0.0f, out, size);
-  sub_oscillator_.Render<false, false, false>(
-      0.0f, f0 * 0.501f, 0.5f, 1.0f, 0.0f, aux, size);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The fast sub oscillator lives in XIP, outside the RAM code call range.
+  auto sub = &VariableShapeOscillator::TryVcfSub;
+  __asm__ volatile("" : "+r"(sub));
+  if (size != 12 || !sub(&sub_oscillator_, f0 * 0.501f, aux))
+#endif
+  {
+    sub_oscillator_.Render<false, false, false>(
+        0.0f, f0 * 0.501f, 0.5f, 1.0f, 0.0f, aux, size);
+  }
 #else
   oscillator_.Render(f0, pw, shape, out, size);
   sub_oscillator_.Render(f0 * 0.501f, 0.5f, 1.0f, aux, size);
@@ -159,15 +154,15 @@ void VirtualAnalogVCFEngine::Render(
       (parameters.timbre - 0.2f) * 120.0f);
 
   float stage2_gain = 1.0f - (parameters.harmonics - 0.4f) * 4.0f;
-  CONSTRAIN(stage2_gain, 0.0f, 1.0f);
+  stage2_gain = FiniteClamp(stage2_gain, 0.0f, 1.0f);
   
   const float resonance = 2.667f * \
-      FM1_VCF_MAX(
+      FiniteMax(
           __builtin_fabsf(parameters.harmonics - 0.5f) - 0.125f, 0.0f);
   const float resonance_sqr = resonance * resonance;
   const float q = resonance_sqr * resonance_sqr * 48.0f;
   float gain = (parameters.harmonics - 0.7f) + 0.85f;
-  CONSTRAIN(gain, 0.7f - resonance_sqr * 0.3f, 1.0f);
+  gain = FiniteClamp(gain, 0.7f - resonance_sqr * 0.3f, 1.0f);
 
   ParameterInterpolator sub_gain_modulation(
       &previous_sub_gain_, sub_gain, size);
@@ -187,24 +182,23 @@ void VirtualAnalogVCFEngine::Render(
       q_modulation.subsample(1.0f) == previous_q_;
   const size_t coefficient_frames = held_filter ? 1 : size;
 
-  // Filter coefficients and states live in locals for the block.
-  float g0 = stage_[0].g, r0 = stage_[0].r, h0 = stage_[0].h;
-  float g1 = stage_[1].g, r1 = stage_[1].r, h1 = stage_[1].h;
+  // Both stages use the same cutoff. Compute all coefficients on the
+  // first frame, keeping only the integrator states between blocks.
+  float g0 = 0.0f, r0 = 0.0f, h0 = 0.0f;
+  float r1 = 0.0f, h1 = 0.0f;
   float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
   float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
 
   for (size_t i = 0; i < size; ++i) {
     if (i < coefficient_frames) {
-      const float cutoff = FM1_VCF_MIN(cutoff_modulation.Next(), 0.25f);
+      const float cutoff = FiniteMin(cutoff_modulation.Next(), 0.25f);
       const float q = q_modulation.Next();
       g0 = OnePole::tan<FREQUENCY_FAST>(cutoff);
       r0 = VcfReciprocal(0.5f + q);
       h0 = VcfReciprocal(1.0f + r0 * g0 + g0 * g0);
-      g1 = g0;
       r1 = VcfReciprocal(0.5f + 0.025f * q);
-      h1 = VcfReciprocal(1.0f + r1 * g1 + g1 * g1);
+      h1 = VcfReciprocal(1.0f + r1 * g0 + g0 * g0);
     }
-    const float stage2_gain = stage2_gain_modulation.Next();
     const float gain = gain_modulation.Next();
     const float input = VcfSoftClip(
         (out[i] + aux[i] * sub_gain_modulation.Next()) * gain);
@@ -218,24 +212,20 @@ void VirtualAnalogVCFEngine::Render(
 
     lp = VcfSoftClip(lp * gain);
     float hp1, bp1, lp1;
-    hp1 = (lp - r1 * s1_1 - g1 * s1_1 - s1_2) * h1;
-    bp1 = g1 * hp1 + s1_1;
-    s1_1 = g1 * hp1 + bp1;
-    lp1 = g1 * bp1 + s1_2;
-    s1_2 = g1 * bp1 + lp1;
+    hp1 = (lp - r1 * s1_1 - g0 * s1_1 - s1_2) * h1;
+    bp1 = g0 * hp1 + s1_1;
+    s1_1 = g0 * hp1 + bp1;
+    lp1 = g0 * bp1 + s1_2;
+    s1_2 = g0 * bp1 + lp1;
+    const float stage2_gain = stage2_gain_modulation.Next();
     lp += stage2_gain * (VcfSoftClip(lp1) - lp);
 
     out[i] = lp;
     aux[i] = VcfSoftClip(hp * gain);
   }
 
-  stage_[0].g = g0; stage_[0].r = r0; stage_[0].h = h0;
-  stage_[1].g = g1; stage_[1].r = r1; stage_[1].h = h1;
   stage_[0].state_1 = s0_1; stage_[0].state_2 = s0_2;
   stage_[1].state_1 = s1_1; stage_[1].state_2 = s1_2;
 }
-
-#undef FM1_VCF_MIN
-#undef FM1_VCF_MAX
 
 }  // namespace plaits

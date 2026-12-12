@@ -68,19 +68,6 @@ const float registrations[kRegistrationTableSize][kChordNumHarmonics * 2] = {
   { 0.0f, 0.1f, 0.1f, 0.0f, 0.2f, 0.6f },  // // Saw+square + high harmo
 };
 
-void ChordEngine::ComputeRegistration(
-    float registration,
-    float* amplitudes) {
-  registration *= (kRegistrationTableSize - 1.001f);
-  MAKE_INTEGRAL_FRACTIONAL(registration);
-  
-  for (int i = 0; i < kChordNumHarmonics * 2; ++i) {
-    float a = registrations[registration_integral][i];
-    float b = registrations[registration_integral + 1][i];
-    amplitudes[i] = a + (b - a) * registration_fractional;
-  }
-}
-
 #define WAVE(bank, row, column) &wav_integrated_waves[(bank * 64 + row * 8 + column) * 132]
 
 const int16_t* const wavetable[] = {
@@ -112,12 +99,17 @@ void ChordEngine::Render(
 
   chords_.set_chord(parameters.harmonics);
 
-  float harmonics[kChordNumHarmonics * 2 + 2];
+  StringSynthOscillator::Drawbars drawbars;
   float note_amplitudes[kChordNumVoices];
-  float registration = max(1.0f - morph_lp_ * 2.15f, 0.0f);
-  
-  ComputeRegistration(registration, harmonics);
-  harmonics[kChordNumHarmonics * 2] = 0.0f;
+
+  // Outside the five staggered crossfades all notes use one oscillator
+  // family. Leave a rounding margin beyond the last fade (0.55 + 0.02).
+  const bool wavetable_only = morph_lp_ >= 0.571f;
+  if (!wavetable_only) {
+    const float registration = FiniteMax(1.0f - morph_lp_ * 2.15f, 0.0f);
+    drawbars.Interpolate(
+        registration * (kRegistrationTableSize - 1.001f), registrations);
+  }
 
   float ratios[kChordNumVoices];
   int aux_note_mask = chords_.ComputeChordInversion(
@@ -125,44 +117,70 @@ void ChordEngine::Render(
       ratios,
       note_amplitudes);
   
-  fill(&out[0], &out[size], 0.0f);
-  fill(&aux[0], &aux[size], 0.0f);
-  
-  const float f0 = NoteToFrequency(parameters.note) * 0.998f;
-  const float waveform = max((morph_lp_ - 0.535f) * 2.15f, 0.0f);
-  
-  for (int note = 0; note < kChordNumVoices; ++note) {
-    float wavetable_amount = 50.0f * (morph_lp_ - fade_point[note]);
-    CONSTRAIN(wavetable_amount, 0.0f, 1.0f);
-
-    float divide_down_amount = 1.0f - wavetable_amount;
-    float* destination = (1 << note) & aux_note_mask ? aux : out;
-    
-    const float note_f0 = f0 * ratios[note];
-    float divide_down_gain = 4.0f - note_f0 * 32.0f;
-    CONSTRAIN(divide_down_gain, 0.0f, 1.0f);
-    divide_down_amount *= divide_down_gain;
-    
-    if (wavetable_amount) {
-      wavetable_voice_[note].RenderChord(
-          note_f0 * 1.004f,
-          note_amplitudes[note] * wavetable_amount,
-          waveform,
-          wavetable,
-          destination,
-          size);
-    }
-    
-    if (divide_down_amount) {
-      divide_down_voice_[note].Render(
-          note_f0,
-          harmonics,
-          note_amplitudes[note] * divide_down_amount,
-          destination,
-          size);
-    }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
+  for (size_t i = 0; i < size; ++i) {
+    out[i] = aux[i] = 0.0f;
   }
   
+  const float f0 = NoteToFrequency(parameters.note) * 0.998f;
+  const float waveform = FiniteMax((morph_lp_ - 0.535f) * 2.15f, 0.0f);
+  
+  enum Blend { DIVIDE_ONLY, MIXED, WAVE_ONLY };
+  const auto render = [&](Blend blend) __attribute__((always_inline)) {
+    const bool wave_only = blend == WAVE_ONLY;
+    const bool divide_only = blend == DIVIDE_ONLY;
+    for (int note = 0; note < kChordNumVoices; ++note) {
+      float wavetable_amount = wave_only ? 1.0f : divide_only ? 0.0f :
+          50.0f * (morph_lp_ - fade_point[note]);
+      if (blend == MIXED) {
+        wavetable_amount = FiniteClamp(wavetable_amount, 0.0f, 1.0f);
+      }
+
+      float divide_down_amount = 1.0f - wavetable_amount;
+      float* destination = (1 << note) & aux_note_mask ? aux : out;
+
+      float note_f0 = f0 * ratios[note];
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Round the note pitch before applying the wavetable detune.
+      if (wave_only) __asm__("" : "+r"(note_f0));
+#endif
+      float divide_down_gain = 4.0f - note_f0 * 32.0f;
+      divide_down_gain = FiniteClamp(divide_down_gain, 0.0f, 1.0f);
+      divide_down_amount *= divide_down_gain;
+
+      if (wavetable_amount) {
+        wavetable_voice_[note].RenderChord(
+            note_f0 * 1.004f,
+            note_amplitudes[note] * wavetable_amount,
+            waveform,
+            wavetable,
+            destination,
+            size);
+      }
+
+      if (!wave_only && divide_down_amount) {
+        divide_down_voice_[note].RenderPrepared(
+            note_f0,
+            &drawbars,
+            note_amplitudes[note] * divide_down_amount,
+            destination,
+            size);
+      }
+    }
+  };
+  if (wavetable_only) {
+    render(WAVE_ONLY);
+  } else if (morph_lp_ <= 0.47f) {
+    render(DIVIDE_ONLY);
+  } else {
+    render(MIXED);
+  }
+  
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
   for (size_t i = 0; i < size; ++i) {
     out[i] += aux[i];
     aux[i] *= 3.0f;

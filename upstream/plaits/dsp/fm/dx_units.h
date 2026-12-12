@@ -67,10 +67,18 @@ inline float Pow2Fast(float x) {
     return r.f;
   }
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // At exact negative integers the old split used a fraction of 1.
+  // The polynomial returns exactly 2 there, equal to carrying into
+  // the exponent and using a fraction of 0.
+  int32_t x_integral;
+  __asm__("%0 = ftoi(%1) (floor)" : "=r"(x_integral) : "r"(x));
+#else
   int32_t x_integral = static_cast<int32_t>(x);
   if (x < 0.0f) {
     --x_integral;
   }
+#endif
   x -= static_cast<float>(x_integral);
 
   if (order == 1) {

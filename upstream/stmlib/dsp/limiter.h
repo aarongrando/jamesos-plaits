@@ -52,13 +52,32 @@ class Limiter {
     peak_ = 0.5f;
   }
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((noinline))
+#endif
   void Process(float pre_gain, float* in_out, size_t size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // The R3 output path divides the sample directly. Keep the peak
+    // local and perform that division only during gain reduction.
+    float peak = peak_;
+    while (size--) {
+#pragma clang fp reassociate(off)
+      float s = *in_out * pre_gain;
+      SLOPE(peak, __builtin_fabsf(s), 0.05f, 0.00002f);
+      if (__builtin_expect(peak > 1.0f, 0)) {
+        s /= peak;
+      }
+      *in_out++ = s * 0.8f;
+    }
+    peak_ = peak;
+#else
     while (size--) {
       float s = *in_out * pre_gain;
       SLOPE(peak_, __builtin_fabsf(s), 0.05f, 0.00002f);
       float gain = (peak_ <= 1.0f ? 1.0f : LimiterReciprocal(peak_));
       *in_out++ = s * gain * 0.8f;
     }
+#endif
   }
 
  private:

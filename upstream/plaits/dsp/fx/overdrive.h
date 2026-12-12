@@ -46,7 +46,38 @@ class Overdrive {
     post_gain_ = 0.0f;
   }
   
-  void Process(float drive, float* in_out, size_t size) {
+  // Keep the half-drive offset with the transfer function. R3 folds it
+  // into the squashing curve before the drive value is rounded.
+  __attribute__((noinline)) void ProcessKick(
+      float amount, float* in_out, size_t size) {
+    Process(0.5f + 0.5f * amount, in_out, size);
+  }
+
+  __attribute__((always_inline)) inline void Process(
+      float drive, float* in_out, size_t size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // At minimum drive both targets are constants. A rounded step
+    // which leaves each gain unchanged repeats for the entire block.
+    if (drive == 0.5f && size) {
+#pragma clang fp reassociate(off)
+      const float nominal = 1.0f / stmlib::SoftClip(
+          0.33f + 0.75f * (0.375f - 0.33f));
+      const float pre = pre_gain_;
+      const float post = post_gain_;
+      const float n = static_cast<float>(size);
+      if (pre + (0.375f - pre) / n == pre &&
+          post + (nominal - post) / n == post) {
+        while (size--) {
+          const float x = pre * *in_out;
+          const float sq = x * x;
+          const float sample = __builtin_expect(__builtin_fabsf(x) > 3.0f, 0)
+              ? __builtin_copysignf(1.0f, x) : (x * (sq + 27.0f)) / (9.0f * sq + 27.0f);
+          *in_out++ = sample * post;
+        }
+        return;
+      }
+    }
+#endif
     const float drive_2 = drive * drive;
     const float pre_gain_a = drive * 0.5f;
     const float pre_gain_b = drive_2 * drive_2 * drive * 24.0f;
@@ -67,7 +98,14 @@ class Overdrive {
     
     while (size--) {
       float pre = pre_gain_modulation.Next() * *in_out;
-      *in_out++ = stmlib::SoftClip(pre) * post_gain_modulation.Next();
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      const float sample = __builtin_expect(__builtin_fabsf(pre) > 3.0f, 0)
+          ? __builtin_copysignf(1.0f, pre)
+          : stmlib::SoftLimit(pre);
+#else
+      const float sample = stmlib::SoftClip(pre);
+#endif
+      *in_out++ = sample * post_gain_modulation.Next();
     }
   }
   

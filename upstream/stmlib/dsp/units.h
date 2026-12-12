@@ -46,10 +46,24 @@ extern const float lut_pitch_ratio_low[257];
 
 STMLIB_VCF_UNITS_INLINE float SemitonesToRatio(float semitones) {
   float pitch = semitones + 128.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The table selects whole semitones and 1/256-semitone steps.
+  // Scaling the nonnegative pitch by a power of two before truncation
+  // leaves both indices unchanged. Keep the multiply after rounding
+  // pitch so the compiler cannot rescale the caller's additions.
+  int32_t position;
+  {
+#pragma clang fp reassociate(off)
+    position = static_cast<int32_t>(pitch * 256.0f);
+  }
+  return lut_pitch_ratio_high[position >> 8] *
+      lut_pitch_ratio_low[position & 255];
+#else
   MAKE_INTEGRAL_FRACTIONAL(pitch)
 
   return lut_pitch_ratio_high[pitch_integral] * \
       lut_pitch_ratio_low[static_cast<int32_t>(pitch_fractional * 256.0f)];
+#endif
 }
 
 #undef STMLIB_VCF_UNITS_INLINE

@@ -61,8 +61,17 @@ void ModalEngine::Render(
         profile, BR_AUDIO_MODEL_SUBSTAGE_ID_PREP);
   }
 #endif
-  fill(&out[0], &out[size], 0.0f);
-  fill(&aux[0], &aux[size], 0.0f);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(8)
+#endif
+  for (size_t i = 0; i < size; ++i) out[i] = 0.0f;
+  // The auxiliary output is the excitation itself. Render directly
+  // into it unless the two outputs overlap.
+  const uintptr_t a = reinterpret_cast<uintptr_t>(aux);
+  const uintptr_t b = reinterpret_cast<uintptr_t>(out);
+  const bool separate =
+      size && (a < b ? b - a : a - b) >= size * sizeof(float);
+  if (!separate) fill(&aux[0], &aux[size], 0.0f);
   /* Match the 44.1 kHz time constant for each smoothing update. */
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
   const float harmonics_smoothing = 0.0137551406f;
@@ -125,9 +134,9 @@ void ModalEngine::Render(
 #if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
       profile,
 #endif
-      temp_buffer_,
+      separate ? aux : temp_buffer_,
       out,
-      aux,
+      separate ? nullptr : aux,
       size);
 }
 

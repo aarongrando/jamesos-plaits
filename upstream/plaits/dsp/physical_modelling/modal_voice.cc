@@ -103,7 +103,10 @@ void ModalVoice::Render(
       temp[i] = Dust(dust_f) * (4.0f - dust_f * 3.0f) * accent;
     }
   } else {
-    fill(&temp[0], &temp[size], 0.0f);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(8)
+#endif
+    for (size_t i = 0; i < size; ++i) temp[i] = 0.0f;
     if (trigger) {
       const float attenuation = 1.0f - damping * 0.5f;
       const float amplitude = (0.12f + 0.08f * accent) * attenuation;
@@ -126,8 +129,11 @@ void ModalVoice::Render(
         profile, BR_AUDIO_MODEL_SUBSTAGE_ID_AUX_COPY);
   }
 #endif
-  for (size_t i = 0; i < size; ++i) {
-    aux[i] += temp[i];
+  // A null aux means temp already points to the auxiliary output.
+  if (aux) {
+    for (size_t i = 0; i < size; ++i) {
+      aux[i] += temp[i];
+    }
   }
 
 #if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG

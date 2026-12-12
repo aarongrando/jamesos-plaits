@@ -35,6 +35,7 @@
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
 
+#include "plaits/dsp/dsp.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
 
 namespace plaits {
@@ -118,7 +119,7 @@ class ZOscillator {
         phase_shift = 0.25f + mode * 1.50f;
       } else if (mode < 0.666f) {
         phase_shift = 0.7495f - (mode - 0.33f) * 0.75f;
-        offset = -Sine(phase_shift);
+        offset = -SamplePhase<false>(phase_shift);
       } else {
         phase_shift = 0.7495f - (mode - 0.33f) * 0.75f;
         offset = 0.001f;
@@ -134,18 +135,13 @@ class ZOscillator {
         discontinuity_phase += two_f0;
         carrier_phase += f0;
 
-        if (discontinuity_phase >= 1.0f) {
+        if (__builtin_expect(discontinuity_phase >= 1.0f, 0)) {
           discontinuity_phase -= 1.0f;
           const float reset_time = discontinuity_phase / two_f0;
 
           float carrier_phase_before = carrier_phase >= 1.0f ? 1.0f : 0.5f;
           float carrier_phase_after = carrier_phase >= 1.0f ? 0.0f : 0.5f;
-          float before = Z(
-              carrier_phase_before,
-              1.0f,
-              formant_phase + (1.0f - reset_time) * f1,
-              carrier_shape,
-              mode);
+          float before = BeforeReset(carrier_phase_before, carrier_shape, offset);
           float after = Z(
               carrier_phase_after, 0.0f, 0.0f, carrier_shape, mode);
           float discontinuity = after - before;
@@ -163,23 +159,24 @@ class ZOscillator {
           }
         }
 
+        *out++ = this_sample;
         if (carrier_phase >= 1.0f) {
           carrier_phase -= 1.0f;
         }
 
-        float ramp_down = 0.5f * (1.0f + Sine(0.5f * discontinuity_phase + 0.25f));
-        const float discontinuity = Sine(formant_phase + phase_shift);
+        float ramp_down = 0.5f *
+            (1.0f + SamplePhase<false>(0.5f * discontinuity_phase + 0.25f));
+        const float discontinuity = SamplePhase<true>(formant_phase + phase_shift);
         float contour;
         if (shape_low) {
           if (carrier_phase >= 0.5f) {
             ramp_down *= shape_2;
           }
-          contour = 1.0f + (Sine(carrier_phase + 0.25f) - 1.0f) * shape_2;
+          contour = 1.0f + (SamplePhase<true>(carrier_phase + 0.25f) - 1.0f) * shape_2;
         } else {
-          contour = Sine(carrier_phase + shape_half);
+          contour = SamplePhase<true>(carrier_phase + shape_half);
         }
         next_sample += (ramp_down * (offset + discontinuity) - offset) * contour;
-        *out++ = this_sample;
       }
     } else {
       stmlib::ParameterInterpolator carrier_frequency_modulation(
@@ -191,61 +188,70 @@ class ZOscillator {
       stmlib::ParameterInterpolator mode_modulation(
           &mode_, mode, size);
 
-      while (size--) {
-        float this_sample = next_sample;
-        next_sample = 0.0f;
+      auto render = [&](bool may_reset) __attribute__((always_inline)) {
+        while (size--) {
+          float this_sample = next_sample;
+          next_sample = 0.0f;
 
-        const float f0 = carrier_frequency_modulation.Next();
-        const float f1 = formant_frequency_modulation.Next();
+          const float f0 = carrier_frequency_modulation.Next();
+          const float f1 = formant_frequency_modulation.Next();
 
-        discontinuity_phase += 2.0f * f0;
-        carrier_phase += f0;
-        const bool reset = discontinuity_phase >= 1.0f;
+          discontinuity_phase += 2.0f * f0;
+          carrier_phase += f0;
+          const bool reset = may_reset && discontinuity_phase >= 1.0f;
 
-        if (reset) {
-          discontinuity_phase -= 1.0f;
-          const float reset_time = discontinuity_phase / (2.0f * f0);
+          if (__builtin_expect(reset, 0)) {
+            discontinuity_phase -= 1.0f;
+            const float reset_time = discontinuity_phase / (2.0f * f0);
 
-          float carrier_phase_before = carrier_phase >= 1.0f ? 1.0f : 0.5f;
-          float carrier_phase_after = carrier_phase >= 1.0f ? 0.0f : 0.5f;
-          float before = Z(
-              carrier_phase_before,
-              1.0f,
-              formant_phase + (1.0f - reset_time) * f1,
-              carrier_shape_modulation.subsample(1.0f - reset_time),
-              mode_modulation.subsample(1.0f - reset_time));
-          float after = Z(
-              carrier_phase_after,
-              0.0f,
-              0.0f,
-              carrier_shape_modulation.subsample(1.0f),
-              mode_modulation.subsample(1.0f));
-          float discontinuity = after - before;
-          this_sample += discontinuity * stmlib::ThisBlepSample(reset_time);
-          next_sample += discontinuity * stmlib::NextBlepSample(reset_time);
-          formant_phase = reset_time * f1;
+            float carrier_phase_before = carrier_phase >= 1.0f ? 1.0f : 0.5f;
+            float carrier_phase_after = carrier_phase >= 1.0f ? 0.0f : 0.5f;
+            float before = BeforeReset(
+                carrier_phase_before,
+                carrier_shape_modulation.subsample(1.0f - reset_time),
+                Offset(mode_modulation.subsample(1.0f - reset_time)));
+            float after = Z(
+                carrier_phase_after,
+                0.0f,
+                0.0f,
+                carrier_shape_modulation.subsample(1.0f),
+                mode_modulation.subsample(1.0f));
+            float discontinuity = after - before;
+            this_sample += discontinuity * stmlib::ThisBlepSample(reset_time);
+            next_sample += discontinuity * stmlib::NextBlepSample(reset_time);
+            formant_phase = reset_time * f1;
 
-          if (carrier_phase > 1.0f) {
-            carrier_phase = discontinuity_phase * 0.5f;
+            if (carrier_phase > 1.0f) {
+              carrier_phase = discontinuity_phase * 0.5f;
+            }
+          } else {
+            formant_phase += f1;
+            if (formant_phase >= 1.0f) {
+              formant_phase -= 1.0f;
+            }
           }
-        } else {
-          formant_phase += f1;
-          if (formant_phase >= 1.0f) {
-            formant_phase -= 1.0f;
+
+          *out++ = this_sample;
+          if (carrier_phase >= 1.0f) {
+            carrier_phase -= 1.0f;
           }
-        }
 
-        if (carrier_phase >= 1.0f) {
-          carrier_phase -= 1.0f;
+          next_sample += Z(
+              carrier_phase,
+              discontinuity_phase,
+              formant_phase,
+              carrier_shape_modulation.Next(),
+              mode_modulation.Next());
         }
-
-        next_sample += Z(
-            carrier_phase,
-            discontinuity_phase,
-            formant_phase,
-            carrier_shape_modulation.Next(),
-            mode_modulation.Next());
-        *out++ = this_sample;
+      };
+      // The reset phase advances at twice the carrier frequency. Leave a
+      // 0.0001 cycle margin for the rounded pitch ramp and phase additions.
+      const float max_f0 = std::max(carrier_frequency_, carrier_frequency);
+      if (size <= kMaxBlockSize &&
+          discontinuity_phase + 2.0f * size * max_f0 < 0.9999f) {
+        render(false);
+      } else {
+        render(true);
       }
     }
 
@@ -263,34 +269,70 @@ class ZOscillator {
   }
 
  private:
-  __attribute__((noinline)) float Z(float c, float d, float f, float shape, float mode) {
-    float ramp_down = 0.5f * (1.0f + Sine(0.5f * d + 0.25f));
+  // Keep two table bases for R3 scaled loads of adjacent samples.
+  // This avoids rebuilding the address of the second tap per lookup.
+  template<bool wrap>
+  __attribute__((always_inline)) static inline float SamplePhase(float phase) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    const float cell = phase * kSineLUTSize;
+    MAKE_INTEGRAL_FRACTIONAL(cell);
+    const int index = wrap
+        ? cell_integral & ((1 << kSineLUTBits) - 1)
+        : cell_integral;
+    const float a = lut_sine[index];
+    const float* second = lut_sine + 1;
+    __asm__("" : "+r"(second));
+    return a + (second[index] - a) * cell_fractional;
+#else
+    return wrap ? SineWrappedCell(phase) : SineNoWrap(phase);
+#endif
+  }
+
+  __attribute__((noinline)) static float Z(
+      float c, float d, float f, float shape, float mode) {
+    float ramp_down = 0.5f * (1.0f + SamplePhase<false>(0.5f * d + 0.25f));
     
     float offset;
     float phase_shift;
-    if (mode < 0.333f) {
+    if (__builtin_expect(mode < 0.333f, 0)) {
       offset = 1.0f;
       phase_shift = 0.25f + mode * 1.50f;
-    } else if (mode < 0.666f) {
+    } else if (__builtin_expect(mode < 0.666f, 1)) {
       phase_shift = 0.7495f - (mode - 0.33f) * 0.75f;
-      offset = -Sine(phase_shift);
+      offset = -SamplePhase<false>(phase_shift);
     } else {
       phase_shift = 0.7495f - (mode - 0.33f) * 0.75f;
       offset = 0.001f;
     }
     
-    float discontinuity = Sine(f + phase_shift);
+    float discontinuity = SamplePhase<true>(f + phase_shift);
     float contour;
     if (shape < 0.5f) {
       shape *= 2.0f;
       if (c >= 0.5f) {
         ramp_down *= shape;
       }
-      contour = 1.0f + (Sine(c + 0.25f) - 1.0f) * shape;
+      contour = 1.0f + (SamplePhase<true>(c + 0.25f) - 1.0f) * shape;
     } else {
-      contour = Sine(c + shape * 0.5f);
+      contour = SamplePhase<true>(c + shape * 0.5f);
     }
     return (ramp_down * (offset + discontinuity) - offset) * contour;
+  }
+
+  static inline float Offset(float mode) {
+    if (mode < 0.333f) return 1.0f;
+    if (mode >= 0.666f) return 0.001f;
+    return -SamplePhase<false>(0.7495f - (mode - 0.33f) * 0.75f);
+  }
+
+  static inline float BeforeReset(float c, float shape, float offset) {
+    // The ramp has reached zero at phase 1, so the formant drops out.
+    // The carrier is at 0.5 or 1.0. Below half shape the contour sine
+    // is therefore exactly -1 or +1, respectively.
+    const float contour = shape < 0.5f
+        ? (c < 1.0f ? 1.0f - 4.0f * shape : 1.0f)
+        : SamplePhase<true>(c + shape * 0.5f);
+    return -offset * contour;
   }
 
   // Oscillator state.

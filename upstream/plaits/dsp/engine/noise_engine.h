@@ -52,12 +52,12 @@ class NoiseEngine : public Engine {
   
  private:
   ClockedNoise clocked_noise_[2];
-  stmlib::Svf lp_hp_filter_;
-  stmlib::Svf bp_filter_;
+  float cached_g0_, cached_rg0_, cached_h0_;
+  float cached_g1_, cached_rg1_, cached_h1_;
+  float cached_gain_;
   
-  // Integrator states; the Svf objects above only supply coefficients. The
-  // first band-pass filter always had the low-pass/high-pass filter's
-  // coefficients and input, so its state would equal this one: it is not kept.
+  // The first band-pass and the multimode output share one integrator
+  // pair. The second band-pass has independent state.
   float lp_hp_state_1_, lp_hp_state_2_;
   float bp_state_1_, bp_state_2_;
 

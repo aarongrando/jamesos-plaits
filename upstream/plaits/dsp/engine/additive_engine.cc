@@ -49,7 +49,7 @@
   RenderTripleRamBridge<12, 1>(oscillator, high, companion, __VA_ARGS__)
 #else
 #define FM1_HARMONIC_RENDER_TRIPLE(oscillator, high, companion, ...) \
-  oscillator.RenderTriple<1>(high, companion, __VA_ARGS__)
+  oscillator.RenderTriple<1, kOrganMask>(high, companion, __VA_ARGS__)
 #endif
 
 
@@ -59,15 +59,17 @@ using namespace std;
 using namespace stmlib;
 
 inline float FastAmplitudeSine(float phase) {
-  // The bump phase is non-negative and bounded by the model controls. Fold it
-  // to one half-cycle, then correct the parabolic sine with a cubic term.
   const int32_t integral = static_cast<int32_t>(phase);
   const float wrapped = phase - static_cast<float>(integral);
-  const bool positive = wrapped <= 0.5f;
-  const float x = positive ? wrapped : 1.0f - wrapped;
-  const float y = 16.0f * x * (0.5f - x);
+  // Phase starts at 0.25, so every fractional phase is a multiple of
+  // 2^-25. Distances up to a half cycle are exact on that grid.
+  // Fold once and use the sign of the distance for the final polarity.
+  const float signed_distance = 0.5f - wrapped;
+  const float distance = __builtin_fabsf(signed_distance);
+  const float x = 0.5f - distance;
+  const float y = 16.0f * x * distance;
   const float corrected = y + 0.225f * (y * y - y);
-  return positive ? corrected : -corrected;
+  return __builtin_copysignf(corrected, signed_distance);
 }
 
 namespace {
@@ -99,16 +101,27 @@ inline uint32_t HarmonicFloatBits(float value) {
   __builtin_memcpy(&bits, &value, sizeof(bits));
   return bits;
 }
+__attribute__((noinline))
 void ComputeCachedTargets(float centroid, float slope, float bumps,
                           float* targets, size_t count,
                           float shared_margin) {
   const float n = static_cast<float>(count) - 1.0f;
   const float margin = shared_margin;
   const float center = centroid * (n + margin) - 0.5f * margin;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Both callers request a whole number of groups of four (24 or 8).
+  __builtin_assume((count & 3) == 0);
+#pragma clang loop unroll_count(4)
+#endif
   for (size_t i = 0; i < count; ++i) {
     float order = __builtin_fabsf(static_cast<float>(i) - center) * slope;
     float gain = 1.0f - order;
-    gain += __builtin_fabsf(gain);
+    // gain + abs(gain) vanishes outside the bump, for any sine phase.
+    if (__builtin_expect(gain <= 0.0f, 0)) {
+      targets[i] = 0.0f;
+      continue;
+    }
+    gain += gain;
     gain *= gain;
     float b = 0.25f + order * bumps;
     float bump_factor = 1.0f + FastAmplitudeSine(b);
@@ -119,7 +132,41 @@ void ComputeCachedTargets(float centroid, float slope, float bumps,
   }
 }
 void ApplyCachedTargets(float* amplitudes, const int* indices, size_t count,
-                        const float* targets) {
+                        const float* targets, int steps = 1) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    PLAITS_INTERNAL_SAMPLE_RATE == 44100
+  // Only integer_harmonics has 24 entries, already in contiguous order.
+  // Keep the R3 sum in that order and the original per-partial division.
+  if (count == 24) {
+#pragma clang fp reassociate(off)
+    float sum = 0.001f;
+#pragma clang loop unroll_count(8)
+    for (int i = 0; i < 24; ++i) {
+      float a = amplitudes[i];
+      const float d = targets[i] - a;
+      a += d * 0.001f;
+      amplitudes[i] = a;
+      sum += a;
+    }
+    // A 24-frame render smooths twice. Each second step only needs
+    // its own normalized amplitude and the completed first sum. Keep
+    // that division, then smooth before writing the amplitude back.
+    if (steps == 2) {
+      const float previous_sum = sum;
+      sum = 0.001f;
+#pragma clang loop unroll_count(8)
+      for (int i = 0; i < 24; ++i) {
+        float a = amplitudes[i] / previous_sum;
+        a += (targets[i] - a) * 0.001f;
+        amplitudes[i] = a;
+        sum += a;
+      }
+    }
+#pragma clang loop unroll_count(8)
+    for (int i = 0; i < 24; ++i) amplitudes[i] /= sum;
+    return;
+  }
+#endif
   float sum = 0.001f;
   for (size_t i = 0; i < count; ++i) {
     const int j = indices[i];
@@ -145,6 +192,7 @@ void ApplyCachedTargets(float* amplitudes, const int* indices, size_t count,
 PLAITS_COLD_INIT_ATTR void AdditiveEngine::Init(BufferAllocator* allocator) {
   amplitudes_ = allocator->Allocate<float>(kCacheAllocationCount);
   amplitudes_[kCacheMetadataOffset + 3] = 0.0f;
+  last_target_frequency_ = 0.0f;
   for (int i = 0; i < kNumHarmonicOscillators; ++i) {
     harmonic_oscillator_[i].Init();
   }
@@ -156,6 +204,7 @@ PLAITS_COLD_INIT_ATTR void AdditiveEngine::Reset() {
       &amplitudes_[kNumHarmonics],
       0.0f);
   amplitudes_[kCacheMetadataOffset + 3] = 0.0f;
+  last_target_frequency_ = 0.0f;
 }
 
 void AdditiveEngine::UpdateAmplitudes(
@@ -232,9 +281,17 @@ const int integer_harmonics[24] = {
   16, 17, 18, 19, 20, 21, 22, 23
 };
 
-const int organ_harmonics[8] = {
+constexpr int organ_harmonics[8] = {
   0, 1, 2, 3, 5, 7, 9, 11
 };
+
+// Reset clears all twelve organ amplitudes. Only the eight indices
+// above ever acquire targets, so the others remain zero for every ramp.
+constexpr uint32_t OrganMask(size_t count) {
+  return count ? (1u << organ_harmonics[count - 1]) | OrganMask(count - 1) : 0u;
+}
+constexpr uint32_t kOrganMask =
+    OrganMask(sizeof(organ_harmonics) / sizeof(organ_harmonics[0]));
 
 void AdditiveEngine::Render(
     const EngineParameters& parameters,
@@ -254,7 +311,7 @@ void AdditiveEngine::Render(
   float amplitude_reference[kNumHarmonics];
   __builtin_memcpy(amplitude_reference, amplitudes_, sizeof(amplitude_reference));
 #endif
-  float* const target_cache = &amplitudes_[kNumHarmonics];
+  float* const raw_targets = &amplitudes_[kNumHarmonics];
   float* const target_cache_metadata = &amplitudes_[kCacheMetadataOffset];
   const uint32_t key_centroid = HarmonicFloatBits(centroid);
   const uint32_t key_slope = HarmonicFloatBits(slope);
@@ -266,16 +323,16 @@ void AdditiveEngine::Render(
       (key_slope & 0x7f800000u) != 0x7f800000u &&
       (key_bumps & 0x7f800000u) != 0x7f800000u;
   bool target_cache_hit = false;
-  if (cache_inputs_valid && target_cache_metadata[3] == 1.0f) {
+  if (cache_inputs_valid && target_cache_metadata[3] != 0.0f) {
     uint32_t old_key[3];
     __builtin_memcpy(old_key, target_cache_metadata, sizeof(old_key));
     target_cache_hit = old_key[0] == key_centroid &&
         old_key[1] == key_slope && old_key[2] == key_bumps;
   }
   if (!target_cache_hit) {
-    ComputeCachedTargets(centroid, slope, bumps, target_cache, 24,
+    ComputeCachedTargets(centroid, slope, bumps, raw_targets, 24,
                          shared_margin);
-    ComputeCachedTargets(centroid, slope, bumps, target_cache + 24, 8,
+    ComputeCachedTargets(centroid, slope, bumps, raw_targets + 24, 8,
                          shared_margin);
     if (cache_inputs_valid) {
       const uint32_t key[3] = {key_centroid, key_slope, key_bumps};
@@ -348,47 +405,75 @@ void AdditiveEngine::Render(
 #else
   const int amplitude_steps = 1;
 #endif
-  for (int step = 0; step < amplitude_steps; ++step)
-    FM1_HARMONIC_UPDATE_AMPLITUDES(
-      centroid, slope, bumps, &amplitudes_[0], integer_harmonics, 24,
-      shared_margin, 0);
-  for (int step = 0; step < amplitude_steps; ++step)
-    FM1_HARMONIC_UPDATE_AMPLITUDES(
-      centroid, slope, bumps, &amplitudes_[24], organ_harmonics, 8,
-      shared_margin, 24);
+  // The last cache word is 0 for invalid, 1 for valid, or 1 + the
+  // number of steps proven to leave the entire spectrum unchanged.
+  // Compare all amplitudes bitwise before reusing a fixed point.
+  // A block with a different step count needs its own comparison.
+  const float fixed = static_cast<float>(1 + amplitude_steps);
+  const bool fixed_spectrum = target_cache_hit &&
+      target_cache_metadata[3] == fixed;
+  if (!fixed_spectrum) {
+    // Return the spectrum snapshot's stack space before the oscillator runs.
+    const auto update = [&](
+        float* amplitudes, int steps, bool compare) __attribute__((noinline)) {
+      const float* target_cache = amplitudes + kNumHarmonics;
+      float previous[kNumHarmonics];
+      if (compare) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(6)
+#endif
+        for (int i = 0; i < kNumHarmonics; ++i) previous[i] = amplitudes[i];
+      }
+#if !FM1_HARMONIC_CACHE_TEST && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && \
+    FM1_TOOLCHAIN_PI32V2_LLVM && PLAITS_INTERNAL_SAMPLE_RATE == 44100
+      ApplyCachedTargets(amplitudes, integer_harmonics, 24, target_cache, steps);
+#else
+      for (int step = 0; step < steps; ++step)
+        FM1_HARMONIC_UPDATE_AMPLITUDES(
+          centroid, slope, bumps, &amplitudes[0], integer_harmonics, 24,
+          shared_margin, 0);
+#endif
+      for (int step = 0; step < steps; ++step)
+        FM1_HARMONIC_UPDATE_AMPLITUDES(
+          centroid, slope, bumps, &amplitudes[24], organ_harmonics, 8,
+          shared_margin, 24);
 
-  // Keep the physical triple path as the default. The temporal experiment
-  // uses the existing paired low/AUX renderer and applies its bounded block
-  // recurrence to the aligned upper bank; steep pitch moves still fall back
-  // to the exact upper-bank renderer.
-#if FM1_HARMONIC_CLENSHAW
-  // OUT is the 24 integer harmonics and AUX the organ bank. The combined
-  // renderer leaves out the bank the caller does not read; the fallbacks
-  // below render both.
-  const bool clenshaw_rendered = FM1_HARMONIC_RENDER_TRIPLE(
+      if (compare) {
+        int i = 0;
+        for (; i < kNumHarmonics; ++i) {
+          if (HarmonicFloatBits(previous[i]) !=
+              HarmonicFloatBits(amplitudes[i])) break;
+        }
+        amplitudes[kCacheMetadataOffset + 3] =
+            i == kNumHarmonics ? static_cast<float>(1 + steps) : 1.0f;
+      }
+    };
+    update(amplitudes_, amplitude_steps, target_cache_hit);
+  }
+
+  // A bitwise fixed spectrum and identical pitch imply identical attenuated
+  // targets in all three banks. The oscillators still check their own cache
+  // validity, including after any fallback to individual renders.
+  const bool same_targets = fixed_spectrum &&
+      HarmonicFloatBits(last_target_frequency_) == HarmonicFloatBits(f0);
+  last_target_frequency_ = f0;
+
+  // MAIN combines the two integer banks. AUX carries the organ.
+  if (FM1_HARMONIC_RENDER_TRIPLE(
           harmonic_oscillator_[0], harmonic_oscillator_[1],
           harmonic_oscillator_[2], f0,
           &amplitudes_[0], out,
-          &amplitudes_[12], &amplitudes_[24], aux, size, parameters.skip);
-  if (clenshaw_rendered) {
+          &amplitudes_[12], &amplitudes_[24], aux, size, parameters.skip,
+          same_targets)) {
     return;
   }
-#endif
-  if (harmonic_oscillator_[0].HasSamePhaseAndFrequency(
-          harmonic_oscillator_[1]) &&
-      harmonic_oscillator_[0].RenderPair<1>(
-          harmonic_oscillator_[2], f0,
-          &amplitudes_[0], out, &amplitudes_[24], aux, size)) {
-    harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
-  } else if (!FM1_HARMONIC_RENDER_TRIPLE(
-          harmonic_oscillator_[0], harmonic_oscillator_[1],
-          harmonic_oscillator_[2], f0,
-          &amplitudes_[0], out,
-          &amplitudes_[12], &amplitudes_[24], aux, size)) {
-    harmonic_oscillator_[0].Render<1>(f0, &amplitudes_[0], out, size);
-    harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
-    harmonic_oscillator_[2].Render<1>(f0, &amplitudes_[24], aux, size);
-  }
+
+  // For a nonempty block, the paired path would require the same phase
+  // and frequency alignment and distinct outputs as the triple path.
+  // Fall back directly to the separate renders.
+  harmonic_oscillator_[0].Render<1>(f0, &amplitudes_[0], out, size);
+  harmonic_oscillator_[1].Render<13>(f0, &amplitudes_[12], out, size);
+  harmonic_oscillator_[2].Render<1>(f0, &amplitudes_[24], aux, size);
 #undef FM1_HARMONIC_UPDATE_AMPLITUDES
 }
 

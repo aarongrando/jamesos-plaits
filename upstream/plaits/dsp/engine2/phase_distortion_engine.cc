@@ -51,6 +51,46 @@ PLAITS_COLD_INIT_ATTR void PhaseDistortionEngine::Reset() {
   
 }
 
+// A BLEP correction after a suspended output resumes can leave a
+// negative phase even after the quarter-cycle offset. Interpolate
+// between the two surrounding cells, including across phase zero.
+struct SineCell {
+  float base;
+  float delta;
+};
+
+static inline SineCell ReadSineCell(float phase) {
+  const float cell = phase * kSineLUTSize;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  int lower;
+  __asm__("%0 = ftoi(%1) (floor)" : "=r"(lower) : "r"(cell));
+#else
+  const int lower = static_cast<int>(__builtin_floorf(cell));
+#endif
+  const float fraction = cell - static_cast<float>(lower);
+  int index = lower & ((1 << kSineLUTBits) - 1);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Keep the cell index intact for both scaled loads.
+  __asm__("" : "+r"(index));
+#endif
+  const float base = lut_sine[index];
+  return {base, (SineNextTap(index) - base) * fraction};
+}
+
+static inline float DownsamplePair(const float* phase) {
+  const SineCell a = ReadSineCell(phase[0] + 0.25f);
+  const SineCell b = ReadSineCell(phase[1] + 0.25f);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  {
+#pragma clang fp reassociate(off)
+    // Preserve the order of additions in the R3 two-sample mix.
+    return 0.5f * ((a.base + b.base + a.delta) + b.delta);
+  }
+#else
+  return 0.5f * ((a.base + a.delta) + (b.base + b.delta));
+#endif
+}
+
 void PhaseDistortionEngine::Render(
     const EngineParameters& parameters,
     float* out,
@@ -89,36 +129,28 @@ void PhaseDistortionEngine::Render(
     float* phase = main ? synced : free_running;
     float* destination = main ? out : aux;
     if (main) {
-      shaper_.RenderPhaseDistortion<true>(
+      shaper_.RenderPhaseDistortion<true, true>(
           f0, modulator_f, pw, amount, phase, 2 * size);
     } else {
-      modulator_.RenderPhaseDistortion<false>(
+      modulator_.RenderPhaseDistortion<false, true>(
           f0, modulator_f, pw, amount, phase, 2 * size);
     }
     for (size_t i = 0; i < size; ++i) {
-      const float s0 = Sine(*phase++ + 0.25f);
-      const float s1 = Sine(*phase++ + 0.25f);
-      destination[i] = 0.5f * (s0 + s1);
+      destination[i] = DownsamplePair(phase);
+      phase += 2;
     }
     return;
   }
-  shaper_.RenderPhaseDistortion<true>(
+  shaper_.RenderPhaseDistortion<true, true>(
       f0, modulator_f, pw, amount, synced, 2 * size);
-  modulator_.RenderPhaseDistortion<false>(
+  modulator_.RenderPhaseDistortion<false, true>(
       f0, modulator_f, pw, amount, free_running, 2 * size);
   
   for (size_t i = 0; i < size; ++i) {
-    // Naive 0.5x downsampling. The partial sums stay in locals: out/aux may
-    // alias the scratch buffer as far as the compiler knows.
-    // 0.5f * a + 0.5f * b == 0.5f * (a + b) exactly: the scaling is a power
-    // of two and the table values are far from the subnormal range.
-    const float b0 = Sine(*synced++ + 0.25f);
-    const float b1 = Sine(*synced++ + 0.25f);
-    out[i] = 0.5f * (b0 + b1);
-    
-    const float a0 = Sine(*free_running++ + 0.25f);
-    const float a1 = Sine(*free_running++ + 0.25f);
-    aux[i] = 0.5f * (a0 + a1);
+    out[i] = DownsamplePair(synced);
+    aux[i] = DownsamplePair(free_running);
+    synced += 2;
+    free_running += 2;
   }
 }
 

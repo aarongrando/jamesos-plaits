@@ -39,6 +39,18 @@ namespace plaits {
 
 namespace fm {
 
+// In the R3 six-op engine the bus, accumulator and feedback samples carry
+// the phase-modulation scale (2^32 / 64). Moving this exact power of two
+// to the block-rate amplitude ramp removes a multiply from every external
+// modulation input. SixOpEngine removes the scale at the final clipper.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+constexpr float kOperatorScale = 67108864.0f;
+constexpr uint32_t kOperatorLimitBits = 0x4d800000u;  // 4 * 2^26
+#else
+constexpr float kOperatorScale = 1.0f;
+constexpr uint32_t kOperatorLimitBits = 0x40800000u;  // 4
+#endif
+
 struct Operator {
   enum ModulationSource {
     MODULATION_SOURCE_EXTERNAL = -2,
@@ -75,11 +87,13 @@ __attribute__((always_inline)) inline float MinLikeStd(float a, float b) {
 // amplitude in registers in the sample loop (the former local arrays stayed in
 // memory on the device). Same operations in the same order as before.
 struct OperatorRun {
-  __attribute__((always_inline)) inline void Load(Operator* op, float f, float a, float scale) {
+  __attribute__((always_inline)) inline void Load(
+      Operator* op, float f, float a, float scale, bool divide = false) {
     frequency = static_cast<uint32_t>(MinLikeStd(f, 0.5f) * 4294967296.0f);
     phase = op->phase;
     amplitude = op->amplitude;
-    amplitude_increment = (MinLikeStd(a, 4.0f) - amplitude) * scale;
+    const float delta = MinLikeStd(a, 4.0f) * kOperatorScale - amplitude;
+    amplitude_increment = divide ? delta / scale : delta * scale;
   }
   __attribute__((always_inline)) inline void Store(Operator* op) const {
     op->phase = phase;
@@ -87,8 +101,19 @@ struct OperatorRun {
   }
   __attribute__((always_inline)) inline float Step(float pm, bool keep_phase_word) {
     phase += frequency;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    uint32_t p = phase + (static_cast<uint32_t>(pm + 32.0f * kOperatorScale) << 6);
+    if (keep_phase_word) __asm__("" : "+r"(p));
+    pm = SinePhaseWord(p) * amplitude;
+#else
     pm = SinePM(phase, pm, keep_phase_word) * amplitude;
-    amplitude += amplitude_increment;
+#endif
+    {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#endif
+      amplitude += amplitude_increment;
+    }
     return pm;
   }
   uint32_t frequency;
@@ -98,10 +123,7 @@ struct OperatorRun {
 };
 
 template<int n, int modulation_source, bool additive>
-#if defined(FM1_DEVICE)
-__attribute__((section(".ram_audio.fm1_plaits")))
-#endif
-void RenderOperators(
+__attribute__((always_inline)) inline void RenderOperatorBlock(
     Operator* ops,
     const float* f,
     const float* a,
@@ -119,14 +141,28 @@ void RenderOperators(
   }
 
   OperatorRun r0, r1, r2;
-  const float s = 1.0f / float(size);
-  r0.Load(&ops[0], f[0], a[0], s);
-  if (n > 1) r1.Load(&ops[1], f[1], a[1], s);
+  // Single-operator R3 calls compute their ramp with one division.
+  // When fusing two of them, preserve that rounding for each operator.
+  // The existing multi-operator feedback paths share a reciprocal.
+  constexpr bool cascade = n == 2 && modulation_source < 0;
+  const float s = cascade ? float(size) : 1.0f / float(size);
+  r0.Load(&ops[0], f[0], a[0], s, cascade);
+  if (n > 1) r1.Load(&ops[1], f[1], a[1], s, cascade);
   if (n > 2) r2.Load(&ops[2], f[2], a[2], s);
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // DX feedback depth is 0 (off) or 1..7. For a nonzero depth,
+  // (1 << depth) / 512 is exactly 2^(depth - 9).
+  const uint32_t scale_bits = fb_amount
+      ? (118u + static_cast<uint32_t>(fb_amount)) << 23 : 0u;
+  float fb_scale;
+  __builtin_memcpy(&fb_scale, &scale_bits, sizeof fb_scale);
+  constexpr bool paired = n == 1 || cascade;
+#else
   const float fb_scale = fb_amount ? float(1 << fb_amount) / 512.0f : 0.0f;
-
-  while (size--) {
+  constexpr bool paired = false;
+#endif
+  auto render_sample = [&](bool first) __attribute__((always_inline)) {
     float pm = 0.0f;
     if (modulation_source >= Operator::MODULATION_SOURCE_FEEDBACK) {
       pm = (previous_0 + previous_1) * fb_scale;
@@ -157,8 +193,34 @@ void RenderOperators(
     } else {
       *out++ = pm;
     }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (paired && first) {
+      // Keep one running phase and post-incremented pointers instead
+      // of parallel induction variables that spill the R3 registers.
+      __asm__("" : "+r"(r0.phase));
+      __asm__("" : "+r"(out));
+      if (modulation_source == Operator::MODULATION_SOURCE_EXTERNAL) {
+        __asm__("" : "+r"(modulation));
+      }
+    }
+#endif
+  };
+  if (paired && size) {
+    // Enter halfway through the first pair for odd lengths. Sharing
+    // this body fits the existing renderers in audio RAM and leaves one
+    // loop branch per pair, including for in-place modulation.
+    // Both entries write exactly one sample. Compare the advanced output
+    // pointer to the end, saving a separate countdown for each pair.
+    float* const end = out + size;
+    if (size & 1) goto last;
+    do {
+      render_sample(true);
+    last:
+      render_sample(false);
+    } while (out != end);
+  } else {
+    while (size--) render_sample(false);
   }
-  
   r0.Store(&ops[0]);
   if (n > 1) r1.Store(&ops[1]);
   if (n > 2) r2.Store(&ops[2]);
@@ -167,6 +229,25 @@ void RenderOperators(
     fb_state[0] = previous_0;
     fb_state[1] = previous_1;
   }
+}
+
+// Keep the original eight callbacks in audio RAM. The optional
+// feedforward cascades use the same body directly from flash.
+template<int n, int modulation_source, bool additive>
+#if defined(FM1_DEVICE)
+__attribute__((section(".ram_audio.fm1_plaits")))
+#endif
+void RenderOperators(
+    Operator* ops,
+    const float* f,
+    const float* a,
+    float* fb_state,
+    int fb_amount,
+    const float* modulation,
+    float* out,
+    size_t size) {
+  RenderOperatorBlock<n, modulation_source, additive>(
+      ops, f, a, fb_state, fb_amount, modulation, out, size);
 }
 
 #ifndef FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
@@ -186,9 +267,9 @@ inline bool TryRenderFeedbackZero(Operator* op, const float* f, const float* a,
   uint32_t frequency_bits;
   __builtin_memcpy(&frequency_bits, f, sizeof frequency_bits);
   if (size != 24u || frequency_bits > 0x3f000000u ||
-      !FeedbackZeroMagnitudeAtMost(feedback[0], 0x40800000u) ||
-      !FeedbackZeroMagnitudeAtMost(feedback[1], 0x40800000u) ||
-      !FeedbackZeroMagnitudeAtMost(op->amplitude, 0x40800000u) ||
+      !FeedbackZeroMagnitudeAtMost(feedback[0], kOperatorLimitBits) ||
+      !FeedbackZeroMagnitudeAtMost(feedback[1], kOperatorLimitBits) ||
+      !FeedbackZeroMagnitudeAtMost(op->amplitude, kOperatorLimitBits) ||
       !FeedbackZeroMagnitudeAtMost(*a, 0x40800000u)) return false;
   /* This call crosses the target XIP/RAM boundary; a volatile function
    * pointer forces an absolute indirect call on PI32V2. */

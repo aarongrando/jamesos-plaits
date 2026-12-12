@@ -72,6 +72,14 @@ class ChordWavetableVoice {
   static const size_t kTableSize = 128;
   static const size_t kNumWaves = 15;
 
+  static inline float InterpolateWave(
+      const int16_t* table, int i, float f) {
+    // A signed 16-bit pair and their difference fit exactly in a float.
+    // Subtract before conversion to shorten the FP dependency chain.
+    const int32_t a = table[i];
+    return float(a) + float(int32_t(table[i + 1]) - a) * f;
+  }
+
   template<bool first_wave_only>
   __attribute__((always_inline)) inline void RenderImpl(
       float frequency,
@@ -80,18 +88,20 @@ class ChordWavetableVoice {
       const int16_t* const* wavetable,
       float* __restrict out,
       size_t size) {
-    CONSTRAIN(frequency, 0.0000001f, kMaxFrequency)
+    frequency = FiniteClamp(frequency, 0.0000001f, kMaxFrequency);
     amplitude *= 1.0f - 2.0f * frequency;
     amplitude *= 1.0f / (frequency * 131072.0f);
 
-    const float inv_size = static_cast<float>(size);
+    const float frames = static_cast<float>(size);
+    // Phase and frequency are in table samples. Scaling by 128 is exact
+    // and removes two multiplications from each iteration.
     float f0 = frequency_;
-    const float f0_step = (frequency - f0) / inv_size;
+    const float f0_step = (frequency * float(kTableSize) - f0) / frames;
     float amp = amplitude_;
-    const float amp_step = (amplitude - amp) / inv_size;
+    const float amp_step = (amplitude - amp) / frames;
     float wave = waveform_;
     const float wave_target = waveform * float(kNumWaves - 1.0001f);
-    const float wave_step = (wave_target - wave) / inv_size;
+    const float wave_step = (wave_target - wave) / frames;
 
     float lp = lp_;
     float phase = phase_;
@@ -99,14 +109,14 @@ class ChordWavetableVoice {
     float d_prev = diff_previous_;
     while (size--) {
       f0 += f0_step;
-      const float cutoff = std::min(float(kTableSize) * f0, 1.0f);
+      const float cutoff = std::min(f0, 1.0f);
 
       phase += f0;
-      if (phase >= 1.0f) {
-        phase -= 1.0f;
+      if (phase >= float(kTableSize)) {
+        phase -= float(kTableSize);
       }
 
-      const float p = phase * float(kTableSize);
+      const float p = phase;
       MAKE_INTEGRAL_FRACTIONAL(p);
 
       float sample;
@@ -162,7 +172,6 @@ class ChordEngine : public Engine {
       bool* already_enveloped);
 
  private:
-  void ComputeRegistration(float registration, float* amplitudes);
   int ComputeChordInversion(
       float inversion,
       float* ratios,

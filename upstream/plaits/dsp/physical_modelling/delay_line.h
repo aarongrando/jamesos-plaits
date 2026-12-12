@@ -68,6 +68,10 @@ class DelayLine {
     return Read(delay);
   }
   
+  inline T ReadInteger(size_t delay) const {
+    return line_[(write_ptr_ + delay) % max_delay];
+  }
+
   inline const T Read(float delay) const {
     MAKE_INTEGRAL_FRACTIONAL(delay)
     const T a = line_[(write_ptr_ + delay_integral) % max_delay];

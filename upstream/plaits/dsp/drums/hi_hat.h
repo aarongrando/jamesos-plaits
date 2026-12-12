@@ -49,6 +49,7 @@
 #include "stmlib/utils/random.h"
 
 #include "plaits/dsp/dsp.h"
+#include "plaits/dsp/drums/kit_random.h"
 #include "plaits/dsp/oscillator/oscillator.h"
 
 /* Device-only placement of the call-free 808 metallic-noise loop in RAM code.
@@ -130,7 +131,7 @@ class SquareNoise {
     uint32_t phase[6];
     for (int i = 0; i < 6; ++i) {
       float f = f0 * ratios[i];
-      if (f >= 0.499f) f = 0.499f;
+      f = FiniteMin(f, 0.499f);
       increment[i] = static_cast<uint32_t>(f * 4294967296.0f);
       phase[i] = phase_[i];
     }
@@ -154,6 +155,11 @@ class SquareNoise {
           0xbf800000u, 0xbf2b851eu, 0xbeae147au, 0xbc23d700u,
           0x3ea3d70cu, 0x3f266668u, 0x3f7ae148u
       };
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Form the word index once. Otherwise R3 scales each bit to a
+      // byte offset separately, adding six masks in the phase loop.
+      __asm__ volatile("" : "+r"(noise));
+#endif
       float value;
       __builtin_memcpy(&value, &kSquareSumBits[noise], sizeof(value));
       *out++ = value;
@@ -198,7 +204,7 @@ class RingModNoise {
     std::fill(&out[0], &out[size], 0.0f);
 #endif
 
-    float inverse_f[3][2];
+    float inverse_f[3][2] = {};
     const bool use_fast_reciprocal = size == kMaxBlockSize;
     const float inverse_block_size = 1.0f / static_cast<float>(kMaxBlockSize);
     if (use_fast_reciprocal) {
@@ -214,27 +220,54 @@ class RingModNoise {
     // out = ((0 + q0 * w0) + q1 * w1) + q2 * w2, with q the squares and w the
     // saws. A square that holds one level L for the chunk gives q * w = L * w
     // exactly, so only its saw is rendered (by the unchanged saw code).
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // The square frequencies are at most 730 Hz, so even the full
+    // kit block is shorter than one period. RenderSteadyReciprocal
+    // always falls back to ordinary interpolation for these squares.
+    constexpr bool ring_square = 730u * kMaxBlockSize < kSampleRateHz;
+#else
+    constexpr bool ring_square = false;
+#endif
     float level[3];
     bool constant[3];
     for (int i = 0; i < 3; ++i) {
-      constant[i] = oscillator_[2 * i].TryConstantSquare(
+      constant[i] = oscillator_[2 * i].TryConstantSquare<ring_square>(
           f[i][0], 0.5f, size, &level[i]);
     }
     FM1_HIHAT_STAT(HIHAT_STAT_RINGMOD_CHUNKS, 1u);
     FM1_HIHAT_STAT(HIHAT_STAT_RINGMOD_CONSTANT_PAIRS,
                    static_cast<uint32_t>(constant[0]) + constant[1] + constant[2]);
-    if (constant[0] && constant[1] && constant[2]) {
-      FM1_HIHAT_STAT(HIHAT_STAT_RINGMOD_ALL_CONSTANT, 1u);
+    const bool all_constant = constant[0] && constant[1] && constant[2];
+    if (all_constant) FM1_HIHAT_STAT(HIHAT_STAT_RINGMOD_ALL_CONSTANT, 1u);
+    if (ring_square || all_constant) {
+      // For a square with an edge, apply its BLEP-corrected waveform
+      // directly to its saw. This leaves a single ordered sum for all
+      // three pairs and needs no separate square buffer.
       RenderSaw(&oscillator_[1], f[0][1], inverse_f[0][1], inverse_block_size,
                 use_fast_reciprocal, out, size);
       RenderSaw(&oscillator_[3], f[1][1], inverse_f[1][1], inverse_block_size,
                 use_fast_reciprocal, temp_1, size);
       RenderSaw(&oscillator_[5], f[2][1], inverse_f[2][1], inverse_block_size,
                 use_fast_reciprocal, temp_2, size);
+      if (ring_square && !constant[0]) {
+        oscillator_[0].ApplyRingSquare(f[0][0], out, size);
+        level[0] = 1.0f;
+      }
+      if (ring_square && !constant[1]) {
+        oscillator_[2].ApplyRingSquare(f[1][0], temp_1, size);
+        level[1] = 1.0f;
+      }
+      if (ring_square && !constant[2]) {
+        oscillator_[4].ApplyRingSquare(f[2][0], temp_2, size);
+        level[2] = 1.0f;
+      }
       const float level_0 = level[0];
       const float level_1 = level[1];
       const float level_2 = level[2];
       // Keep the rounded first sum opaque under the relaxed DSP flags.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
       for (size_t j = 0; j < size; ++j) {
         float pair = (0.0f + level_0 * out[j]) + level_1 * temp_1[j];
         __asm__ volatile("" : "+r"(pair));
@@ -269,7 +302,7 @@ class RingModNoise {
 #if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE && \
     1
   // The saw half of RenderPair.
-  void RenderSaw(
+  static void RenderSaw(
       Oscillator* osc,
       float f,
       float inverse_f,
@@ -278,8 +311,14 @@ class RingModNoise {
       float* out,
       size_t size) {
 #if FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
-    if (osc->TrySteadySaw(f, 0.5f, inverse_f, inverse_block_size,
-                          use_fast_reciprocal, out, size)) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    constexpr bool ring_saw = true;
+#else
+    constexpr bool ring_saw = false;
+#endif
+    if (osc->TrySteadySaw<ring_saw>(
+            f, 0.5f, inverse_f, inverse_block_size,
+            use_fast_reciprocal, out, size)) {
       FM1_HIHAT_STAT(HIHAT_STAT_RINGMOD_STEADY_SAWS, 1u);
       return;
     }
@@ -335,10 +374,52 @@ class RingModNoise {
   DISALLOW_COPY_AND_ASSIGN(RingModNoise);
 };
 
+#if FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS
+// Six frames divide both native block sizes. Share the unrolled
+// filter loop between the two hats, with a scalar path for other sizes.
+template<stmlib::FilterMode mode>
+__attribute__((noinline)) inline void HatFilter(
+    stmlib::Svf& filter, float* __restrict out, size_t size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  if (size == 12 || size == 24) {
+    do {
+      filter.ProcessLocalCoefficients<mode>(out, out, 6);
+      out += 6;
+      size -= 6;
+    } while (size);
+    return;
+  }
+#endif
+  filter.ProcessLocalCoefficients<mode>(out, out, size);
+}
+#endif
+
+// Both hats share the same random sequence. Advance the skipped
+// hat's clock sample by sample, fetching the random state only once.
+__attribute__((noinline)) inline void SkipHatNoise(
+    float noise_f, float& clock, float& sample, size_t size) {
+  uint32_t rng = stmlib::Random::state();
+  float noise_clock = clock;
+  float noise_sample = sample;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
+  for (size_t i = 0; i < size; ++i) {
+    noise_clock += noise_f;
+    if (noise_clock >= 1.0f) {
+      noise_clock -= 1.0f;
+      noise_sample = KitRandomFloat<true>(&rng) - 0.5f;
+    }
+  }
+  stmlib::Random::Seed(rng);
+  sample = noise_sample;
+  clock = noise_clock;
+}
+
 class SwingVCA {
  public:
   float operator()(float s, float gain) {
-   s *= s > 0.0f ? 4.0f : 0.1f;
+   s = FiniteMax(s * 4.0f, s * 0.1f);
    s = s / (1.0f + __builtin_fabsf(s));
    return (s + 0.1f) * gain;
   }
@@ -372,22 +453,34 @@ class HiHat {
     hpf_.Init();
   }
   
+  float noise_clock() const { return noise_clock_; }
+
   // Stand-in for a Render whose output nobody reads: advance only the noise
   // clock and take its random draws, so the other hi-hat sharing the random
   // sequence keeps its exact values.
-  void SkipRender(float f0, float noisiness, size_t size) {
+  void SkipRender(float f0, float noisiness, size_t size,
+                  float before = -1.0f, float after = -1.0f) {
     noisiness *= noisiness;
     float noise_f = f0 * (16.0f + 16.0f * (1.0f - noisiness));
-    CONSTRAIN(noise_f, 0.0f, 0.5f);
-    float noise_clock = noise_clock_;
-    for (size_t i = 0; i < size; ++i) {
-      noise_clock += noise_f;
-      if (noise_clock >= 1.0f) {
-        noise_clock -= 1.0f;
-        noise_sample_ = stmlib::Random::GetFloat() - 0.5f;
+    noise_f = FiniteClamp(noise_f, 0.0f, 0.5f);
+    // Both hats use the same clock step. With equal initial phases the
+    // first hat has already computed the rounded final phase. Each wrap
+    // subtracts one. Over at most 24 additions of a step in [0, 0.5],
+    // accumulated rounding is far below half a wrap.
+    if (__builtin_expect(size <= 24 && before == noise_clock_, 1)) {
+      unsigned draws = static_cast<unsigned>(
+          before + static_cast<float>(size) * noise_f - after + 0.5f);
+      noise_clock_ = after;
+      if (draws) {
+        uint32_t rng = stmlib::Random::state();
+        // Only the last draw supplies the sample carried into the next block.
+        while (--draws) KitRandomWord(&rng);
+        noise_sample_ = KitRandomFloat<true>(&rng) - 0.5f;
+        stmlib::Random::Seed(rng);
       }
+      return;
     }
-    noise_clock_ = noise_clock;
+    SkipHatNoise(noise_f, noise_clock_, noise_sample_, size);
   }
 
   void Render(
@@ -413,12 +506,14 @@ class HiHat {
     // Render the metallic noise.
     metallic_noise_.Render(2.0f * f0, temp_1, temp_2, out, size);
 
-    // Apply BPF on the metallic noise.
-    noise_coloration_svf_.set_f_q<stmlib::FREQUENCY_ACCURATE>(
-        coefficients.cutoff, resonance ? 3.0f + 3.0f * tone : 1.0f);
+    // The BPF and HPF share a cutoff and are always reset together.
+    // Prepare both on a BPF cache miss, evaluating the tangent once.
+    if (noise_coloration_svf_.set_f_q_if_changed<stmlib::FREQUENCY_ACCURATE>(
+            coefficients.cutoff, resonance ? 3.0f + 3.0f * tone : 1.0f)) {
+      hpf_.set_g_q(noise_coloration_svf_.g(), 0.5f);
+    }
 #if FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS
-    noise_coloration_svf_.ProcessLocalCoefficients<
-        stmlib::FILTER_MODE_BAND_PASS>(out, out, size);
+    HatFilter<stmlib::FILTER_MODE_BAND_PASS>(noise_coloration_svf_, out, size);
 #else
     noise_coloration_svf_.Process<stmlib::FILTER_MODE_BAND_PASS>(
         out, out, size);
@@ -429,40 +524,34 @@ class HiHat {
     // trigger oscillators.
     noisiness *= noisiness;
     float noise_f = f0 * (16.0f + 16.0f * (1.0f - noisiness));
-    CONSTRAIN(noise_f, 0.0f, 0.5f);
+    noise_f = FiniteClamp(noise_f, 0.0f, 0.5f);
     
 #if FM1_PLAITS_HIHAT_LOCAL_STATE
     {
+      // Keep the clock, generator and VCA in one pass. The VCA takes
+      // no random draws, so the two hats retain the same shared sequence.
+      uint32_t rng = stmlib::Random::state();
       float noise_clock = noise_clock_;
       float noise_sample = noise_sample_;
-      for (size_t i = 0; i < size; ++i) {
-        noise_clock += noise_f;
-        if (noise_clock >= 1.0f) {
-          noise_clock -= 1.0f;
-          noise_sample = stmlib::Random::GetFloat() - 0.5f;
-        }
-        out[i] += noisiness * (noise_sample - out[i]);
-      }
-      noise_clock_ = noise_clock;
-      noise_sample_ = noise_sample;
-    }
-
-    // Apply VCA.
-    stmlib::ParameterInterpolator sustain_gain(
-        &sustain_gain_,
-        accent * decay,
-        size);
-    {
       float envelope = envelope_;
       const float envelope_decay = coefficients.envelope_decay;
       const float cut_decay = coefficients.cut_decay;
       for (size_t i = 0; i < size; ++i) {
+        noise_clock += noise_f;
+        if (noise_clock >= 1.0f) {
+          noise_clock -= 1.0f;
+          noise_sample = KitRandomFloat<true>(&rng) - 0.5f;
+        }
+        const float sample = out[i] + noisiness * (noise_sample - out[i]);
         VCA vca;
         envelope *= envelope > 0.5f || !two_stage_envelope
             ? envelope_decay
             : cut_decay;
-        out[i] = vca(out[i], sustain ? sustain_gain.Next() : envelope);
+        out[i] = vca(sample, envelope);
       }
+      stmlib::Random::Seed(rng);
+      noise_clock_ = noise_clock;
+      noise_sample_ = noise_sample;
       envelope_ = envelope;
     }
 
@@ -490,10 +579,8 @@ class HiHat {
     }
 #endif
     
-    hpf_.set_f_q<stmlib::FREQUENCY_ACCURATE>(coefficients.cutoff, 0.5f);
 #if FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS
-    hpf_.ProcessLocalCoefficients<stmlib::FILTER_MODE_HIGH_PASS>(
-        out, out, size);
+    HatFilter<stmlib::FILTER_MODE_HIGH_PASS>(hpf_, out, size);
 #else
     hpf_.Process<stmlib::FILTER_MODE_HIGH_PASS>(out, out, size);
 #endif

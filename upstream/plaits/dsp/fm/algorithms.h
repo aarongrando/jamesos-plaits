@@ -80,9 +80,10 @@ class Algorithms {
   
   struct RenderCall {
     RenderFn render_fn;
-    int n;
-    int input_index;
-    int output_index;
+    // Each call covers at most six operators and indexes four buses.
+    uint8_t n;
+    uint8_t input_index;
+    uint8_t output_index;
   };
   
   inline void Init() {

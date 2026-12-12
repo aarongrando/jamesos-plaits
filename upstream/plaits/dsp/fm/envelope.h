@@ -81,6 +81,7 @@ class Envelope {
     }
     level_[num_stages - 1] = 0.0f;
     steady_ = false;
+    linear_release_ = false;
   }
 
   // Directly copy the variables.
@@ -88,6 +89,7 @@ class Envelope {
     std::copy(&increment[0], &increment[num_stages], &increment_[0]);
     std::copy(&level[0], &level[num_stages], &level_[0]);
     steady_ = false;
+    linear_release_ = false;
   }
   
   inline float RenderAtSample(float t, const float gate_duration) {
@@ -124,11 +126,23 @@ class Envelope {
     return Render(gate, 1.0f, 1.0f, 1.0f);
   }
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((always_inline))
+#endif
   inline float Render(
       bool gate,
       float rate,
       float ad_scale,
       float release_scale) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (__builtin_expect(!gate && linear_release_, 1)) {
+      const float p = phase_ + increment_[num_stages - 1] * rate * release_scale;
+      if (__builtin_expect(p < 1.0f, reshape_ascending_segments)) {
+        phase_ = p;
+        return p * cached_value_ + start_;
+      }
+    }
+#endif
     // Held at the end of a segment (sustain or fully released): the phase is
     // pinned at 1.0 and value() is constant, so skip the stage logic. The phase
     // update is evaluated exactly as below; anything else takes the full path
@@ -137,7 +151,7 @@ class Envelope {
       const float p = phase_ + increment_[stage_] * rate * \
           (stage_ == num_stages - 1 ? release_scale : ad_scale);
       if (p >= 1.0f) {
-        return steady_value_;
+        return cached_value_;
       }
     }
     if (gate) {
@@ -169,7 +183,12 @@ class Envelope {
     steady_ = stage_ >= num_stages - 2 && phase_ == 1.0f && \
         start_ == PREVIOUS_LEVEL;
     steady_gate_ = gate;
-    steady_value_ = result;
+    // An explicit start excludes a steady segment. Pitch releases are
+    // always linear. Operator releases are linear only when falling or
+    // flat. Reuse the cache for their slope until the stage or patch changes.
+    linear_release_ = stage_ == num_stages - 1 && start_ != PREVIOUS_LEVEL &&
+        (!reshape_ascending_segments || start_ >= level_[num_stages - 1]);
+    cached_value_ = linear_release_ ? level_[num_stages - 1] - start_ : result;
     return result;
   }
   
@@ -197,13 +216,14 @@ class Envelope {
  protected:
   bool steady_;
   bool steady_gate_;
+  bool linear_release_;  // Uses the last padding byte before phase_.
   
  private:
   float phase_;
   float start_;
   
  protected:
-  float steady_value_;
+  float cached_value_;
   float increment_[num_stages];
   float level_[num_stages];
   
@@ -251,6 +271,7 @@ class OperatorEnvelope : public Envelope<4, true> {
       increment_[i] = increment * scale;
     }
     steady_ = false;
+    linear_release_ = false;
   }
 };
 
@@ -276,6 +297,7 @@ class PitchEnvelope : public Envelope<4, false> {
       increment_[i] = increment * scale;
     }
     steady_ = false;
+    linear_release_ = false;
   }
 };
 

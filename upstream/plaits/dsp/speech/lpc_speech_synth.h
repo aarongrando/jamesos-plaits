@@ -64,7 +64,10 @@ class LPCSpeechSynth {
   
   float ExcitationFrequency(float prosody_amount, float pitch_shift) const;
 
-  void RenderSample(float f, float* excitation, float* output);
+  float GenerateSample(float f, float* excitation);
+  inline void RenderSample(float f, float* excitation, float* output) {
+    *output = GenerateSample(f, excitation);
+  }
 
   void Render(
       float prosody_amount,
@@ -86,7 +89,7 @@ class LPCSpeechSynth {
     }
     PlayFrame(
         frames[frame_integral],
-        frames[frame_integral + 1],
+        frames[frame_integral + (interpolate ? 1 : 0)],
         frame_fractional);
   }
 

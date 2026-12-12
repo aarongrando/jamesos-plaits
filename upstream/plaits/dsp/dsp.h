@@ -96,6 +96,32 @@ static const float kCorrectedSampleRate =
 #endif
 const float a0 = (440.0f / 8.0f) / kCorrectedSampleRate;
 
+// For finite DSP values where the sign of a zero tie does not matter.
+// R3 has native min and max, but pi32v2-llvm lowers fminf and fmaxf to
+// libm calls that the RAM callbacks cannot reach.
+__attribute__((always_inline)) inline float FiniteMin(float a, float b) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __asm__("%0 = fmin(%1, %2)" : "=r"(a) : "r"(a), "r"(b));
+  return a;
+#else
+  return b < a ? b : a;
+#endif
+}
+
+__attribute__((always_inline)) inline float FiniteMax(float a, float b) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __asm__("%0 = fmax(%1, %2)" : "=r"(a) : "r"(a), "r"(b));
+  return a;
+#else
+  return b > a ? b : a;
+#endif
+}
+
+__attribute__((always_inline)) inline float FiniteClamp(
+    float x, float low, float high) {
+  return FiniteMin(FiniteMax(x, low), high);
+}
+
 const size_t kMaxBlockSize = 24;
 const size_t kBlockSize = 12;
 

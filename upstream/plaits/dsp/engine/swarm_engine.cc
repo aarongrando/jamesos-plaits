@@ -54,23 +54,45 @@ void SwarmEngine::Render(
     size_t size,
     bool* already_enveloped) {
   const bool trigger_unpatched = false;  // Unreachable here; see plaits_config.h.
-  const float f0 = NoteToFrequency(parameters.note);
+  float f0 = NoteToFrequency(parameters.note);
   const float control_rate = static_cast<float>(size);
-  const float density = NoteToFrequency(parameters.timbre * 120.0f) * \
+  float density = NoteToFrequency(parameters.timbre * 120.0f) * \
       0.025f * control_rate;
   const float spread = parameters.harmonics * parameters.harmonics * \
       parameters.harmonics;
   float size_ratio = 0.25f * SemitonesToRatio(
       (1.0f - parameters.morph) * 84.0f);
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Inlining the voice must not regroup these two pitch-table products
+  // with the oscillator detuning and grain envelope increments.
+  __asm__("" : "+r"(f0), "+r"(density));
+#endif
+
   const bool burst_mode = !trigger_unpatched;
   const bool start_burst = parameters.trigger & TRIGGER_RISING_EDGE;
 
-  fill(&out[0], &out[size], 0.0f);
-  fill(&aux[0], &aux[size], 0.0f);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // For twelve frames, clear only the mixes that will be rendered.
+  if (size == 12) {
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 12; ++i) out[i] = 0.0f;
+    if (parameters.skip & ENGINE_SKIP_AUX) {
+      aux = nullptr;
+    } else {
+#pragma clang loop unroll(full)
+      for (size_t i = 0; i < 12; ++i) aux[i] = 0.0f;
+    }
+  } else
+#endif
+  {
+    fill(&out[0], &out[size], 0.0f);
+    fill(&aux[0], &aux[size], 0.0f);
+  }
   
+  SwarmVoice* voice = swarm_voice_;
   for (int i = 0; i < kNumSwarmVoices; ++i) {
-    swarm_voice_[i].Render(
+    voice[i].Render(
         f0,
         density,
         burst_mode,

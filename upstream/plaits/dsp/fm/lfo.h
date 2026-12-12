@@ -95,20 +95,36 @@ class Lfo {
     delay_phase_ = 0.0f;
   }
   
-  inline void Step(float scale) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((always_inline))
+#endif
+  inline void Advance(float scale) {
     phase_ += scale * frequency_;
     if (phase_ >= 1.0f) {
       phase_ -= 1.0f;
       random_value_ = stmlib::Random::GetFloat();
     }
-    value_ = value();
-    
     delay_phase_ += scale * delay_increment_[(delay_phase_ < 0.5f) ? 0 : 1];
     if (delay_phase_ >= 1.0f) {
       delay_phase_ = 1.0f;
     }
   }
+
+  inline void Evaluate() {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // value_ is consumed only by pitch_mod and amp_mod. The shared
+    // delay ramp mutes both through the first half of the delay.
+    value_ = delay_phase_ > 0.5f ? value() : 0.5f;
+#else
+    value_ = value();
+#endif
+  }
   
+  inline void Step(float scale) {
+    Advance(scale);
+    Evaluate();
+  }
+
   inline void Scrub(float sample) {
     float phase = sample * frequency_;
     MAKE_INTEGRAL_FRACTIONAL(phase)
@@ -144,6 +160,8 @@ class Lfo {
         return phase_ < 0.5f ? 0.0f : 1.0f;
 
       case WAVEFORM_SINE:
+        // An unsynced LFO may retain a long-running phase. Wrap it
+        // before converting the sine table index to an integer.
         return 0.5f + 0.5f * Sine(phase_ + 0.5f);
 
       case WAVEFORM_S_AND_H:

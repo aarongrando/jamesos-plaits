@@ -1,0 +1,93 @@
+{
+  "cpu": "r3",
+  "dsp_optimization": "-O3",
+  "dsp_fp_flags": [
+    "-ffp-contract=fast",
+    "-fno-signed-zeros",
+    "-fno-trapping-math",
+    "-fassociative-math"
+  ],
+  "source_options": {
+    "upstream/plaits/dsp/chords/chord_bank.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/additive_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/bass_drum_engine.cc": [
+      "-misched-regpressure=false",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/chord_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/fm_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/grain_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/hi_hat_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/noise_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/particle_engine.cc": [
+      "-pre-RA-sched=list-hybrid",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/snare_drum_engine.cc": [
+      "-misched-prera-direction=bottomup",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/string_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/swarm_engine.cc": [
+      "-pre-RA-sched=list-hybrid",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/virtual_analog_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/waveshaping_engine.cc": [
+      "-misched-prera-direction=bottomup",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine/wavetable_engine.cc": [
+      "-pre-RA-sched=list-hybrid",
+      "-enable-misched=false",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine2/phase_distortion_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine2/six_op_engine.cc": [
+      "-misched-regpressure=false",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine2/string_machine_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine2/virtual_analog_vcf_engine.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/engine2/wave_terrain_engine.cc": [
+      "-pre-RA-sched=list-ilp",
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/fm/algorithms.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/fm/dx_units.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/physical_modelling/string.cc": [
+      "-post-RA-scheduler"
+    ],
+    "upstream/plaits/dsp/physical_modelling/string_voice.cc": [
+      "-post-RA-scheduler"
+    ]
+  }
+}

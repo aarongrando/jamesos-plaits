@@ -33,7 +33,6 @@
 #include "stmlib/dsp/units.h"
 #include "stmlib/utils/random.h"
 
-#include "plaits/dsp/noise/dust.h"
 #include "plaits/dsp/dsp.h"  // plaits_config.h
 
 namespace plaits {
@@ -45,74 +44,78 @@ __attribute__((minsize, noinline)) void StringVoice::Init(BufferAllocator* alloc
   excitation_filter_.Init();
   string_.Init(allocator);
   remaining_noise_samples_ = 0;
+  excitation_held_ = true;
+  constant_excitation_ = 0.0f;
+  fill(held_input_, held_input_ + kMaxBlockSize, 0.0f);
 }
 
 void StringVoice::Reset() {
   string_.Reset();
 }
 
-void StringVoice::Render(
-    bool sustain,
+void StringVoice::RenderPrepared(
     bool trigger,
-    float accent,
     float f0,
-    float structure,
-    float brightness,
-    float damping,
+    const String::Parameters& controls,
     float* temp,
     float* out,
     float* aux,
     size_t size) {
-  // Out of line, so the engine's constant does not reach here; drop the
-  // unreachable sustain (unpatched trigger) exciter (plaits_config.h).
-  sustain = false;
-  const float density = brightness * brightness;
-
-  brightness += 0.25f * accent * (1.0f - brightness);
-  damping += 0.25f * accent * (1.0f - damping);
-  
-  // Synthesize excitation signal.
-  if (trigger || sustain) {
+  const float brightness = controls.brightness;
+  if (trigger) {
+    excitation_held_ = false;
     const float range = 72.0f;
     const float f = 4.0f * f0;
     const float cutoff = min(
         f * SemitonesToRatio((brightness * (2.0f - brightness) - 0.5f) * range),
         0.499f);
-    const float q = sustain ? 1.0f : 0.5f;
+    const float q = 0.5f;
     remaining_noise_samples_ = static_cast<size_t>(1.0f / f0);
     excitation_filter_.set_f_q<FREQUENCY_DIRTY>(cutoff, q);
   }
 
-  if (sustain) {
-    const float dust_f = 0.00005f + 0.99995f * density * density;
-    for (size_t i = 0; i < size; ++i) {
-      temp[i] = Dust(dust_f) * (8.0f - dust_f * 6.0f) * accent;
+  if (excitation_held_) {
+    const float sample = constant_excitation_;
+    if (sample == 0.0f) {
+      // The silent filter clears scratch and leaves aux alone.
+      for (size_t n = 0; n < size; ++n) {
+        temp[n] = 0.0f;
+      }
+    } else {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
+      for (size_t n = 0; n < size; ++n) {
+        temp[n] = sample;
+        aux[n] += sample;
+      }
     }
   } else if (remaining_noise_samples_) {
     size_t noise_samples = min(remaining_noise_samples_, size);
     remaining_noise_samples_ -= noise_samples;
     size_t tail = size - noise_samples;
     float* start = temp;
+    // No other random draws interleave with this burst. Take the same
+    // sequence locally, avoiding a core lookup for each sample.
+    uint32_t rng = Random::state();
     while (noise_samples--) {
-      *start++ = 2.0f * Random::GetFloat() - 1.0f;
+      rng = rng * 1664525u + 1013904223u;
+      *start++ = 2.0f * (static_cast<float>(rng) / 4294967296.0f) - 1.0f;
     }
+    Random::Seed(rng);
     while (tail--) {
       *start++ = 0.0f;
     }
+    excitation_filter_.ExciteLowPass<true>(temp, aux, size);
   } else {
-    fill(&temp[0], &temp[size], 0.0f);
+    excitation_held_ = excitation_filter_.ExciteLowPass<false>(
+        temp, aux, size, &constant_excitation_);
+    if (excitation_held_) {
+      fill(held_input_, held_input_ + kMaxBlockSize, constant_excitation_);
+    }
   }
-  
-  // The allocator-owned excitation buffer cannot alias filter coefficients.
-  excitation_filter_.ProcessLocalCoefficients<FILTER_MODE_LOW_PASS>(temp, temp, size);
-  for (size_t i = 0; i < size; ++i) {
-    aux[i] += temp[i];
-  }
-  
-  float non_linearity = structure < 0.24f
-      ? (structure - 0.24f) * 4.166f
-      : (structure > 0.26f ? (structure - 0.26f) * 1.35135f : 0.0f);
-  string_.Process(f0, non_linearity, brightness, damping, temp, out, size);
+
+  string_.Process(f0, controls, temp, out, size);
 }
 
 }  // namespace plaits

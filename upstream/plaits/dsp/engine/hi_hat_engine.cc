@@ -63,11 +63,13 @@ void HiHatEngine::Render(
   const float tone = parameters.timbre;
   const float decay = parameters.morph;
   HiHatControlCoefficients coefficients;
-  const bool cacheable = tone >= 0.0f && tone <= 1.0f &&
-      decay >= 0.0f && decay <= 1.0f;
-  if (cacheable && tone == cached_tone_ && decay == cached_decay_) {
+  // Only normalized pairs enter the cache. Exclude the initial
+  // (-1, -1) sentinel and leave the full range check to cache misses.
+  if (tone == cached_tone_ && decay == cached_decay_ && tone >= 0.0f) {
     coefficients = cached_coefficients_;
   } else {
+    const bool cacheable = tone >= 0.0f && tone <= 1.0f &&
+        decay >= 0.0f && decay <= 1.0f;
     // Preserve the original expression order exactly. Out-of-domain direct
     // Engine callers use the same calculation but do not populate the cache.
     coefficients.envelope_decay = 1.0f - 0.003f *
@@ -91,7 +93,8 @@ void HiHatEngine::Render(
 #endif
     coefficients.cutoff = 150.0f / kSampleRate *
         SemitonesToRatio(tone * 72.0f);
-    CONSTRAIN(coefficients.cutoff, 0.0f, 16000.0f / kSampleRate);
+    coefficients.cutoff = FiniteClamp(
+        coefficients.cutoff, 0.0f, 16000.0f / kSampleRate);
     if (cacheable) {
       cached_tone_ = tone;
       cached_decay_ = decay;
@@ -108,6 +111,7 @@ void HiHatEngine::Render(
   // it starts from rest instead of resuming a held tail.
   if (parameters.resume & ENGINE_SKIP_OUT) hi_hat_1_.Init();
   if (parameters.resume & ENGINE_SKIP_AUX) hi_hat_2_.Init();
+  const float before = hi_hat_1_.noise_clock();
   if (parameters.skip & ENGINE_SKIP_OUT) {
     hi_hat_1_.SkipRender(f0, parameters.harmonics, size);
   } else
@@ -131,7 +135,8 @@ void HiHatEngine::Render(
 #endif
   
   if (parameters.skip & ENGINE_SKIP_AUX) {
-    hi_hat_2_.SkipRender(f0, parameters.harmonics, size);
+    hi_hat_2_.SkipRender(
+        f0, parameters.harmonics, size, before, hi_hat_1_.noise_clock());
   } else
   hi_hat_2_.Render(
       sustain,

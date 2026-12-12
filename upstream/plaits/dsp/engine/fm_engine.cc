@@ -46,18 +46,20 @@ using namespace stmlib;
 static inline __attribute__((always_inline)) float FmSine(
     uint32_t phase, float pm_arg) {
   phase += static_cast<uint32_t>(pm_arg) * 64u;
-  const uint32_t integral = phase >> (32 - kSineLUTBits);
-  const float fractional =
-      static_cast<float>(phase << kSineLUTBits) / 4294967296.0f;
-  const float a = lut_sine[integral];
-  const float b = lut_sine[integral + 1];
-  return a + (b - a) * fractional;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Keep the phase word intact for the two table lookups on R3.
+  __asm__("" : "+r"(phase));
+#endif
+  return SinePhaseWord(phase);
 }
 
 PLAITS_COLD_INIT_ATTR void FMEngine::Init(BufferAllocator* allocator) {
   carrier_phase_ = 0;
   modulator_phase_ = 0;
   sub_phase_ = 0;
+  // A new model shares storage with the previous engine. Neither FIR
+  // has a previous group of oversamples on the first render.
+  carrier_fir_ = sub_fir_ = 0.0f;
 
   previous_carrier_frequency_ = a0;
   previous_modulator_frequency_ = a0;
@@ -124,99 +126,108 @@ void FMEngine::Render(
     tail += sample * lut_4x_downsampler_fir[j];
   };
 
-  // Per-sample controls and everything derived from them. When all four ramps
-  // hold their stored bits for the block (the first interpolated step rounds
-  // back to the stored value) they are computed once; otherwise every sample.
-  const float max_uint32 = 4294967296.0f;
-  uint32_t carrier_increment = 0;
-  float modulator_step = 0.0f;
-  float amount_pm = 0.0f;       // amount * 2^26
-  float sub_pm = 0.0f;          // amount * 2^24
-  float phase_feedback = 0.0f;
-  float modulator_feedback_pm = 0.0f;  // modulator_feedback * 2^26
-  bool frequency_feedback_route = false;
-  auto set_controls = [&](float amount, float feedback, float carrier_f,
-                          float modulator_f) __attribute__((always_inline)) {
-    carrier_increment = static_cast<uint32_t>(max_uint32 * carrier_f);
-    modulator_step = max_uint32 * modulator_f;
-    amount_pm = amount * 67108864.0f;
-    sub_pm = amount * 16777216.0f;
-    phase_feedback = 0.5f * feedback * feedback;
-    modulator_feedback_pm = (0.25f * feedback * feedback) * 67108864.0f;
-    frequency_feedback_route = feedback < 0.0f;
-  };
-  const bool held = size != 0 &&
-      amount_modulation.subsample(1.0f) == previous_amount_ &&
-      feedback_modulation.subsample(1.0f) == previous_feedback_ &&
-      carrier_frequency.subsample(1.0f) == previous_carrier_frequency_ &&
-      modulator_frequency.subsample(1.0f) == previous_modulator_frequency_;
-  if (held) {
-    set_controls(previous_amount_, previous_feedback_,
-                 previous_carrier_frequency_, previous_modulator_frequency_);
-  }
   const float kPmOffset = 2147483648.0f;  // 32 * 2^26
   const bool render_sub = !(parameters.skip & ENGINE_SKIP_AUX);
-
-  while (size--) {
-    if (!held) {
+  static_assert(kOversampling == 4, "FM FIR has four ordered taps");
+  // Select the output path once per block. Stepping held ramps produces
+  // the same stored values and lets the per-frame controls die at the
+  // loop boundary, keeping fewer values live across oversamples.
+  auto render_block = [&](bool with_sub) __attribute__((always_inline)) {
+    while (size--) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Finish the feedback update before starting the next four carriers.
+      __asm__("" : "+r"(previous_sample));
+#endif
       const float amount = amount_modulation.Next();
       const float feedback = feedback_modulation.Next();
       const float carrier_f = carrier_frequency.Next();
       const float modulator_f = modulator_frequency.Next();
-      set_controls(amount, feedback, carrier_f, modulator_f);
-    }
+      const uint32_t carrier_increment = static_cast<uint32_t>(
+          4294967296.0f * carrier_f);
+      const float modulator_step = 4294967296.0f * modulator_f;
+      const float amount_pm = amount * 67108864.0f;
+      const float sub_pm = amount * 16777216.0f;
+      const float phase_feedback = 0.5f * feedback * feedback;
+      const float modulator_feedback_pm = (0.25f * feedback * feedback) *
+          67108864.0f;
 
-    // The sign of this sample's interpolated feedback selects exactly one
-    // feedback route. All four oversamples use the same sign and amount.
-    auto render_four = [&](bool frequency_feedback, bool render_sub)
-        __attribute__((always_inline)) {
-      auto step = [&](size_t j) __attribute__((always_inline)) {
-        const float increment = frequency_feedback
-            ? modulator_step * (1.0f + previous_sample * phase_feedback)
-            : modulator_step;
-        modulator_phase += static_cast<uint32_t>(increment);
-        carrier_phase += carrier_increment;
-        sub_phase += carrier_increment >> 1;
-        const float modulator = FmSine(modulator_phase,
-            frequency_feedback ? kPmOffset
-                               : modulator_feedback_pm * previous_sample +
-                                     kPmOffset);
-        const float carrier = FmSine(carrier_phase,
-                                     amount_pm * modulator + kPmOffset);
-        ONE_POLE(previous_sample, carrier, 0.05f);
-        accumulate(carrier_head, carrier_tail, j, carrier);
-        if (render_sub) {
-          const float sub = FmSine(sub_phase, sub_pm * carrier + kPmOffset);
-          accumulate(sub_head, sub_tail, j, sub);
+      // Save the four carriers before either FIR. Only the carrier feeds
+      // back, so the sub oscillator can run later without changing phase
+      // or the order of the two sums.
+      // The sign of this sample's interpolated feedback selects exactly one
+      // feedback route. All four oversamples use the same sign and amount.
+      float samples[kOversampling];
+      auto render_four = [&](bool frequency_feedback)
+          __attribute__((always_inline)) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t j = 0; j < kOversampling; ++j) {
+          const float increment = frequency_feedback
+              ? modulator_step * (1.0f + previous_sample * phase_feedback)
+              : modulator_step;
+          modulator_phase += static_cast<uint32_t>(increment);
+          carrier_phase += carrier_increment;
+          const float modulator = FmSine(modulator_phase,
+              frequency_feedback ? kPmOffset
+                                 : modulator_feedback_pm * previous_sample +
+                                       kPmOffset);
+          const float carrier = FmSine(carrier_phase,
+                                       amount_pm * modulator + kPmOffset);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+          __asm__("" : : "r"(carrier));
+          // Keep the feedback sample in the R3 accumulator. The difference
+          // is evaluated before the ordered multiply and add at each step.
+          const float delta = carrier - previous_sample;
+          __asm__("%0 += %1 * %2 (f)" : "+r"(previous_sample)
+              : "r"(delta), "r"(0.05f));
+#else
+          ONE_POLE(previous_sample, carrier, 0.05f);
+#endif
+          samples[j] = carrier;
         }
       };
-      static_assert(kOversampling == 4, "FM FIR has four ordered taps");
-      step(0);
-      step(1);
-      step(2);
-      step(3);
-    };
-    // AUX is the sub oscillator, which feeds nothing else. When the caller
-    // does not read AUX only its phase is kept running.
-    if (render_sub) {
-      if (frequency_feedback_route) {
-        render_four(true, true);
+      if (__builtin_expect(feedback < 0.0f, 0)) {
+        render_four(true);
       } else {
-        render_four(false, true);
+        render_four(false);
       }
-      *aux++ = sub_head;
-    } else {
-      if (frequency_feedback_route) {
-        render_four(true, false);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+      for (size_t j = 0; j < kOversampling; ++j) {
+        accumulate(carrier_head, carrier_tail, j, samples[j]);
+      }
+      const uint32_t sub_increment = carrier_increment >> 1;
+      if (with_sub) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // Finish the carrier FIR before the sub lookups to limit spills.
+        __asm__ volatile("" : "+r"(carrier_head), "+r"(carrier_tail),
+                           "+r"(previous_sample));
+#endif
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+        for (size_t j = 0; j < kOversampling; ++j) {
+          sub_phase += sub_increment;
+          const float sub = FmSine(sub_phase, sub_pm * samples[j] + kPmOffset);
+          accumulate(sub_head, sub_tail, j, sub);
+        }
+        *aux++ = sub_head;
       } else {
-        render_four(false, false);
+        // AUX is silent but its phase still advances four times.
+        sub_phase += static_cast<uint32_t>(kOversampling) * sub_increment;
       }
+      *out++ = carrier_head;
+      carrier_head = carrier_tail;
+      sub_head = sub_tail;
+      carrier_tail = sub_tail = 0.0f;
     }
-
-    *out++ = carrier_head;
-    carrier_head = carrier_tail;
-    sub_head = sub_tail;
-    carrier_tail = sub_tail = 0.0f;
+  };
+  if (render_sub) {
+    render_block(true);
+  } else {
+    render_block(false);
   }
   carrier_phase_ = carrier_phase;
   modulator_phase_ = modulator_phase;

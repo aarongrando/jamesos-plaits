@@ -44,6 +44,18 @@ const float kSineLUTSize = 512.0f;
 const size_t kSineLUTQuadrature = 128;
 const size_t kSineLUTBits = 9;
 
+// On R3 keep the two sine table bases separate. Both samples then
+// use the same scaled index without a second address calculation.
+inline float SineNextTap(int index) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  const float* second = lut_sine + 1;
+  __asm__("" : "+r"(second));
+  return second[index];
+#else
+  return lut_sine[index + 1];
+#endif
+}
+
 // Safe for phase >= 0.0f, will wrap.
 #if defined(FM1_HARMONIC_RAM_TU) || defined(FM1_HARMONIC_TRIPLE_RAM_TU)
 __attribute__((always_inline))
@@ -52,12 +64,61 @@ inline float Sine(float phase) {
   return stmlib::InterpolateWrap(lut_sine, phase, kSineLUTSize);
 }
 
+// For oscillators with bounded phase (0 <= phase < 2^22 cycles).
+// Scaling first preserves the fractional cell because the table length
+// is a power of two. A mask replaces the second float-to-int conversion.
+template<bool separate_taps>
+inline float ReadWrappedSine(float phase) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  const float cell = phase * kSineLUTSize;
+  MAKE_INTEGRAL_FRACTIONAL(cell);
+  const int index = cell_integral & ((1 << kSineLUTBits) - 1);
+  const float a = lut_sine[index];
+  const float b = separate_taps ? SineNextTap(index) : lut_sine[index + 1];
+  return a + (b - a) * cell_fractional;
+#else
+  return Sine(phase);
+#endif
+}
+
+inline float SineWrappedCell(float phase) {
+  return ReadWrappedSine<false>(phase);
+}
+
 // Potentially unsafe, if phase >= 1.25.
 #if defined(FM1_HARMONIC_RAM_TU) || defined(FM1_HARMONIC_TRIPLE_RAM_TU)
 __attribute__((always_inline))
 #endif
 inline float SineNoWrap(float phase) {
   return stmlib::Interpolate(lut_sine, phase, kSineLUTSize);
+}
+
+// Linear interpolation from a modulo-2^32 phase accumulator.
+inline __attribute__((always_inline)) float SinePhaseWord(uint32_t phase) {
+  uint32_t integral = phase >> (32 - kSineLUTBits);
+#if defined(FM1_DEVICE) && FM1_SIX_OP_SINE_SLOPE_TABLE
+  // Keep the 9-bit index for R3 scaled loads from both tables.
+  __asm__("" : "+r"(integral));
+#endif
+  const float fraction_bits = static_cast<float>(phase << kSineLUTBits);
+  float a = lut_sine[integral];
+#if FM1_SIX_OP_SINE_SLOPE_TABLE
+#if FM1_SIX_OP_SINE_SLOPE_TEST
+  if (!fm1_sine_slopes_test_enabled) {
+    float b = lut_sine[integral + 1];
+    return a + (b - a) * (fraction_bits / 4294967296.0f);
+  }
+#endif
+  const float slope = fm1_sine_slopes[integral];
+#if FM1_PLAITS_SCALE_SINE_SLOPES
+  return a + slope * fraction_bits;
+#else
+  return a + slope * (fraction_bits / 4294967296.0f);
+#endif
+#else
+  float b = lut_sine[integral + 1];
+  return a + (b - a) * (fraction_bits / 4294967296.0f);
+#endif
 }
 
 // With positive of negative phase modulation up to an index of 32.
@@ -79,22 +140,7 @@ inline float SinePM(uint32_t phase, float pm, bool keep_phase_word = false) {
     __asm__("" : "+r"(phase));
   }
 #endif
-  uint32_t integral = phase >> (32 - kSineLUTBits);
-  float fractional = static_cast<float>(phase << kSineLUTBits) / float(max_uint32);
-  float a = lut_sine[integral];
-#if FM1_SIX_OP_SINE_SLOPE_TABLE
-#if FM1_SIX_OP_SINE_SLOPE_TEST
-  if (!fm1_sine_slopes_test_enabled) {
-    float b = lut_sine[integral + 1];
-    return a + (b - a) * fractional;
-  }
-#endif
-  const float slope = fm1_sine_slopes[integral];
-  return a + slope * fractional;
-#else
-  float b = lut_sine[integral + 1];
-  return a + (b - a) * fractional;
-#endif
+  return SinePhaseWord(phase);
 }
 
 // Direct lookup without interpolation.
@@ -215,6 +261,8 @@ class FastSineOscillator {
     RenderInternal<NORMAL>(frequency, 1.0f, out, NULL, size);
   }
   
+  // On twelve-frame R3 calls a null mix still advances both ramps.
+  // Swarm can then resume AUX on any block without a discontinuity.
   void Render(float frequency, float amplitude, float* out, size_t size) {
     RenderInternal<ADDITIVE>(frequency, amplitude, out, NULL, size);
   }
@@ -235,18 +283,50 @@ class FastSineOscillator {
       amplitude *= 1.0f - frequency * 4.0f;
     }
     
-    stmlib::ParameterInterpolator epsilon(&epsilon_, Fast2Sin(frequency), size);
-    stmlib::ParameterInterpolator am(&amplitude_, amplitude, size);
     float x = x_;
     float y = y_;
     
     const float norm = x * x + y * y;
-    if (norm <= 0.5f || norm >= 2.0f) {
+    if (__builtin_expect(norm <= 0.5f || norm >= 2.0f, 0)) {
       const float scale = stmlib::fast_rsqrt_carmack(norm);
       x *= scale;
       y *= scale;
     }
     
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Avoid a taken branch per frame on the normal block. Advance
+    // each ramp one rounded addition at a time even after unrolling.
+    constexpr size_t frames = mode == QUADRATURE ? 24 : 12;
+    if (mode != NORMAL && size == frames) {
+      float e = epsilon_;
+      float vol = amplitude_;
+      const float de = (Fast2Sin(frequency) - e) / float(frames);
+      const float da = (amplitude - vol) / float(frames);
+      // Two groups per quadrature block, one per additive block.
+#pragma clang loop unroll_count(12)
+      for (size_t i = 0; i < frames; ++i) {
+#pragma clang fp reassociate(off)
+        e += de;
+        x += e * y;
+        y -= e * x;
+        vol += da;
+        if (mode == ADDITIVE) {
+          if (out) out[i] += vol * x;
+        } else {
+          out[i] = vol * x;
+          out_2[i] = vol * y;
+        }
+      }
+      x_ = x;
+      y_ = y;
+      epsilon_ = e;
+      amplitude_ = vol;
+      return;
+    }
+#endif
+
+    stmlib::ParameterInterpolator epsilon(&epsilon_, Fast2Sin(frequency), size);
+    stmlib::ParameterInterpolator am(&amplitude_, amplitude, size);
     while (size--) {
       const float e = epsilon.Next();
       x += e * y;

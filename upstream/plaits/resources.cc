@@ -10641,10 +10641,16 @@ float fm1_sine_slopes[512] __attribute__((section(".bss.fm1_sine_slopes"), align
 #else
 float fm1_sine_slopes[512];
 #endif
-/* Match SinePM's existing float subtraction; no changed interpolation. */
+// The low 23 phase bits are shifted left by nine before conversion to
+// float. Move the exact power-of-two normalization to table setup. Both
+// the differences and the scaled differences are normal or zero.
 static FM1_PLAITS_RESOURCE_INIT_ATTR void fm1_lut_sine_slopes_init() {
-  for (uint32_t i = 0u; i < 512u; ++i)
+  for (uint32_t i = 0u; i < 512u; ++i) {
     fm1_sine_slopes[i] = lut_sine[i + 1u] - lut_sine[i];
+#if FM1_PLAITS_SCALE_SINE_SLOPES
+    fm1_sine_slopes[i] *= 1.0f / 4294967296.0f;
+#endif
+  }
 }
 #endif
 

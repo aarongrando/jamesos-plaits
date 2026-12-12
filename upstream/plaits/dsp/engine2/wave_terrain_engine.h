@@ -49,7 +49,10 @@ class WaveTerrainEngine : public Engine {
   virtual void Init(stmlib::BufferAllocator* allocator);
   virtual void Reset();
   virtual void LoadUserData(const uint8_t* user_data) {
-    user_terrain_ = (const int8_t*)(user_data);
+    // Dropping a custom grid also removes the last interpolation pair.
+    // Start the next ramp inside the remaining eight surfaces.
+    if (!user_data && terrain_ > 6.9999f) terrain_ = 6.9999f;
+    user_terrain_ = reinterpret_cast<const int8_t*>(user_data);
   }
   virtual void Render(const EngineParameters& parameters,
       float* out,

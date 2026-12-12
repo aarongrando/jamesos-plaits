@@ -21,6 +21,13 @@
 #if FM1_SIX_OP_SINE_SLOPE_TABLE != 0 && FM1_SIX_OP_SINE_SLOPE_TABLE != 1
 #error "FM sine slope selector must be 0 or 1"
 #endif
+/* If enabled with the table, its unit is one shifted phase bit. */
+#ifndef FM1_PLAITS_SCALE_SINE_SLOPES
+#define FM1_PLAITS_SCALE_SINE_SLOPES 0
+#endif
+#if FM1_PLAITS_SCALE_SINE_SLOPES != 0 && FM1_PLAITS_SCALE_SINE_SLOPES != 1
+#error "FM slope scaling selector must be 0 or 1"
+#endif
 #ifndef FM1_SIX_OP_SINE_SLOPE_TEST
 #define FM1_SIX_OP_SINE_SLOPE_TEST 0
 #endif
@@ -92,7 +99,7 @@
 #endif
 
 #define FM1_PLAITS_WAVE_SAMPLE_COUNT 25344u
-#define FM1_PLAITS_WAVE_BLOCK_SAMPLES 4096u
+#define FM1_PLAITS_WAVE_BLOCK_SAMPLES 3840u
 #define FM1_PLAITS_WAVE_BLOCK_COUNT 7u
 
 #if FM1_PLAITS_PACK_WAVES
@@ -162,40 +169,25 @@ static inline int16_t bits_to_i16(uint16_t bits) {
   return bits < 0x8000u ? (int16_t)bits : (int16_t)((int32_t)bits - 65536);
 }
 
-/* Decode one block of zigzag-varint deltas into signed 16-bit samples. */
+/* The two byte planes hold zigzag-encoded third differences. Reset
+ * all three accumulators per block and integrate modulo 2^16. */
 static inline FM1_PLAITS_RESOURCE_INIT_ATTR bool decode_delta_block(
     const uint8_t *src, uint32_t src_size,
     int16_t *dst, uint32_t sample_count) {
-  uint32_t ip = 0;
-  uint16_t previous = 0;
-  if (!src || !dst || sample_count == 0u) return false;
-  for (uint32_t n = 0; n < sample_count; ++n) {
-    uint32_t value = 0;
-    uint32_t shift = 0;
-    bool terminated = false;
-    for (uint32_t byte_index = 0; byte_index < 3u; ++byte_index) {
-      if (ip >= src_size) return false;
-      const uint8_t byte = src[ip++];
-      value |= (uint32_t)(byte & 0x7fu) << shift;
-      if ((byte & 0x80u) == 0u) {
-        terminated = true;
-        break;
-      }
-      shift += 7u;
-    }
-    if (!terminated || value > 65535u) return false;
-    const int32_t signed_value = (value & 1u)
-        ? -(int32_t)((value + 1u) >> 1)
-        : (int32_t)(value >> 1);
-    if (n == 0u) {
-      if (signed_value < -32768 || signed_value > 32767) return false;
-      previous = (uint16_t)signed_value;
-    } else {
-      previous = (uint16_t)(previous + (uint16_t)signed_value);
-    }
-    dst[n] = bits_to_i16(previous);
+  if (!src || !dst || sample_count == 0u ||
+      sample_count > FM1_PLAITS_WAVE_BLOCK_SAMPLES ||
+      src_size != 2u * sample_count) return false;
+  uint32_t sample = 0;
+  uint32_t velocity = 0;
+  uint32_t acceleration = 0;
+  for (uint32_t i = 0; i < sample_count; ++i) {
+    const uint32_t value = src[i] | ((uint32_t)src[sample_count + i] << 8);
+    acceleration += (value >> 1) ^ (0u - (value & 1u));
+    velocity += acceleration;
+    sample += velocity;
+    dst[i] = bits_to_i16((uint16_t)sample);
   }
-  return ip == src_size;
+  return true;
 }
 
 static inline FM1_PLAITS_RESOURCE_INIT_ATTR uint32_t crc32_sample(

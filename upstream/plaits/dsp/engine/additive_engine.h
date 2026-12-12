@@ -65,6 +65,7 @@ class AdditiveEngine : public Engine {
   HarmonicOscillator<kHarmonicBatchSize> harmonic_oscillator_[kNumHarmonicOscillators];
   
   float* amplitudes_;
+  float last_target_frequency_;
   
   DISALLOW_COPY_AND_ASSIGN(AdditiveEngine);
 };

@@ -53,10 +53,8 @@ class VirtualAnalogVCFEngine : public Engine {
   
  private:
   // Two state variable filter stages (the arithmetic of stmlib::Svf with
-  // FREQUENCY_FAST coefficients), kept as plain data so the render loop can hold
-  // coefficients and integrator states in registers.
+  // FREQUENCY_FAST coefficients). Only the two integrators carry over.
   struct Stage {
-    float g, r, h;
     float state_1, state_2;
   };
   Stage stage_[2];

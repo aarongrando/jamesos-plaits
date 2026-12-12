@@ -42,10 +42,12 @@ const int kNumWavesPerBank = 64;
 const int kNumWaves = 192;
 const int kNumCustomWaves = 15;
 
-// One extra bank mirrors the top Z endpoint; one extra row extends the last
-// Y endpoint. Ordinary flat indices retain the original map ordering.
-const int kMapPrefix = kNumWavesPerBank;
+// Every Z plane carries its own nine neighbors for X/Y at the upper
+// endpoint. Laying out the folded planes in playback order makes both
+// banks accessible from one index, including the reversed half.
 const int kMapTail = 9;
+const int kMapStride = kNumWavesPerBank + kMapTail;
+const int kMapPlanes = 2 * kNumBanks + 1;
 
 const size_t kTableSize = 128;
 const float kTableSizeF = float(kTableSize);
@@ -64,12 +66,11 @@ PLAITS_COLD_INIT_ATTR void WavetableEngine::Init(BufferAllocator* allocator) {
   previous_x_ = 0.0f;
   previous_y_ = 0.0f;
   previous_z_ = 0.0f;
-  previous_f0_ = a0;
+  previous_f0_ = a0 * kTableSizeF;
 
   diff_out_.Init();
   
-  const int map_size = kMapPrefix + kNumBanks * kNumWavesPerBank + kMapTail;
-  wave_map_ = allocator->Allocate<const int16_t*>(map_size) + kMapPrefix;
+  wave_map_ = allocator->Allocate<const int16_t*>(kMapPlanes * kMapStride);
 }
 
 PLAITS_COLD_INIT_ATTR void WavetableEngine::Reset() {
@@ -91,39 +92,124 @@ void WavetableEngine::LoadUserData(const uint8_t* user_data) {
         base = (const int16_t*)(user_data + 64);
         w = min(w - kNumWaves, kNumCustomWaves);
       }
-      wave_map_[i] = base + size_t(w) * (kTableSize + 4);
+      wave_map_[bank * kMapStride + wave] =
+          base + size_t(w) * (kTableSize + 4);
     }
   }
-  // The rounded modulation ramps can reach or slightly exceed the final
-  // coordinate. A folded neighbor at bank -1 uses bank zero at the same X/Y.
-  std::copy(wave_map_, wave_map_ + kMapPrefix, wave_map_ - kMapPrefix);
-  const int end = kNumBanks * kNumWavesPerBank;
-  std::copy(wave_map_ + end - 8, wave_map_ + end, wave_map_ + end);
-  wave_map_[end + 8] = wave_map_[end - 1];
+  // X/Y at the far edge reads into the next bank. The last bank
+  // repeats its last row and final sample.
+  for (int bank = 0; bank < kNumBanks - 1; ++bank) {
+    auto next = wave_map_ + (bank + 1) * kMapStride;
+    std::copy(next, next + kMapTail, next - kMapTail);
+  }
+  auto end = wave_map_ + kNumBanks * kMapStride - kMapTail;
+  std::copy(end - 8, end, end);
+  end[8] = end[-1];
+
+  for (int bank = 0; bank < kNumBanks; ++bank) {
+    auto src = wave_map_ + bank * kMapStride;
+    auto dest = wave_map_ + (2 * kNumBanks - 1 - bank) * kMapStride;
+    std::copy(src, src + kMapStride, dest);
+  }
+  // The upper Z endpoint mirrors bank zero and wraps back to the
+  // beginning of bank zero for its nine neighbors.
+  auto upper = wave_map_ + (kMapPlanes - 1) * kMapStride;
+  std::copy(wave_map_, wave_map_ + kNumWavesPerBank, upper);
+  std::copy(wave_map_, wave_map_ + kMapTail, upper + kNumWavesPerBank);
 }
 
 inline float Clamp(float x, float amount) {
   x = x - 0.5f;
   x *= amount;
-  CONSTRAIN(x, -0.5f, 0.5f);
+  x = FiniteClamp(x, -0.5f, 0.5f);
   x += 0.5f;
   return x;
+}
+
+static inline float Quantize(float x, float amount) {
+  MAKE_INTEGRAL_FRACTIONAL(x);
+  x_fractional += amount * (Clamp(x_fractional, 16.0f) - x_fractional);
+  return static_cast<float>(x_integral) + x_fractional;
 }
 
 // The four int16 samples yield exactly representable doubled coefficients.
 // Carry that factor of two through Horner's first two rounded stages, then
 // remove it in the third product. This also holds for full-range user waves.
-static inline float ReadCubic(const int16_t* wave, int p, float f) {
-  const int xm1 = wave[p];
-  const int x0 = wave[p + 1];
-  const int x1 = wave[p + 2];
-  const int x2 = wave[p + 3];
+static inline float ReadCubic(
+    const int16_t* wave, int p, float f, float bias = 0.0f) {
+  wave += p;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Use a single base register for the four signed halfword loads.
+  __asm__("" : "+r"(wave));
+#endif
+  const int xm1 = wave[0];
+  const int x0 = wave[1];
+  const int x1 = wave[2];
+  const int x2 = wave[3];
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Group the four reads before using their results.
+  __asm__ volatile("" : : "r"(xm1), "r"(x0), "r"(x1), "r"(x2));
+#endif
   const int v = x0 - x1;
   const int c2 = x1 - xm1;
-  const int a2 = 3 * v + x2 - xm1;
-  const int b2 = c2 + 2 * v + a2;
-  return ((a2 * f - b2) * f + c2) * (f * 0.5f) + x0;
+  int twice_v = 2 * v;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Share the shift between a2 and b2 instead of multiplying by three.
+  __asm__("" : "+r"(twice_v));
+#endif
+  const int a2 = (x2 - xm1) + twice_v + v;
+  const int b2 = c2 + twice_v + a2;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // R3 multiply-add/subtract rounds the product separately. Keep the
+  // first Horner stage negated so both stages can use multiply-subtract.
+  float t = b2;
+  __asm__("%0 -= %1 * %2 (f)" : "+r"(t) : "r"(float(a2)), "r"(f));
+  float h = c2;
+  __asm__("%0 -= %1 * %2 (f)" : "+r"(h) : "r"(t), "r"(f));
+  // With relaxed FP, R3 subtracts the preceding wave before adding the
+  // last product. The memory clobber limits overlapping wave loads.
+  float result = x0 - bias;
+  __asm__ volatile("%0 += %1 * %2 (f)"
+                   : "+r"(result) : "r"(h), "r"(f * 0.5f) : "memory");
+  return result;
+#else
+  const float result = ((a2 * f - b2) * f + c2) * (f * 0.5f);
+  return (result + x0) - bias;
+#endif
 }
+
+static inline float Mac(float x, float y, float z, float bias = 0.0f) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The same rounding order applies across rows and across banks.
+  x -= bias;
+  __asm__("%0 += %1 * %2 (f)" : "+r"(x) : "r"(y), "r"(z));
+  return x;
+#else
+  return (x + y * z) - bias;
+#endif
+}
+
+static inline __attribute__((always_inline)) float ReadRow(
+    const int16_t* const* waves, int p, float f, float x, float bias = 0.0f) {
+  const int16_t* left = waves[0];
+  const int16_t* right = waves[1];
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Fetch adjacent wave addresses together before reading their samples.
+  __asm__("" : "+r"(left), "+r"(right));
+#endif
+  float a = ReadCubic(left, p, f);
+  float b = ReadCubic(right, p, f, a);
+  return Mac(a, b, x, bias);
+}
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+// Keep the rounded update visible under relaxed FP. A small nonzero step
+// can round back to the previous value on every sample of this block.
+static inline bool Stationary(float previous, float next) {
+  __asm__("" : "+r"(next));
+  return previous == next;
+}
+#endif
 
 void WavetableEngine::Render(
     const EngineParameters& parameters,
@@ -137,97 +223,142 @@ void WavetableEngine::Render(
   ONE_POLE(y_pre_lp_, parameters.morph * 6.9999f, 0.2f);
   ONE_POLE(z_pre_lp_, parameters.harmonics * 6.9999f, 0.05f);
   
-  const float x = x_pre_lp_;
-  const float y = y_pre_lp_;
-  const float z = z_pre_lp_;
+  float x = x_pre_lp_;
+  float y = y_pre_lp_;
+  float z = z_pre_lp_;
   
-  const float quantization = min(max(z - 3.0f, 0.0f), 1.0f);
-  const float lp_coefficient = min(
-      max(2.0f * f0 * (4.0f - 3.0f * quantization), 0.01f), 0.1f);
+  const float quantization = FiniteMin(FiniteMax(z - 3.0f, 0.0f), 1.0f);
+  const float lp_coefficient = FiniteMin(
+      FiniteMax(2.0f * f0 * (4.0f - 3.0f * quantization), 0.01f), 0.1f);
   
-  MAKE_INTEGRAL_FRACTIONAL(x);
-  MAKE_INTEGRAL_FRACTIONAL(y);
-  MAKE_INTEGRAL_FRACTIONAL(z);
-  
-  x_fractional += quantization * (Clamp(x_fractional, 16.0f) - x_fractional);
-  y_fractional += quantization * (Clamp(y_fractional, 16.0f) - y_fractional);
-  z_fractional += quantization * (Clamp(z_fractional, 16.0f) - z_fractional);
-  
-  ParameterInterpolator x_modulation(
-      &previous_x_, static_cast<float>(x_integral) + x_fractional, size);
-  ParameterInterpolator y_modulation(
-      &previous_y_, static_cast<float>(y_integral) + y_fractional, size);
-  ParameterInterpolator z_modulation(
-      &previous_z_, static_cast<float>(z_integral) + z_fractional, size);
+  if (quantization > 0.0f) {
+    x = Quantize(x, quantization);
+    y = Quantize(y, quantization);
+    z = Quantize(z, quantization);
+  }
+  ParameterInterpolator x_modulation(&previous_x_, x, size);
+  ParameterInterpolator y_modulation(&previous_y_, y, size);
+  ParameterInterpolator z_modulation(&previous_z_, z, size);
 
-  ParameterInterpolator f0_modulation(&previous_f0_, f0, size);
-  
+  // Keep phase and frequency in table samples. The exact factor 128
+  // cancels between numerator and denominator of the gain.
+  ParameterInterpolator f0_modulation(&previous_f0_, f0 * kTableSizeF, size);
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Every step uses the same increment and filter coefficient throughout
+  // the block. If all seven updates round back to their input, reuse the
+  // same location while phase and differentiation continue to advance.
+  const bool stationary =
+      Stationary(previous_f0_, f0_modulation.subsample(1.0f)) &&
+      Stationary(previous_x_, x_modulation.subsample(1.0f)) &&
+      Stationary(previous_y_, y_modulation.subsample(1.0f)) &&
+      Stationary(previous_z_, z_modulation.subsample(1.0f)) &&
+      x_lp_ == Mac(x_lp_, previous_x_ - x_lp_, lp_coefficient) &&
+      y_lp_ == Mac(y_lp_, previous_y_ - y_lp_, lp_coefficient) &&
+      z_lp_ == Mac(z_lp_, previous_z_ - z_lp_, lp_coefficient);
+#else
+  const bool stationary = false;
+#endif
+  float f0_sample;
+  int z_integral;
+  float x_fractional, y_fractional, z_fractional;
+  const int16_t* const* lo;
+  if (stationary) {
+    f0_sample = previous_f0_;
+    const int x_integral = static_cast<int>(x_lp_);
+    const int y_integral = static_cast<int>(y_lp_);
+    const int z_cell = static_cast<int>(z_lp_);
+    z_integral = min(max(z_cell, 0), 7);
+    x_fractional = x_lp_ - float(x_integral);
+    y_fractional = y_lp_ - float(y_integral);
+    z_fractional = z_lp_ - float(z_cell);
+    lo = wave_map_ + z_integral * kMapStride +
+        y_integral * 8 + x_integral;
+  }
   while (size--) {
-    const float f0 = f0_modulation.Next();
-    
-    const float gain = (1.0f / (f0 * 131072.0f)) * (0.95f - f0);
-    const float cutoff = min(kTableSizeF * f0, 1.0f);
-    
-    ONE_POLE(x_lp_, x_modulation.Next(), lp_coefficient);
-    ONE_POLE(y_lp_, y_modulation.Next(), lp_coefficient);
-    ONE_POLE(z_lp_, z_modulation.Next(), lp_coefficient);
-    
-    const float x = x_lp_;
-    const float y = y_lp_;
-    const float z = z_lp_;
+    if (__builtin_expect(!stationary, 1)) {
+      f0_sample = f0_modulation.Next();
 
-    MAKE_INTEGRAL_FRACTIONAL(x);
-    MAKE_INTEGRAL_FRACTIONAL(y);
-    MAKE_INTEGRAL_FRACTIONAL(z);
+      x_lp_ = Mac(x_lp_, x_modulation.Next() - x_lp_, lp_coefficient);
+      y_lp_ = Mac(y_lp_, y_modulation.Next() - y_lp_, lp_coefficient);
+      z_lp_ = Mac(z_lp_, z_modulation.Next() - z_lp_, lp_coefficient);
 
-    phase_ += f0;
-    if (phase_ >= 1.0f) {
-      phase_ -= 1.0f;
+      const float x = x_lp_;
+      const float y = y_lp_;
+      const float z = z_lp_;
+
+      int x_integral = static_cast<int>(x);
+      int y_integral = static_cast<int>(y);
+      z_integral = static_cast<int>(z);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Issue independent conversions before consuming any of them.
+      __asm__("" : "+r"(x_integral), "+r"(y_integral),
+                   "+r"(z_integral));
+#endif
+      float xi = x_integral;
+      float yi = y_integral;
+      float zi = z_integral;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      __asm__("" : "+r"(xi), "+r"(yi), "+r"(zi));
+#endif
+      x_fractional = x - xi;
+      y_fractional = y - yi;
+      z_fractional = z - zi;
+
+      if (__builtin_expect(static_cast<unsigned>(z_integral) > 7u, 0)) {
+        z_integral = z_integral < 0 ? 0 : 7;
+      }
+      lo = wave_map_ + z_integral * kMapStride +
+          y_integral * 8 + x_integral;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Finish the fractions before the cubic reads.
+      __asm__("" : "+r"(z_fractional), "+r"(x_fractional), "+r"(y_fractional),
+                   "+r"(lo));
+#endif
     }
-    
-    const float p = phase_ * kTableSizeF;
-    MAKE_INTEGRAL_FRACTIONAL(p);
-    
+
+    phase_ += f0_sample;
+    if (phase_ >= kTableSizeF) {
+      phase_ -= kTableSizeF;
+    }
+
+    const int p_integral = static_cast<int>(phase_);
+    const float p_fractional = phase_ - static_cast<float>(p_integral);
+    const int16_t* const* hi = lo + kMapStride;
+    float xy0z0 = ReadRow(
+        lo, p_integral, p_fractional, x_fractional);
+    float xy1z0 = ReadRow(
+        lo + 8, p_integral, p_fractional, x_fractional, xy0z0);
+
+    float dy = xy1z0 * y_fractional;
+    float xyz0 = xy0z0 + dy;
+    float mix;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (__builtin_expect(z_integral == kNumBanks - 1, 0)) {
+      // The folded banks are identical. Keep the rounding residue of
+      // the R3 interpolation, which subtracts xyz0 before adding dy.
+      __asm__("" : "+r"(xyz0));
+      float base = xy0z0 - xyz0;
+      __asm__("" : "+r"(base));
+      mix = xyz0 + (base + dy) * z_fractional;
+    } else
+#endif
     {
-      int x0 = x_integral;
-      int y0 = y_integral;
-      int z0 = z_integral;
-      int z1 = z_integral + 1;
-      
-      if (z0 >= 4) {
-        z0 = 7 - z0;
-      }
-      if (z1 >= 4) {
-        z1 = 7 - z1;
-      }
-      
-      const int16_t* const* lo = wave_map_ + z0 * 64 + y0 * 8 + x0;
-      const int16_t* const* hi = wave_map_ + z1 * 64 + y0 * 8 + x0;
-      float x0y0z0 = ReadCubic(lo[0], p_integral, p_fractional);
-      float x1y0z0 = ReadCubic(lo[1], p_integral, p_fractional);
-      float xy0z0 = x0y0z0 + (x1y0z0 - x0y0z0) * x_fractional;
+      float xy0z1 = ReadRow(
+          hi, p_integral, p_fractional, x_fractional);
+      float xy1z1 = ReadRow(
+          hi + 8, p_integral, p_fractional, x_fractional, xy0z1);
 
-      float x0y1z0 = ReadCubic(lo[8], p_integral, p_fractional);
-      float x1y1z0 = ReadCubic(lo[9], p_integral, p_fractional);
-      float xy1z0 = x0y1z0 + (x1y1z0 - x0y1z0) * x_fractional;
+      float xyz1 = Mac(xy0z1, xy1z1, y_fractional, xyz0);
 
-      float xyz0 = xy0z0 + (xy1z0 - xy0z0) * y_fractional;
-
-      float x0y0z1 = ReadCubic(hi[0], p_integral, p_fractional);
-      float x1y0z1 = ReadCubic(hi[1], p_integral, p_fractional);
-      float xy0z1 = x0y0z1 + (x1y0z1 - x0y0z1) * x_fractional;
-
-      float x0y1z1 = ReadCubic(hi[8], p_integral, p_fractional);
-      float x1y1z1 = ReadCubic(hi[9], p_integral, p_fractional);
-      float xy1z1 = x0y1z1 + (x1y1z1 - x0y1z1) * x_fractional;
-      
-      float xyz1 = xy0z1 + (xy1z1 - xy0z1) * y_fractional;
-
-      float mix = xyz0 + (xyz1 - xyz0) * z_fractional;
-      mix = diff_out_.Process(cutoff, mix) * gain;
-      *out++ = mix;
-      *aux++ = static_cast<float>(static_cast<int>(mix * 32.0f)) / 32.0f;
+      mix = Mac(xyz0, xyz1, z_fractional);
     }
+    const float gain = (1.0f / (f0_sample * 131072.0f)) *
+        (0.95f * kTableSizeF - f0_sample);
+    const float cutoff = FiniteMin(f0_sample, 1.0f);
+    mix = diff_out_.Process(cutoff, mix) * gain;
+    *out++ = mix;
+    *aux++ = static_cast<float>(static_cast<int>(mix * 32.0f)) / 32.0f;
   }
 }
 

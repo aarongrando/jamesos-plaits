@@ -51,8 +51,6 @@ class StringMachineEngine : public Engine {
       bool* already_enveloped);
 
  private:
-  void ComputeRegistration(float registration, float* amplitudes);
-  
   ChordBank chords_;
   
   Ensemble ensemble_;
@@ -77,7 +75,6 @@ class StringMachineEngine : public Engine {
   MixSvf svf_[2];
   
   float morph_lp_;
-  float timbre_lp_;
   
   DISALLOW_COPY_AND_ASSIGN(StringMachineEngine);
 };

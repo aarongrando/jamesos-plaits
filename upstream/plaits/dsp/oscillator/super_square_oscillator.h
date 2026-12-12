@@ -78,6 +78,12 @@ class SuperSquareOscillator {
 
     float next_sample = next_sample_;
     
+    float master_phase = master_phase_;
+    float slave_phase = slave_phase_;
+    bool high = high_;
+    // Until the next half-cycle edge or master reset, emit the pending
+    // sample and queue the constant level (2 * boundary - 1, zero or one).
+    float boundary = high ? 1.0f : 0.5f;
     while (size--) {
       bool reset = false;
       bool transition_during_reset = false;
@@ -89,59 +95,71 @@ class SuperSquareOscillator {
       const float master_frequency = master_fm.Next();
       const float slave_frequency = fm.Next();
 
-      master_phase_ += master_frequency;
-      if (master_phase_ >= 1.0f) {
-        master_phase_ -= 1.0f;
-        reset_time = master_phase_ / master_frequency;
+      master_phase += master_frequency;
+      const float advanced = slave_phase + slave_frequency;
+      if (__builtin_expect(master_phase < 1.0f &&
+                           advanced < boundary, 1)) {
+        slave_phase = advanced;
+        next_sample = boundary + boundary - 1.0f;
+        *out++ = 2.0f * this_sample - 1.0f;
+        continue;
+      }
+      if (master_phase >= 1.0f) {
+        master_phase -= 1.0f;
+        reset_time = master_phase / master_frequency;
       
-        float slave_phase_at_reset = slave_phase_ + \
+        float slave_phaseat_reset = slave_phase + \
             (1.0f - reset_time) * slave_frequency;
         reset = true;
-        if (slave_phase_at_reset >= 1.0f) {
-          slave_phase_at_reset -= 1.0f;
+        if (slave_phaseat_reset >= 1.0f) {
+          slave_phaseat_reset -= 1.0f;
           transition_during_reset = true;
         }
-        if (!high_ && slave_phase_at_reset >= 0.5f) {
+        if (!high && slave_phaseat_reset >= 0.5f) {
           transition_during_reset = true;
         }
-        float value = slave_phase_at_reset < 0.5f ? 0.0f : 1.0f;
+        float value = slave_phaseat_reset < 0.5f ? 0.0f : 1.0f;
         this_sample -= value * stmlib::ThisBlepSample(reset_time);
         next_sample -= value * stmlib::NextBlepSample(reset_time);
       }
       
-      slave_phase_ += slave_frequency;
+      slave_phase = advanced;
       while (transition_during_reset || !reset) {
-        if (!high_) {
-          if (slave_phase_ < 0.5f) {
+        if (!high) {
+          if (slave_phase < 0.5f) {
             break;
           }
-          float t = (slave_phase_ - 0.5f) / slave_frequency;
+          float t = (slave_phase - 0.5f) / slave_frequency;
           this_sample += stmlib::ThisBlepSample(t);
           next_sample += stmlib::NextBlepSample(t);
-          high_ = true;
+          high = true;
         }
       
-        if (high_) {
-          if (slave_phase_ < 1.0f) {
+        if (high) {
+          if (slave_phase < 1.0f) {
             break;
           }
-          slave_phase_ -= 1.0f;
-          float t = slave_phase_ / slave_frequency;
+          slave_phase -= 1.0f;
+          float t = slave_phase / slave_frequency;
           this_sample -= stmlib::ThisBlepSample(t);
           next_sample -= stmlib::NextBlepSample(t);
-          high_ = false;
+          high = false;
         }
       }
     
       if (reset) {
-        slave_phase_ = reset_time * slave_frequency;
-        high_ = false;
+        slave_phase = reset_time * slave_frequency;
+        high = false;
       }
     
-      next_sample += slave_phase_ < 0.5f ? 0.0f : 1.0f;
+      boundary = high ? 1.0f : 0.5f;
+      next_sample += slave_phase < 0.5f ? 0.0f : 1.0f;
       *out++ = 2.0f * this_sample - 1.0f;
     }
     
+    master_phase_ = master_phase;
+    slave_phase_ = slave_phase;
+    high_ = high;
     next_sample_ = next_sample;
   }
 

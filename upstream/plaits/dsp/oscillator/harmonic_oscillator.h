@@ -150,6 +150,9 @@ class HarmonicOscillator {
   }
   
   template<int first_harmonic_index>
+#if FM1_HARMONIC_CLENSHAW && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((minsize))
+#endif
   void Render(
       float frequency,
       const float* amplitudes,
@@ -237,6 +240,9 @@ class HarmonicOscillator {
   // Chebyshev recurrence. If state diverged, return without touching either
   // oscillator or output so the caller can use the original render order.
   template<int first_harmonic_index>
+#if FM1_HARMONIC_CLENSHAW && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((minsize))
+#endif
   bool RenderPair(
       HarmonicOscillator<num_harmonics>& other,
       float frequency,
@@ -325,7 +331,7 @@ class HarmonicOscillator {
   // together. Share the base sine and phase increment, while retaining direct
   // high-bank seeds so the recurrence stays bit-identical to separate renders.
   // If oscillator state is not aligned, leave it untouched for fallback.
-  template<int first_harmonic_index>
+  template<int first_harmonic_index, uint32_t companion_mask = ~0u>
   FM1_HARMONIC_TRIPLE_RAM_CODE
   bool RenderTriple(
       HarmonicOscillator<num_harmonics>& high,
@@ -339,7 +345,8 @@ class HarmonicOscillator {
       size_t size,
       // Outputs the caller does not read: bit 0 (value 1) = out, bit 1
       // (value 2) = companion_out; the same values as ENGINE_SKIP_OUT/AUX.
-      uint8_t skip = 0) {
+      uint8_t skip = 0,
+      bool same_targets = false) {
     if (out == companion_out || size == 0 ||
         !SameBits(phase_, high.phase_) ||
         !SameBits(phase_, companion.phase_) ||
@@ -362,18 +369,32 @@ class HarmonicOscillator {
       if (first_harmonic_index != 1) {
         return false;
       }
+      // One contiguous row per bank for the three-frame recurrence below.
       struct TripleAmplitudeIncrement {
-        float low;
-        float high;
-        float companion;
-      } increment[num_harmonics];
+        float low[num_harmonics];
+        float high[num_harmonics];
+        float companion[num_harmonics];
+      } increment;
       bool stable_amplitudes = false;
       bool cached_targets_match = stable_target_valid_ &&
           high.stable_target_valid_ && companion.stable_target_valid_;
       const float interpolation_step = 1.0f / static_cast<float>(size);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Round each pitch increment even when the phase loop is unrolled.
+      float pitch = frequency_;
+      const float step = (frequency - pitch) / static_cast<float>(size);
+      const auto next_frequency = [&]() {
+#pragma clang fp reassociate(off)
+        pitch += step;
+        return pitch;
+      };
+#else
       stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
+      const auto next_frequency = [&]() { return fm.Next(); };
+#endif
 
-      for (int i = 0; i < num_harmonics; ++i) {
+      for (int i = 0; cached_targets_match && !same_targets &&
+           i < num_harmonics; ++i) {
         float low_f = frequency * static_cast<float>(first_harmonic_index + i);
         if (low_f >= 0.5f) {
           low_f = 0.5f;
@@ -385,95 +406,78 @@ class HarmonicOscillator {
         }
         const float low_attenuation = HarmonicAmplitudeAttenuation(low_f);
         const float high_attenuation = HarmonicAmplitudeAttenuation(high_f);
-#if 1 && \
-    1
         const float low_target = amplitudes[i] * low_attenuation;
         const float high_target = high_amplitudes[i] * high_attenuation;
         const float companion_target =
             companion_amplitudes[i] * low_attenuation;
-        if (cached_targets_match &&
-            (!SameBits(stable_target_[i], low_target) ||
-             !SameBits(high.stable_target_[i], high_target) ||
-             !SameBits(companion.stable_target_[i], companion_target))) {
+        if (!SameBits(stable_target_[i], low_target) ||
+            !SameBits(high.stable_target_[i], high_target) ||
+            !SameBits(companion.stable_target_[i], companion_target)) {
           cached_targets_match = false;
+          break;  // The slow path recomputes every target.
         }
-        // The common settled path only compares targets. It does not stage
-        // them or write cache rows; misses recompute targets in the slow path.
-#else
-        const float low_target = amplitudes[i] * low_attenuation;
-        const float high_target = high_amplitudes[i] * high_attenuation;
-        const float companion_target =
-            companion_amplitudes[i] * low_attenuation;
-        const float low_error = low_target - amplitude_[i];
-        const float high_error = high_target - high.amplitude_[i];
-        const float companion_error =
-            companion_target - companion.amplitude_[i];
-        const float low_magnitude = low_target < 0.0f ?
-            -low_target : low_target;
-        const float high_magnitude = high_target < 0.0f ?
-            -high_target : high_target;
-        const float companion_magnitude = companion_target < 0.0f ?
-            -companion_target : companion_target;
-        const float low_bound = FM1_HARMONIC_STABLE_AMPLITUDE_EPSILON *
-            (low_magnitude > 1.0f ? low_magnitude : 1.0f);
-        const float high_bound = FM1_HARMONIC_STABLE_AMPLITUDE_EPSILON *
-            (high_magnitude > 1.0f ? high_magnitude : 1.0f);
-        const float companion_bound =
-            FM1_HARMONIC_STABLE_AMPLITUDE_EPSILON *
-            (companion_magnitude > 1.0f ? companion_magnitude : 1.0f);
-        if (stable_amplitudes &&
-            (!(low_magnitude <= 3.0e38f) ||
-             !(high_magnitude <= 3.0e38f) ||
-             !(companion_magnitude <= 3.0e38f) ||
-             !SameBits(stable_target_[i], low_target) ||
-             !SameBits(high.stable_target_[i], high_target) ||
-             !SameBits(companion.stable_target_[i], companion_target) ||
-             !(low_error >= -low_bound && low_error <= low_bound) ||
-             !(high_error >= -high_bound && high_error <= high_bound) ||
-             !(companion_error >= -companion_bound &&
-               companion_error <= companion_bound))) {
-          stable_amplitudes = false;
-        }
-        stable_target_[i] = low_target;
-        high.stable_target_[i] = high_target;
-        companion.stable_target_[i] = companion_target;
-        increment[i].low =
-            (low_target - amplitude_[i]) * interpolation_step;
-        increment[i].high =
-            (high_target - high.amplitude_[i]) * interpolation_step;
-        increment[i].companion =
-            (companion_target - companion.amplitude_[i]) * interpolation_step;
-#endif
       }
 
-      bool settled_shortcut = false;
-      if (cached_targets_match && stable_amplitude_settled_ &&
+      // Changed targets always need one interpolation block. Keep this
+      // loop independent of the settle checks and their cached-target reads.
+      if (!cached_targets_match) {
+        // When the highest partial is below Nyquist the entire bank
+        // can skip the individual frequency clamps.
+        // The lower and organ banks share attenuation. A separate upper
+        // pass keeps their pointers in registers on R3.
+        const auto prepare = [&](bool clip) __attribute__((always_inline)) {
+          for (int i = 0; i < num_harmonics; ++i) {
+            float low_f = frequency *
+                static_cast<float>(first_harmonic_index + i);
+            if (clip && low_f >= 0.5f) low_f = 0.5f;
+            const float low_attenuation = HarmonicAmplitudeAttenuation(low_f);
+            const float low_target = amplitudes[i] * low_attenuation;
+            const float companion_target =
+                companion_amplitudes[i] * low_attenuation;
+            increment.low[i] =
+                (low_target - amplitude_[i]) * interpolation_step;
+            increment.companion[i] =
+                (companion_target - companion.amplitude_[i]) *
+                interpolation_step;
+            stable_target_[i] = low_target;
+            companion.stable_target_[i] = companion_target;
+          }
+          for (int i = 0; i < num_harmonics; ++i) {
+            float high_f = frequency * static_cast<float>(
+                first_harmonic_index + num_harmonics + i);
+            if (clip && high_f >= 0.5f) high_f = 0.5f;
+            const float high_attenuation = HarmonicAmplitudeAttenuation(high_f);
+            const float high_target = high_amplitudes[i] * high_attenuation;
+            increment.high[i] =
+                (high_target - high.amplitude_[i]) * interpolation_step;
+            high.stable_target_[i] = high_target;
+          }
+        };
+        if (frequency * static_cast<float>(first_harmonic_index +
+                2 * num_harmonics - 1) < 0.5f) {
+          prepare(false);
+        } else {
+          prepare(true);
+        }
+        stable_amplitude_settled_ = false;
+        high.stable_amplitude_settled_ = false;
+        companion.stable_amplitude_settled_ = false;
+      } else if (stable_amplitude_settled_ &&
           high.stable_amplitude_settled_ &&
           companion.stable_amplitude_settled_ &&
           FM1_HARMONIC_SETTLED_AMPLITUDE_EPSILON > 0.0f &&
           FM1_HARMONIC_SETTLED_AMPLITUDE_EPSILON <= 1.0e-3f) {
         // No error tests, target-cache writes, or increments on stable blocks.
         stable_amplitudes = true;
-        settled_shortcut = true;
       } else {
-        // Target changes always take one ordinary interpolation block before
-        // the state can settle again.
-        bool within_settle_bound = cached_targets_match &&
+        // The three targets matched bit for bit. Reuse their cached values.
+        bool within_settle_bound =
             FM1_HARMONIC_SETTLED_AMPLITUDE_EPSILON > 0.0f &&
             FM1_HARMONIC_SETTLED_AMPLITUDE_EPSILON <= 1.0e-3f;
         for (int i = 0; i < num_harmonics; ++i) {
-          float low_f = frequency *
-              static_cast<float>(first_harmonic_index + i);
-          if (low_f >= 0.5f) low_f = 0.5f;
-          float high_f = frequency * static_cast<float>(
-              first_harmonic_index + num_harmonics + i);
-          if (high_f >= 0.5f) high_f = 0.5f;
-          const float low_attenuation = HarmonicAmplitudeAttenuation(low_f);
-          const float high_attenuation = HarmonicAmplitudeAttenuation(high_f);
-          const float low_target = amplitudes[i] * low_attenuation;
-          const float high_target = high_amplitudes[i] * high_attenuation;
-          const float companion_target =
-              companion_amplitudes[i] * low_attenuation;
+          const float low_target = stable_target_[i];
+          const float high_target = high.stable_target_[i];
+          const float companion_target = companion.stable_target_[i];
           const float low_error = low_target - amplitude_[i];
           const float high_error = high_target - high.amplitude_[i];
           const float companion_error =
@@ -491,27 +495,23 @@ class HarmonicOscillator {
           const float companion_bound =
               FM1_HARMONIC_SETTLED_AMPLITUDE_EPSILON *
               (companion_magnitude > 1.0f ? companion_magnitude : 1.0f);
-          if (!(low_magnitude <= 3.0e38f) ||
+          if (within_settle_bound &&
+              (!(low_magnitude <= 3.0e38f) ||
               !(high_magnitude <= 3.0e38f) ||
               !(companion_magnitude <= 3.0e38f) ||
               !(low_error >= -low_bound && low_error <= low_bound) ||
               !(high_error >= -high_bound && high_error <= high_bound) ||
               !(companion_error >= -companion_bound &&
-                companion_error <= companion_bound)) {
+                companion_error <= companion_bound))) {
             within_settle_bound = false;
           }
-          increment[i].low =
+          increment.low[i] =
               (low_target - amplitude_[i]) * interpolation_step;
-          increment[i].high =
+          increment.high[i] =
               (high_target - high.amplitude_[i]) * interpolation_step;
-          increment[i].companion =
+          increment.companion[i] =
               (companion_target - companion.amplitude_[i]) *
               interpolation_step;
-          if (!cached_targets_match) {
-            stable_target_[i] = low_target;
-            high.stable_target_[i] = high_target;
-            companion.stable_target_[i] = companion_target;
-          }
         }
         stable_amplitudes = within_settle_bound;
         if (stable_amplitudes) {
@@ -542,35 +542,116 @@ class HarmonicOscillator {
           const float steps = static_cast<float>(size);
           for (int i = 0; i < num_harmonics; ++i) {
             if (main) {
-              companion.amplitude_[i] += increment[i].companion * steps;
+              // The same absent partials as in WalkFrames stay zero.
+              if (i >= 32 || ((companion_mask >> i) & 1u)) {
+                companion.amplitude_[i] += increment.companion[i] * steps;
+              }
             } else {
-              amplitude_[i] += increment[i].low * steps;
-              high.amplitude_[i] += increment[i].high * steps;
+              amplitude_[i] += increment.low[i] * steps;
+              high.amplitude_[i] += increment.high[i] * steps;
             }
           }
         }
+      }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      if (!stable_amplitudes && !(skip & 1)) {
+        // Three frames share each coefficient and increment while keeping
+        // the Clenshaw states and arguments in the R3 register file.
+        float phase = phase_;
+        // Keep separate base registers for both neighbors, so both
+        // lookups use scaled indexed loads in each of the three frames.
+        const auto sample = [](float phase) __attribute__((always_inline)) {
+          const float cell = phase * kSineLUTSize;
+          MAKE_INTEGRAL_FRACTIONAL(cell);
+          const int index = cell_integral & ((1 << kSineLUTBits) - 1);
+          const float* second = lut_sine + 1;
+          __asm__("" : "+r"(second));
+          const float a = lut_sine[index];
+          return a + (second[index] - a) * cell_fractional;
+        };
+        while (size >= 3) {
+          float x[3], previous[3], current[3];
+#pragma clang loop unroll(full)
+          for (int j = 0; j < 3; ++j) {
+            phase += next_frequency();
+            if (__builtin_expect(phase >= 1.0f, 0)) {
+              phase -= 1.0f;
+            }
+            x[j] = sample(phase);
+            previous[j] = sample(phase * static_cast<float>(
+                first_harmonic_index + num_harmonics - 1) + 0.25f);
+            current[j] = sample(phase * static_cast<float>(
+                first_harmonic_index + num_harmonics));
+          }
+          // Run the optional bank first so the two inlined MAIN walks
+          // share one straight-line path into the final sum.
+          FrameGroup lo, hi;
+          // Retain only the finished organ samples across the MAIN walks.
+          // Output stores stay in their original order.
+          float organ[3];
+          if (!skip) {
+            FrameGroup aux;
+            WalkFrames<companion_mask>(
+                companion.amplitude_, increment.companion, x, &aux);
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 3; ++j) {
+#pragma clang fp reassociate(off)
+              organ[j] = x[j] * aux.b1[j] - aux.b2[j];
+            }
+          }
+          float* low = amplitude_;
+          float* upper = high.amplitude_;
+#if defined(__PI32V2__)
+          // Low registers allow short coefficient loads and stores.
+          __asm__("" : "+w"(low));
+          __asm__("" : "+w"(upper));
+#endif
+          WalkFrames<~0u>(low, increment.low, x, &lo);
+          WalkFrames<~0u>(upper, increment.high, x, &hi);
+#pragma clang loop unroll(full)
+          for (int j = 0; j < 3; ++j) {
+#pragma clang fp reassociate(off)
+            if (skip) {
+              *out++ = ((current[j] * hi.b1[j] - lo.b2[j]) -
+                  previous[j] * hi.b2[j]) + x[j] * lo.b1[j];
+            } else {
+              *out++ = (x[j] * lo.b1[j] + current[j] * hi.b1[j]) -
+                  (lo.b2[j] + previous[j] * hi.b2[j]);
+              *companion_out++ = organ[j];
+            }
+          }
+          size -= 3;
+        }
+        phase_ = phase;
+      }
+#endif
+      if (skip) {
+        const bool main = !(skip & 1);
         while (size--) {
-          phase_ += fm.Next();
+          phase_ += next_frequency();
           if (phase_ >= 1.0f) {
             phase_ -= 1.0f;
           }
           const float x = SineNoWrap(phase_);
           const float two_x = 2.0f * x;
           if (main) {
-            const float high_previous = Sine(
+            const float high_previous = SineWrappedCell(
                 phase_ * static_cast<float>(first_harmonic_index +
                                             num_harmonics - 1) + 0.25f);
-            const float high_current = Sine(
+            const float high_current = SineWrappedCell(
                 phase_ * static_cast<float>(first_harmonic_index +
                                             num_harmonics));
             float low_b1 = 0.0f;
             float low_b2 = 0.0f;
             float high_b1 = 0.0f;
             float high_b2 = 0.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(full)
+#endif
             for (int i = num_harmonics - 1; i >= 0; --i) {
               if (!stable_amplitudes) {
-                amplitude_[i] += increment[i].low;
-                high.amplitude_[i] += increment[i].high;
+                amplitude_[i] += increment.low[i];
+                high.amplitude_[i] += increment.high[i];
               }
               const float low_b = amplitude_[i] + two_x * low_b1 - low_b2;
               const float high_b =
@@ -580,14 +661,26 @@ class HarmonicOscillator {
               high_b2 = high_b1;
               high_b1 = high_b;
             }
+            // Keep the main-only sum in the order pi32v2 used before unrolling.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+            {
+#pragma clang fp reassociate(off)
+              *out++ = ((high_current * high_b1 - low_b2) -
+                  high_previous * high_b2) + x * low_b1;
+            }
+#else
             *out++ = (x * low_b1 - low_b2) +
                 (high_current * high_b1 - high_previous * high_b2);
+#endif
           } else {
             float companion_b1 = 0.0f;
             float companion_b2 = 0.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(full)
+#endif
             for (int i = num_harmonics - 1; i >= 0; --i) {
               if (!stable_amplitudes) {
-                companion.amplitude_[i] += increment[i].companion;
+                companion.amplitude_[i] += increment.companion[i];
               }
               const float companion_b = companion.amplitude_[i] +
                   two_x * companion_b1 - companion_b2;
@@ -599,18 +692,29 @@ class HarmonicOscillator {
         }
       } else
       if (stable_amplitudes) {
+        const float* high_amps = high.amplitude_;
+        const float* comp_amps = companion.amplitude_;
+        const float* low_amps = amplitude_;
+#if defined(__PI32V2__)
+        // Keep the held loop's amplitude pointers in the low register
+        // bank for short loads after inlining the ramped path.
+        __asm__("" : "+w"(high_amps));
+        __asm__("" : "+w"(comp_amps));
+        __asm__("" : "+w"(low_amps));
+#endif
+        float phase = phase_;
         while (size--) {
-          phase_ += fm.Next();
-          if (phase_ >= 1.0f) {
-            phase_ -= 1.0f;
+          phase += next_frequency();
+          if (phase >= 1.0f) {
+            phase -= 1.0f;
           }
-          const float x = SineNoWrap(phase_);
+          const float x = SineNoWrap(phase);
           const float two_x = 2.0f * x;
-          const float high_previous = Sine(
-              phase_ * static_cast<float>(first_harmonic_index +
+          const float high_previous = SineWrappedCell(
+              phase * static_cast<float>(first_harmonic_index +
                                           num_harmonics - 1) + 0.25f);
-          const float high_current = Sine(
-              phase_ * static_cast<float>(first_harmonic_index +
+          const float high_current = SineWrappedCell(
+              phase * static_cast<float>(first_harmonic_index +
                                           num_harmonics));
           float low_b1 = 0.0f;
           float low_b2 = 0.0f;
@@ -618,16 +722,23 @@ class HarmonicOscillator {
           float high_b2 = 0.0f;
           float companion_b1 = 0.0f;
           float companion_b2 = 0.0f;
-          // Two descending rows reuse the two Clenshaw history registers.
+          // Fixed offsets let pi32v2 keep the recurrence in registers.
 #if defined(__clang__)
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(full)
+#else
 #pragma clang loop unroll_count(2)
 #endif
+#endif
           for (int i = num_harmonics - 1; i >= 0; --i) {
-            const float low_b = amplitude_[i] + two_x * low_b1 - low_b2;
+            const float low_b = low_amps[i] + two_x * low_b1 - low_b2;
             const float high_b =
-                high.amplitude_[i] + two_x * high_b1 - high_b2;
-            const float companion_b = companion.amplitude_[i] +
-                two_x * companion_b1 - companion_b2;
+                high_amps[i] + two_x * high_b1 - high_b2;
+            // The organ's absent partials stay zero after settling too.
+            const bool present = i >= 32 || ((companion_mask >> i) & 1u);
+            const float companion_a = present ? comp_amps[i] : 0.0f;
+            const float companion_b =
+                companion_a + two_x * companion_b1 - companion_b2;
             low_b2 = low_b1;
             low_b1 = low_b;
             high_b2 = high_b1;
@@ -639,18 +750,19 @@ class HarmonicOscillator {
               (high_current * high_b1 - high_previous * high_b2);
           *companion_out++ = x * companion_b1 - companion_b2;
         }
+        phase_ = phase;
       } else {
       while (size--) {
-        phase_ += fm.Next();
+        phase_ += next_frequency();
         if (phase_ >= 1.0f) {
           phase_ -= 1.0f;
         }
         const float x = SineNoWrap(phase_);
         const float two_x = 2.0f * x;
-        const float high_previous = Sine(
+        const float high_previous = SineWrappedCell(
             phase_ * static_cast<float>(first_harmonic_index +
                                         num_harmonics - 1) + 0.25f);
-        const float high_current = Sine(
+        const float high_current = SineWrappedCell(
             phase_ * static_cast<float>(first_harmonic_index +
                                         num_harmonics));
         float low_b1 = 0.0f;
@@ -659,21 +771,22 @@ class HarmonicOscillator {
         float high_b2 = 0.0f;
         float companion_b1 = 0.0f;
         float companion_b2 = 0.0f;
-        // Two descending rows reuse the two Clenshaw history registers.
+        // On pi32v2 only the last zero to two frames reach this loop.
 #if defined(__clang__)
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(disable)
+#else
 #pragma clang loop unroll_count(2)
 #endif
+#endif
         for (int i = num_harmonics - 1; i >= 0; --i) {
-          amplitude_[i] += increment[i].low;
-          high.amplitude_[i] += increment[i].high;
-          companion.amplitude_[i] += increment[i].companion;
-
-          const float low_b =
-              amplitude_[i] + two_x * low_b1 - low_b2;
-          const float high_b =
-              high.amplitude_[i] + two_x * high_b1 - high_b2;
-          const float companion_b =
-              companion.amplitude_[i] + two_x * companion_b1 - companion_b2;
+          const float low = (amplitude_[i] += increment.low[i]);
+          const float upper = (high.amplitude_[i] += increment.high[i]);
+          const float aux =
+              (companion.amplitude_[i] += increment.companion[i]);
+          const float low_b = low + two_x * low_b1 - low_b2;
+          const float high_b = upper + two_x * high_b1 - high_b2;
+          const float companion_b = aux + two_x * companion_b1 - companion_b2;
           low_b2 = low_b1;
           low_b1 = low_b;
           high_b2 = high_b1;
@@ -686,6 +799,9 @@ class HarmonicOscillator {
         *companion_out++ = x * companion_b1 - companion_b2;
       }
       }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      frequency_ = pitch;
+#endif
 #endif
     }
 
@@ -695,6 +811,52 @@ class HarmonicOscillator {
   }
 
  private:
+#if FM1_HARMONIC_CLENSHAW && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  struct FrameGroup {
+    float b1[3], b2[3];
+  };
+
+  // A zero mask bit means the caller never supplies that partial.
+  // Keep its recurrence step but omit the coefficient traffic.
+  template<uint32_t mask>
+  static __attribute__((always_inline)) void WalkFrames(
+      float* a, const float* delta, const float* x, FrameGroup* result) {
+#pragma clang fp reassociate(off)
+    float b1[3] = {}, b2[3] = {};
+    float two_x[3];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 3; ++j) two_x[j] = 2.0f * x[j];
+#pragma clang loop unroll(full)
+    for (int i = num_harmonics - 1; i >= 0; --i) {
+      const bool present = i >= 32 || ((mask >> i) & 1u);
+      float value = present ? a[i] : 0.0f;
+      const float step = present ? delta[i] : 0.0f;
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 3; ++j) {
+        value += step;
+        // Both recurrence terms start at zero for the highest partial.
+        const float b = i == num_harmonics - 1 ? value :
+            (two_x[j] * b1[j] - b2[j]) + value;
+        b2[j] = b1[j];
+        b1[j] = b;
+      }
+      // Keep the three recurrence states in the upper register bank.
+      // This leaves low registers for the compiler to pair short loads
+      // and stores with arithmetic. The constraint emits no instruction.
+#if defined(__PI32V2__)
+      __asm__ volatile("" : "+W"(b1[0]), "+W"(b1[1]), "+W"(b1[2]));
+#else
+      __asm__ volatile("" : "+r"(b1[0]), "+r"(b1[1]), "+r"(b1[2]));
+#endif
+      if (present) a[i] = value;
+    }
+    for (int j = 0; j < 3; ++j) {
+      result->b1[j] = b1[j];
+      result->b2[j] = b2[j];
+    }
+  }
+#endif
+
 #if FM1_HARMONIC_TEMPORAL_RAM && defined(FM1_DEVICE)
   __attribute__((always_inline))
 #endif
@@ -957,7 +1119,8 @@ inline __attribute__((always_inline)) bool RenderTripleRamBridge(
     const float* companion_amplitudes,
     float* companion_out,
     size_t size,
-    uint8_t skip = 0) {
+    uint8_t skip = 0,
+    bool same_targets = false) {
   typedef bool (HarmonicOscillator<num_harmonics>::*TripleRenderer)(
       HarmonicOscillator<num_harmonics>&,
       HarmonicOscillator<num_harmonics>&,
@@ -968,12 +1131,14 @@ inline __attribute__((always_inline)) bool RenderTripleRamBridge(
       const float*,
       float*,
       size_t,
-      uint8_t);
+      uint8_t,
+      bool);
   TripleRenderer volatile renderer =
       &HarmonicOscillator<num_harmonics>::template
           RenderTriple<first_harmonic_index>;
   return (oscillator.*renderer)(high, companion, frequency, amplitudes, out,
-      high_amplitudes, companion_amplitudes, companion_out, size, skip);
+      high_amplitudes, companion_amplitudes, companion_out, size, skip,
+      same_targets);
 }
 #endif
 

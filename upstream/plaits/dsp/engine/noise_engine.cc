@@ -38,8 +38,7 @@ using namespace stmlib;
 PLAITS_COLD_INIT_ATTR void NoiseEngine::Init(BufferAllocator* allocator) {
   clocked_noise_[0].Init();
   clocked_noise_[1].Init();
-  lp_hp_filter_.Init();
-  bp_filter_.Init();
+  cached_gain_ = 0.0f;
 
   lp_hp_state_1_ = lp_hp_state_2_ = 0.0f;
   bp_state_1_ = bp_state_2_ = 0.0f;
@@ -109,6 +108,20 @@ void NoiseEngine::Render(
     return r;
   };
 
+  // The low-pass and high-pass gains have opposite sign tests on the
+  // same balance, so at most one contributes. Keep the full expression
+  // outside the target's no-signed-zeros build.
+  auto mix = [](const Step& s, float mode) {
+    const float balance = 1.0f - 2.0f * mode;
+    const float bp_gain = 1.0f - __builtin_fabsf(balance);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    return bp_gain * s.bp + balance * (balance < 0.0f ? s.hp : s.lp);
+#else
+    return std::min(balance, 0.0f) * s.hp + bp_gain * s.bp +
+        std::max(balance, 0.0f) * s.lp;
+#endif
+  };
+
   // A rounded interpolation step can leave a value stationary even if the
   // target is a few ulps away. Once an addition stalls it will keep stalling.
   const float first_f0 = f0_modulation.subsample(1.0f);
@@ -116,15 +129,28 @@ void NoiseEngine::Render(
   const float first_q = q_modulation.subsample(1.0f);
   if (size && first_f0 == previous_f0_ && first_f1 == previous_f1_ &&
       first_q == previous_q_) {
-    const float gain = 1.0f / Sqrt((0.5f + first_q) * 40.0f * first_f0);
-    lp_hp_filter_.set_f_q<FREQUENCY_ACCURATE>(first_f0, first_q);
-    bp_filter_.set_f_q<FREQUENCY_ACCURATE>(first_f1, first_q);
-    const float g0 = lp_hp_filter_.g();
-    const float rg0 = lp_hp_filter_.r() + g0;
-    const float h0 = lp_hp_filter_.h();
-    const float g1 = bp_filter_.g();
-    const float rg1 = bp_filter_.r() + g1;
-    const float h1 = bp_filter_.h();
+    // A held block keeps the previous f0, f1 and q. The first one
+    // computes the coefficients and gain, and a ramp invalidates them.
+    // The gain is positive, so zero marks an empty cache.
+    if (cached_gain_ == 0.0f) {
+      cached_gain_ = 1.0f / Sqrt((0.5f + first_q) * 40.0f * first_f0);
+      const float r = PositiveReciprocal(first_q);
+      cached_g0_ = OnePole::tan<FREQUENCY_ACCURATE>(first_f0);
+      cached_g1_ = OnePole::tan<FREQUENCY_ACCURATE>(first_f1);
+      cached_rg0_ = r + cached_g0_;
+      cached_rg1_ = r + cached_g1_;
+      cached_h0_ = PositiveReciprocal(
+          1.0f + r * cached_g0_ + cached_g0_ * cached_g0_);
+      cached_h1_ = PositiveReciprocal(
+          1.0f + r * cached_g1_ + cached_g1_ * cached_g1_);
+    }
+    const float gain = cached_gain_;
+    const float g0 = cached_g0_;
+    const float rg0 = cached_rg0_;
+    const float h0 = cached_h0_;
+    const float g1 = cached_g1_;
+    const float rg1 = cached_rg1_;
+    const float h1 = cached_h1_;
     // Two passes keep each loop's live values within the register file:
     // pass 1 runs the shared-coefficient filter (output and its band-pass),
     // pass 2 adds the second band-pass. Same per-sample values as one loop.
@@ -132,12 +158,12 @@ void NoiseEngine::Render(
     float* o = out;
     size_t n = size;
     if (mode_increment == 0.0f) {
-      // Mode held: every sample sees the same value, so its three gains are
-      // computed once.
+      // Constant gains let the filter and the mix share products.
       mode_value += mode_increment;
-      const float hp_gain = std::min(-mode_value * 2.0f + 1.0f, 0.0f);
-      const float bp_gain = 1.0f - 2.0f * __builtin_fabsf(mode_value - 0.5f);
-      const float lp_gain = std::max(1.0f - mode_value * 2.0f, 0.0f);
+      const float balance = 1.0f - 2.0f * mode_value;
+      const float hp_gain = std::min(balance, 0.0f);
+      const float bp_gain = 1.0f - __builtin_fabsf(balance);
+      const float lp_gain = std::max(balance, 0.0f);
       while (n--) {
         const Step s = svf_step(*a * gain, g0, rg0, h0, &lp_hp_1, &lp_hp_2);
         *o++ = hp_gain * s.hp + bp_gain * s.bp + lp_gain * s.lp;
@@ -146,42 +172,47 @@ void NoiseEngine::Render(
     } else {
       while (n--) {
         mode_value += mode_increment;
-        const float hp_gain = std::min(-mode_value * 2.0f + 1.0f, 0.0f);
-        const float bp_gain = 1.0f - 2.0f * __builtin_fabsf(mode_value - 0.5f);
-        const float lp_gain = std::max(1.0f - mode_value * 2.0f, 0.0f);
         const Step s = svf_step(*a * gain, g0, rg0, h0, &lp_hp_1, &lp_hp_2);
-        *o++ = hp_gain * s.hp + bp_gain * s.bp + lp_gain * s.lp;
+        *o++ = mix(s, mode_value);
         *a++ = s.bp;
       }
     }
     a = aux;
     const float* in_2 = temp_buffer_;
     n = size;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(2)
+#endif
     while (n--) {
       const Step s = svf_step(*in_2++ * gain, g1, rg1, h1, &bp_1, &bp_2);
       *a = *a + s.bp;
       ++a;
     }
   } else {
+    cached_gain_ = 0.0f;
     const float* in_2 = temp_buffer_;
     while (size--) {
       const float f0 = f0_modulation.Next();
       const float f1 = f1_modulation.Next();
       const float q = q_modulation.Next();
-      const float gain = 1.0f / Sqrt((0.5f + q) * 40.0f * f0);
-      lp_hp_filter_.set_f_q<FREQUENCY_ACCURATE>(f0, q);
-      bp_filter_.set_f_q<FREQUENCY_ACCURATE>(f1, q);
+      const float gain = 1.0f / SqrtInline((0.5f + q) * 40.0f * f0);
+      // Ramping values seldom hit the coefficient cache. Share the
+      // damping term and form both sets of coefficients in registers.
+      const float r = PositiveReciprocal(q);
+      const float g0 = OnePole::tan<FREQUENCY_ACCURATE>(f0);
+      const float g1 = OnePole::tan<FREQUENCY_ACCURATE>(f1);
+      float h0 = PositiveReciprocal(1.0f + r * g0 + g0 * g0);
+      float h1 = PositiveReciprocal(1.0f + r * g1 + g1 * g1);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Preserve the rounded reciprocals before applying the two filters.
+      __asm__("" : "+r"(h0), "+r"(h1));
+#endif
+      const Step s = svf_step(*aux * gain, g0, r + g0, h0,
+                              &lp_hp_1, &lp_hp_2);
       mode_value += mode_increment;
-      const float hp_gain = std::min(-mode_value * 2.0f + 1.0f, 0.0f);
-      const float bp_gain = 1.0f - 2.0f * __builtin_fabsf(mode_value - 0.5f);
-      const float lp_gain = std::max(1.0f - mode_value * 2.0f, 0.0f);
-      const float g0 = lp_hp_filter_.g();
-      const Step s = svf_step(*aux * gain, g0, lp_hp_filter_.r() + g0,
-                              lp_hp_filter_.h(), &lp_hp_1, &lp_hp_2);
-      *out++ = hp_gain * s.hp + bp_gain * s.bp + lp_gain * s.lp;
-      const float g1 = bp_filter_.g();
-      const Step t = svf_step(*in_2++ * gain, g1, bp_filter_.r() + g1,
-                              bp_filter_.h(), &bp_1, &bp_2);
+      *out++ = mix(s, mode_value);
+      const Step t = svf_step(*in_2++ * gain, g1, r + g1, h1,
+                              &bp_1, &bp_2);
       *aux++ = s.bp + t.bp;
     }
   }

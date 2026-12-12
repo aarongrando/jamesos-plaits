@@ -74,9 +74,9 @@ class SyntheticSnareDrum {
   }
   
   inline float DistortedSine(float phase) {
-    float triangle = (phase < 0.5f ? phase : 1.0f - phase) * 4.0f - 1.3f;
+    float triangle = FiniteMin(phase, 1.0f - phase) * 4.0f - 1.3f;
     float denominator = 1.0f + __builtin_fabsf(triangle);
-    if (denominator <= 4.0f) {
+    if (__builtin_expect(denominator <= 4.0f, 1)) {
       // The denominator is positive and bounded here. This IEEE-754 bit seed
       // plus one Newton step gives about 0.255% maximum reciprocal error over
       // [1, 4]. Keep the exact divide for unusual out-of-range phases.
@@ -150,7 +150,7 @@ class SyntheticSnareDrum {
     const float fm_decay = 1.0f - 1.0f / (0.007f * kSampleRate);
     
     snappy = snappy * 1.1f - 0.05f;
-    CONSTRAIN(snappy, 0.0f, 1.0f);
+    snappy = FiniteClamp(snappy, 0.0f, 1.0f);
     
     if (update_cached_coefficients) {
       cached_drum_level_ = stmlib::Sqrt(1.0f - snappy);
@@ -160,8 +160,8 @@ class SyntheticSnareDrum {
     const float drum_level = cached_drum_level_;
     const float snare_level = cached_snare_level_;
     
-    const float snare_f_min = std::min(10.0f * f0, 0.5f);
-    const float snare_f_max = std::min(35.0f * f0, 0.5f);
+    const float snare_f_min = FiniteMin(10.0f * f0, 0.5f);
+    const float snare_f_max = FiniteMin(35.0f * f0, 0.5f);
 
     const bool update_filter_frequency =
         !filter_frequency_cached_ || cached_filter_f0_ != f0;
@@ -189,71 +189,104 @@ class SyntheticSnareDrum {
         accent * decay,
         size);
     float reset_noise_amount = (0.125f - f0) * 8.0f;
-    CONSTRAIN(reset_noise_amount, 0.0f, 1.0f);
+    reset_noise_amount = FiniteClamp(reset_noise_amount, 0.0f, 1.0f);
     reset_noise_amount *= reset_noise_amount;
     reset_noise_amount *= fm_amount;
+    // The reset offset has only three values. Its minimum bounds
+    // both thresholds, including the uncoupled oscillator's wrap.
+    const float reset_step = reset_noise_amount * 0.025f;
+    const float first_reset = 1.0f - 2.0f * reset_step;
 
-    while (size--) {
-      if (sustain) {
-        snare_amplitude_ = sustain_gain.Next();
-        drum_amplitude_ = snare_amplitude_;
-        fm_ = 0.0f;
-      } else {
-        // Compute all D envelopes.
-        // The envelope for the drum has a very long tail.
-        // The envelope for the snare has a "hold" stage which lasts between
-        // 40 and 70 ms
-        drum_amplitude_ *= (drum_amplitude_ > 0.03f || !(size & 1))
-            ? drum_decay
-            : 1.0f;
-        if (hold_counter_) {
-          --hold_counter_;
-        } else {
-          snare_amplitude_ *= snare_decay;
-        }
-        fm_ *= fm_decay;
-      }
-
-      // The 909 circuit has a funny kind of oscillator coupling - the signal
-      // leaving Q40's collector and resetting all oscillators allow some
-      // intermodulation.
-      float reset_noise = 0.0f;
-      reset_noise += phase_[0] > 0.5f ? -1.0f : 1.0f;
-      reset_noise += phase_[1] > 0.5f ? -1.0f : 1.0f;
-      reset_noise *= reset_noise_amount * 0.025f;
-
-      float f = f0 * (1.0f + fm_amount * (4.0f * fm_));
-      phase_[0] += f;
-      phase_[1] += f * 1.47f;
-      if (reset_noise_amount > 0.1f) {
-        if (phase_[0] >= 1.0f + reset_noise) {
-          phase_[0] = 1.0f - phase_[0];
-        }
-        if (phase_[1] >= 1.0f + reset_noise) {
-          phase_[1] = 1.0f - phase_[1];
-        }
-      } else {
-        if (phase_[0] >= 1.0f) {
-          phase_[0] -= 1.0f;
-        }
-        if (phase_[1] >= 1.0f) {
-          phase_[1] -= 1.0f;
-        }
-      }
-      
-      float drum = -0.1f;
-      drum += DistortedSine(phase_[0]) * 0.60f;
-      drum += DistortedSine(phase_[1]) * 0.25f;
-      drum *= drum_amplitude_ * drum_level;
-      drum = drum_lp_.Process<stmlib::FILTER_MODE_LOW_PASS>(drum);
-      
-      float noise = KitRandomFloat<local_random>(local_random_state);
+    // The noise filters are independent of the oscillators. Filter into
+    // the output buffer first so their state stays out of the drum loop.
+    // The oscillator consumes no random draws.
+    uint32_t rng = local_random ? *local_random_state : 0;
+    for (size_t i = 0; i < size; ++i) {
+      float noise = KitRandomFloat<local_random>(&rng);
       float snare = snare_lp_.Process<stmlib::FILTER_MODE_LOW_PASS>(noise);
       snare = snare_hp_.Process<stmlib::FILTER_MODE_HIGH_PASS>(snare);
-      snare = (snare + 0.1f) * (snare_amplitude_ + fm_) * snare_level;
-      
-      *out++ = snare + drum;  // It's a snare, it's a drum, it's a snare drum.
+      out[i] = snare;
     }
+    float phase_a = phase_[0];
+    float phase_b = phase_[1];
+    float drum_amplitude = drum_amplitude_;
+    float snare_amplitude = snare_amplitude_;
+    float fm_state = fm_;
+    int hold_counter = hold_counter_;
+    const auto run = [&](bool held) __attribute__((always_inline)) {
+      while (size--) {
+        if (sustain) {
+          snare_amplitude = sustain_gain.Next();
+          drum_amplitude = snare_amplitude;
+          fm_state = 0.0f;
+        } else {
+          // Compute all D envelopes.
+          // The envelope for the drum has a very long tail.
+          // The envelope for the snare has a "hold" stage which lasts between
+          // 40 and 70 ms
+          drum_amplitude *= (drum_amplitude > 0.03f || !(size & 1))
+              ? drum_decay
+              : 1.0f;
+          if (!held) {
+            if (hold_counter) {
+              --hold_counter;
+            } else {
+              snare_amplitude *= snare_decay;
+            }
+          }
+          fm_state *= fm_decay;
+        }
+
+        // The 909 circuit has a funny kind of oscillator coupling - the signal
+        // leaving Q40's collector and resetting all oscillators allow some
+        // intermodulation.
+        const float previous_a = phase_a;
+        const float previous_b = phase_b;
+        float f = f0 * (1.0f + fm_amount * (4.0f * fm_state));
+        phase_a += f;
+        phase_b += f * 1.47f;
+        if (__builtin_expect(
+                phase_a >= first_reset || phase_b >= first_reset, 0)) {
+          if (reset_noise_amount > 0.1f) {
+            float reset_noise = 0.0f;
+            reset_noise += previous_a > 0.5f ? -1.0f : 1.0f;
+            reset_noise += previous_b > 0.5f ? -1.0f : 1.0f;
+            reset_noise *= reset_step;
+            if (phase_a >= 1.0f + reset_noise) phase_a = 1.0f - phase_a;
+            if (phase_b >= 1.0f + reset_noise) phase_b = 1.0f - phase_b;
+          } else {
+            if (phase_a >= 1.0f) phase_a -= 1.0f;
+            if (phase_b >= 1.0f) phase_b -= 1.0f;
+          }
+        }
+
+        float drum = -0.1f;
+        drum += DistortedSine(phase_a) * 0.60f;
+        drum += DistortedSine(phase_b) * 0.25f;
+        drum *= drum_amplitude * drum_level;
+        drum = drum_lp_.Process<stmlib::FILTER_MODE_LOW_PASS>(drum);
+
+        float snare = *out;
+        snare = (snare + 0.1f) * (snare_amplitude + fm_state) * snare_level;
+
+        *out++ = snare + drum;  // It's a snare, it's a drum, it's a snare drum.
+      }
+    };
+    // A full block inside the hold stage has constant snare amplitude.
+    // Leave the drum and FM envelopes running for every sample.
+    if (!sustain && hold_counter >= static_cast<int>(size)) {
+      hold_counter -= static_cast<int>(size);
+      run(true);
+    } else {
+      run(false);
+    }
+    hold_counter_ = hold_counter;
+    fm_ = fm_state;
+    snare_amplitude_ = snare_amplitude;
+    drum_amplitude_ = drum_amplitude;
+    phase_[1] = phase_b;
+    phase_[0] = phase_a;
+    if (local_random) *local_random_state = rng;
   }
 
  private:

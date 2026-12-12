@@ -33,6 +33,7 @@
 #include "stmlib/dsp/filter.h"
 #include "stmlib/utils/random.h"
 #include "plaits_config.h"
+#include "plaits/dsp/dsp.h"
 
 
 #ifndef FM1_PARTICLE_FAST_RANDOM_GATE
@@ -146,10 +147,69 @@ class Particle {
 
   inline void Init() {
     pre_gain_ = 0.0f;
-    filter_.Init();
+    r_plus_g_ = two_g_ = h_ = 0.0f;
     state_1_ = state_2_ = 0.0f;
   }
   
+#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD && \
+    defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#define FM1_PARTICLE_HAS_TAIL_BLOCK 1
+  // Scan consecutive impulse-free voices together. The first event
+  // leaves the stream at the start of that voice for the regular path.
+  template<int num_particles>
+  __attribute__((noinline)) static int RenderTails(
+      Particle* particles, int i, uint32_t threshold,
+      float* __restrict out, uint32_t* __restrict local_random_state) {
+    uint32_t rng = *local_random_state;
+    while (i < num_particles &&
+           particles[i].TryRenderTailBlock(threshold, out, &rng)) {
+      ++i;
+    }
+    *local_random_state = rng;
+    return i;
+  }
+
+  // Probe one ordinary block before touching the filter or the shared RNG.
+  // On the first impulse, Render must replay from the original word because
+  // randomizing the cutoff consumes another draw. Keep this loop separate
+  // from the engine so both integrators fit in registers.
+  __attribute__((always_inline)) bool TryRenderTailBlock(
+      uint32_t threshold, float* __restrict out,
+      uint32_t* __restrict local_random_state) {
+    // One branch for three consecutive draws. A failure discards all
+    // speculative draws so the impulse path sees the original stream.
+    const size_t group = 3;
+    static_assert(kBlockSize % group == 0, "incomplete particle gate group");
+    uint32_t rng = *local_random_state;
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < kBlockSize; i += group) {
+      uint32_t lowest = ParticleRandomWord(&rng);
+#pragma clang loop unroll(full)
+      for (size_t j = 1; j < group; ++j) {
+        lowest = std::min(lowest, ParticleRandomWord(&rng));
+      }
+      if (lowest <= threshold) return false;
+    }
+    // Render also draws once after the final sample.
+    *local_random_state = ParticleRandomWord(&rng);
+    if (pre_gain_ == 0.0f) return true;
+    const float r_plus_g = r_plus_g_;
+    const float two_g = two_g_;
+    const float gain = tail_gain_;
+    const float half_gain = half_tail_gain_;
+    float state_1 = state_1_;
+    float state_2 = state_2_;
+#pragma clang loop unroll_count(12)
+    for (size_t i = 0; i < kBlockSize; ++i) {
+      const float bp = TailSample(
+          r_plus_g, two_g, gain, half_gain, &state_1, &state_2);
+      out[i] += bp;
+    }
+    StoreState(state_1, state_2);
+    return true;
+  }
+#endif
+
   inline void Render(
 #if FM1_PARTICLE_FAST_RANDOM_GATE && 1
       const ParticleRandomGate& random_gate,
@@ -187,8 +247,8 @@ class Particle {
     // its TPT integrator states. Cache the equivalent grouped coefficients for
     // this render block and refresh them only when the randomized cutoff is
     // installed.
-    float bp_r_plus_g = filter_.r() + filter_.g();
-    float bp_two_g = 2.0f * filter_.g();
+    float bp_r_plus_g = r_plus_g_;
+    float bp_two_g = two_g_;
     // Block-local copies: the filter integrators, pre-gain, filter divisor and
     // random state stay in registers for the sample loop. Writing them
     // through members would be reloaded and stored every sample because the
@@ -196,7 +256,7 @@ class Particle {
     float state_1 = state_1_;
     float state_2 = state_2_;
     float pre_gain = pre_gain_;
-    float filter_h = filter_.h();
+    float filter_h = h_;
     uint32_t rng = *local_random_state;
     while (size) {
 #if 1 && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
@@ -205,28 +265,22 @@ class Particle {
       // frame must draw the next word.
       if (!force_first_event && !density_always_triggers &&
           random_word > density_threshold) {
-        *local_random_state = rng;
-        state_1_ = state_1;
-        state_2_ = state_2;
         const size_t frames = size;
         if (pre_gain != 0.0f) {
-          size = RenderTailUntilEvent(out, size, bp_r_plus_g, bp_two_g,
-                                      random_gate, local_random_state,
-                                      &random_word);
+          state_1_ = state_1;
+          state_2_ = state_2;
+          size = RenderTailUntilEvent(out, size, random_gate, &rng);
+          random_word = rng | density_gate_disable;
+          state_1 = state_1_;
+          state_2 = state_2_;
         } else {
-          rng = *local_random_state;
-          while (size && random_word > density_threshold) {
+          do {
             random_word = ParticleRandomWord(&rng) | density_gate_disable;
-            --size;
-          }
-          *local_random_state = rng;
+          } while (--size && random_word > density_threshold);
         }
         const size_t quiet = frames - size;
         out += quiet;
         aux += quiet;
-        rng = *local_random_state;
-        state_1 = state_1_;
-        state_2 = state_2_;
         if (!size) {
           break;
         }
@@ -255,10 +309,22 @@ class Particle {
           }
           pre_gain = ParticleInverseSqrtGain(
               q * f * *density_sqrt_cache);
-          filter_.set_f_q<stmlib::FREQUENCY_DIRTY>(f, q);
-          bp_r_plus_g = filter_.r() + filter_.g();
-          bp_two_g = 2.0f * filter_.g();
-          filter_h = filter_.h();
+          // Cutoff is randomized only at the first impulse of a block.
+          // Carry just the derived coefficients between events.
+          stmlib::Svf filter;
+          filter.set_f_q_uncached<stmlib::FREQUENCY_DIRTY>(f, q);
+          r_plus_g_ = filter.r() + filter.g();
+          two_g_ = 2.0f * filter.g();
+          h_ = filter.h();
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+          // Match the R3 zero-input path's two rounded products.
+          // An inactive voice skips both gains until its first impulse.
+          tail_gain_ = -two_g_ * h_;
+          half_tail_gain_ = 0.5f * tail_gain_;
+#endif
+          bp_r_plus_g = r_plus_g_;
+          bp_two_g = two_g_;
+          filter_h = h_;
           // Keep the cutoff constant for this whole block.
           can_radomize_frequency = false;
         }
@@ -281,15 +347,7 @@ class Particle {
     }
     *local_random_state = rng;
     pre_gain_ = pre_gain;
-    if (__builtin_fabsf(state_1) < 1.0e-20f) state_1 = 0.0f;
-    if (__builtin_fabsf(state_2) < 1.0e-20f) state_2 = 0.0f;
-    state_1_ = state_1;
-    state_2_ = state_2;
-    if (pre_gain_ != 0.0f && __builtin_fabsf(state_1_) < 1.0e-20f &&
-        __builtin_fabsf(state_2_) < 1.0e-20f) {
-      state_1_ = state_2_ = 0.0f;
-      pre_gain_ = 0.0f;
-    }
+    StoreState(state_1, state_2);
   }
  
 #if FM1_PARTICLE_FAST_RANDOM_GATE && 1 && \
@@ -331,32 +389,76 @@ class Particle {
 #endif
 
  private:
+  inline void StoreState(float state_1, float state_2) {
+    const bool tiny_1 = __builtin_fabsf(state_1) < 1.0e-20f;
+    const bool tiny_2 = __builtin_fabsf(state_2) < 1.0e-20f;
+    if (__builtin_expect(tiny_1 || tiny_2, 0)) {
+      if (tiny_1) state_1 = 0.0f;
+      if (tiny_2) state_2 = 0.0f;
+      if (tiny_1 && tiny_2) pre_gain_ = 0.0f;
+    }
+    state_1_ = state_1;
+    state_2_ = state_2;
+  }
+
 #if FM1_PARTICLE_FAST_RANDOM_GATE && 1 && \
     1 && 1 && \
     1 && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+  // The impulse-free SVF uses the same two rounded products in a complete
+  // tail block and in the quiet intervals between individual impulses.
+  static inline float TailSample(
+      float r_plus_g, float two_g, float gain, float half_gain,
+      float* state_1, float* state_2) {
+    const float t = *state_2 + *state_1 * r_plus_g;
+    const float bp = *state_1 + t * half_gain;
+    *state_1 += t * gain;
+    *state_2 += bp * two_g;
+    return bp;
+  }
+#endif
+
   // The independent mix buffer lets both integrators stay in registers.
-  __attribute__((noinline)) size_t RenderTailUntilEvent(
-      float* __restrict out, size_t size, float r_plus_g, float two_g,
-      const ParticleRandomGate& gate, uint32_t* rng, uint32_t* next_word) {
-    // A runtime zero retains the same subtract/multiply contraction choices
-    // as the impulse path under the firmware's relaxed floating-point flags.
-    static const volatile float silence = 0.0f;
-    const float zero_input = silence;
-    uint32_t word = *next_word;
-    uint32_t state = *rng;
+  // Each word is the current RNG state with gate.disable applied. Inline
+  // short runs on R3 so the impulse path can share the same state.
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+  __attribute__((always_inline))
+#else
+  __attribute__((noinline))
+#endif
+  size_t RenderTailUntilEvent(
+      float* __restrict out, size_t size,
+      const ParticleRandomGate& gate, uint32_t* rng) {
+    const float r_plus_g = r_plus_g_;
+    const float two_g = two_g_;
     float state_1 = state_1_;
     float state_2 = state_2_;
-    const float filter_h = filter_.h();
-    while (size && word > gate.threshold) {
+    uint32_t state = *rng;
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+    const float gain = tail_gain_;
+    const float half_gain = half_tail_gain_;
+#pragma clang loop unroll(disable)
+#else
+    // Retain the same contraction choices as the impulse path.
+    static const volatile float silence = 0.0f;
+    const float zero_input = silence;
+    const float filter_h = h_;
+#endif
+    while (size && (state | gate.disable) > gate.threshold) {
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+      const float bp = TailSample(
+          r_plus_g, two_g, gain, half_gain, &state_1, &state_2);
+      *out++ += bp;
+#else
       *out++ += BandPassReduced(zero_input, r_plus_g, two_g, filter_h,
                                 &state_1, &state_2);
-      word = ParticleRandomWord(&state) | gate.disable;
+#endif
+      ParticleRandomWord(&state);
       --size;
     }
     *rng = state;
     state_1_ = state_1;
     state_2_ = state_2;
-    *next_word = word;
     return size;
   }
 #endif
@@ -376,8 +478,13 @@ class Particle {
   }
 
   float pre_gain_;
-  // Coefficients only; the integrator states are state_1_ and state_2_.
-  stmlib::Svf filter_;
+  float r_plus_g_;
+  float two_g_;
+  float h_;
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+  float tail_gain_;
+  float half_tail_gain_;
+#endif
   float state_1_;
   float state_2_;
   

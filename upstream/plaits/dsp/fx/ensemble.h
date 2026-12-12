@@ -47,74 +47,167 @@ class Ensemble {
   ~Ensemble() { }
   
   void Init(E::T* buffer) {
-    engine_.Init(buffer);
+    buffer_ = buffer;
+    pos_ = 0;
     phase_1_ = 0;
     phase_2_ = 0;
   }
   
   void Reset() {
-    engine_.Clear();
+    std::fill(buffer_, buffer_ + 1024, 0.0f);
+    pos_ = 0;
   }
   
-  void Process(float* left, float* right, size_t size) {
-    typedef E::Reserve<511, E::Reserve<511> > Memory;
-    E::DelayLine<Memory, 0> line_l;
-    E::DelayLine<Memory, 1> line_r;
-    E::Context c;
-    
-    const float dry_amount = 1.0f - amount_ * 0.5f;
-    const float a = depth_ * 160.0f;
-    const float b = depth_ * 16.0f;
-    while (size) {
-      phase_1_ += kSlowStep;
-      phase_2_ += kFastStep;
-      // Keep fast lookups first to preserve the stock relaxed-FP offset grouping.
-      float fast_0 = SineRaw(phase_2_);
-      float fast_120 = SineRaw(phase_2_ + kOneThird);
-      float fast_240 = SineRaw(phase_2_ + kTwoThirds);
-      float slow_0 = SineRaw(phase_1_);
-      float slow_120 = SineRaw(phase_1_ + kOneThird);
-      float slow_240 = SineRaw(phase_1_ + kTwoThirds);
-      
-      float mod_1 = slow_0 * a + fast_0 * b;
-      float mod_2 = slow_120 * a + fast_120 * b;
-      float mod_3 = slow_240 * a + fast_240 * b;
-    
-      // SineRaw reads a single table cell. Hold the three offsets for exactly
-      // as long as all six lookups select their current cells.
-      const size_t run = std::min(size, static_cast<size_t>(1 + std::min(
-          FramesBeforeCellChange<kSlowStep>(phase_1_),
-          FramesBeforeCellChange<kFastStep>(phase_2_))));
-      size -= run;
-      phase_1_ += (run - 1) * kSlowStep;
-      phase_2_ += (run - 1) * kFastStep;
-      for (size_t i = 0; i < run; ++i) {
-        engine_.Start(&c);
-        float wet = 0.0f;
+  __attribute__((always_inline)) inline void Process(
+      float* left, float* right, size_t size, bool with_aux = true) {
+    // Write up to a block at once. The delay never reaches back more
+    // than 369 frames, so a 480-frame ring leaves room for the whole
+    // block without overwriting any sample needed by a pending tap.
+    while (size > 32) {
+      ProcessBlock(left, right, 32, with_aux);
+      left += 32;
+      right += 32;
+      size -= 32;
+    }
+    if (size) ProcessBlock(left, right, size, with_aux);
+  }
 
-        // Sum L & R channel to send to chorus line.
-        c.Read(*left, 1.0f);
-        c.Write(line_l, 0.0f);
-        c.Read(*right, 1.0f);
-        c.Write(line_r, 0.0f);
-
-        c.Interpolate(line_l, mod_1 + 192, 0.33f);
-        c.Interpolate(line_l, mod_2 + 192, 0.33f);
-        c.Interpolate(line_r, mod_3 + 192, 0.33f);
-        c.Write(wet, 0.0f);
-        *left = wet * amount_ + *left * dry_amount;
-
-        c.Interpolate(line_r, mod_1 + 192, 0.33f);
-        c.Interpolate(line_r, mod_2 + 192, 0.33f);
-        c.Interpolate(line_l, mod_3 + 192, 0.33f);
-        c.Write(wet, 0.0f);
-        *right = wet * amount_ + *right * dry_amount;
-        left++;
-        right++;
+ private:
+  void ProcessBlock(float* __restrict left, float* __restrict right,
+                    size_t size, bool with_aux) {
+    // Interleave the two 480-frame delays. Both channels now share each
+    // tap address, with the third tap reading the opposite channel. Depth
+    // stays in [0, 1], so delays span 16..368 frames plus one for the blend.
+    float* __restrict buffer = buffer_;
+    uint32_t pos = pos_;
+    const float amount = amount_;
+    const float dry_amount = 1.0f - amount * 0.5f;
+    const float slow_depth = depth_ * 160.0f;
+    const float fast_depth = depth_ * 16.0f;
+    // Mirror the first 32 frames in the tail of the allocated buffer. Each
+    // modulation run can then read all three taps as contiguous stereo pairs.
+    constexpr uint32_t period = 480;
+    float* dest = buffer + 2 * pos;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll_count(4)
+#endif
+    for (size_t i = 0; i < size; ++i) {
+      *dest++ = left[i];
+      *dest++ = right[i];
+    }
+    if (__builtin_expect(pos < 32, 0)) {
+      for (size_t i = pos; i < std::min<size_t>(pos + size, 32); ++i) {
+        buffer[2 * (period + i)] = buffer[2 * i];
+        buffer[2 * (period + i) + 1] = buffer[2 * i + 1];
+      }
+    } else if (__builtin_expect(pos + size > period, 0)) {
+      for (size_t i = 0; i < pos + size - period; ++i) {
+        buffer[2 * i] = buffer[2 * (period + i)];
+        buffer[2 * i + 1] = buffer[2 * (period + i) + 1];
       }
     }
+    // With a dry mix the taps have no effect. Keep both delay
+    // channels and advance the two unsigned LFO phases for re-entry.
+    if (__builtin_expect(amount == 0.0f, 0)) {
+      phase_1_ += size * kSlowStep;
+      phase_2_ += size * kFastStep;
+      pos += size;
+      pos_ = pos >= period ? pos - period : pos;
+      return;
+    }
+    while (size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#endif
+      // A slow LFO cell spans several fast cell changes. Read its
+      // three taps once, then split this interval at the fast edges.
+      phase_1_ += kSlowStep;
+      size_t slow_run = std::min(size, static_cast<size_t>(
+          1 + FramesBeforeCellChange<kSlowStep>(phase_1_)));
+      size -= slow_run;
+      const float slow_0 = SineRaw(phase_1_);
+      const float slow_120 = SineRaw(phase_1_ + kOneThird);
+      const float slow_240 = SineRaw(phase_1_ + kTwoThirds);
+      phase_1_ += (slow_run - 1) * kSlowStep;
+      while (slow_run) {
+        phase_2_ += kFastStep;
+        const float fast_0 = SineRaw(phase_2_);
+        const float fast_120 = SineRaw(phase_2_ + kOneThird);
+        const float fast_240 = SineRaw(phase_2_ + kTwoThirds);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // Preserve pi32v2's relaxed-FP grouping of the tap offsets and sums.
+        const float mod_1 = (192.0f + fast_0 * fast_depth) + slow_0 * slow_depth;
+        const float mod_2 = (192.0f + fast_120 * fast_depth) + slow_120 * slow_depth;
+        const float mod_3 = (192.0f + fast_240 * fast_depth) + slow_240 * slow_depth;
+#else
+        const float mod_1 = slow_0 * slow_depth + fast_0 * fast_depth + 192.0f;
+        const float mod_2 = slow_120 * slow_depth + fast_120 * fast_depth + 192.0f;
+        const float mod_3 = slow_240 * slow_depth + fast_240 * fast_depth + 192.0f;
+#endif
+
+        // SineRaw reads a single table cell. Hold the three offsets for exactly
+        // as long as all six lookups select their current cells.
+        const size_t run = std::min(slow_run, static_cast<size_t>(
+            1 + FramesBeforeCellChange<kFastStep>(phase_2_)));
+        slow_run -= run;
+        phase_2_ += (run - 1) * kFastStep;
+        MAKE_INTEGRAL_FRACTIONAL(mod_1);
+        MAKE_INTEGRAL_FRACTIONAL(mod_2);
+        MAKE_INTEGRAL_FRACTIONAL(mod_3);
+        const auto tap = [=](int delay) {
+          // Start at the older of the two samples used in interpolation.
+          int base = int(pos) - 1 - delay;
+          if (base < 0) base += period;
+          return buffer + 2 * base;
+        };
+        const float* t1 = tap(mod_1_integral);
+        const float* t2 = tap(mod_2_integral);
+        const float* t3 = tap(mod_3_integral);
+        pos += run;
+        if (pos >= period) pos -= period;
+        // Both channels are already in the delay. The wet mix has
+        // no feedback, so only compute the requested outputs.
+        auto mix = [&](bool stereo) __attribute__((always_inline)) {
+          for (size_t i = 0; i < run; ++i) {
+            const float* b1 = t1;
+            const float* b2 = t2;
+            const float* b3 = t3;
+            const float* a1 = t1 += 2;
+            const float* a2 = t2 += 2;
+            const float* a3 = t3 += 2;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(full)
+#endif
+            for (int ch = 0; ch < (stereo ? 2 : 1); ++ch) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+              const float wet = (a1[ch] + a2[ch] +
+                  (b1[ch] - a1[ch]) * mod_1_fractional + a3[1 - ch] +
+                  (b2[ch] - a2[ch]) * mod_2_fractional +
+                  (b3[1 - ch] - a3[1 - ch]) * mod_3_fractional) * 0.33f;
+#else
+              const float wet =
+                  (a1[ch] + (b1[ch] - a1[ch]) * mod_1_fractional) * 0.33f +
+                  (a2[ch] + (b2[ch] - a2[ch]) * mod_2_fractional) * 0.33f +
+                  (a3[1 - ch] + (b3[1 - ch] - a3[1 - ch]) * mod_3_fractional) * 0.33f;
+#endif
+              float& dest = ch ? *right : *left;
+              dest = wet * amount + dest * dry_amount;
+            }
+            ++left;
+            ++right;
+          }
+        };
+        if (__builtin_expect(with_aux, 1)) {
+          mix(true);
+        } else {
+          mix(false);
+        }
+      }
+    }
+    pos_ = pos;
   }
-  
+
+ public:
   inline void set_amount(float amount) {
     amount_ = amount;
   }
@@ -137,12 +230,21 @@ class Ensemble {
     const uint32_t second = cell - (kTwoThirds & mask);
     static_assert(first < second, "ensemble phase offsets must be in cell order");
     const uint32_t fraction = phase & mask;
-    const uint32_t end = fraction < first ? first
-        : (fraction < second ? second : cell);
-    return (end - 1 - fraction) / step;
+    static_assert(kFastStep >= first && kFastStep >= second - first,
+                  "one fast LFO frame crosses either short interval");
+    if (step == kFastStep && fraction < second) return 0;
+    const uint32_t end = step == kFastStep ? cell :
+        (fraction < first ? first : (fraction < second ? second : cell));
+    // A slightly short run repeats one lookup. A long run would cross a
+    // cell boundary and change the sound. Round the reciprocal down.
+    constexpr int shift = step == kSlowStep ? 25 : 28;
+    constexpr uint32_t inverse = (1u << shift) / step;
+    static_assert(inverse <= UINT32_MAX / mask, "phase product fits");
+    return ((end - 1 - fraction) * inverse) >> shift;
   }
 
-  E engine_;
+  float* buffer_;
+  uint32_t pos_;
   
   float amount_;
   float depth_;

@@ -29,6 +29,7 @@
 #ifndef PLAITS_DSP_NOISE_CLOCKED_NOISE_H_
 #define PLAITS_DSP_NOISE_CLOCKED_NOISE_H_
 
+#include "plaits/dsp/dsp.h"
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
@@ -49,8 +50,9 @@ class ClockedNoise {
   }
 
   void Render(bool sync, float frequency, float* out, size_t size) {
-    CONSTRAIN(frequency, 0.0f, 1.0f);
+    frequency = FiniteClamp(frequency, 0.0f, 1.0f);
     
+    const float previous = frequency_;
     stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
 
     float next_sample = next_sample_;
@@ -65,30 +67,70 @@ class ClockedNoise {
       phase = 1.0f;
     }
 
-    while (size--) {
-      float this_sample = next_sample;
-      next_sample = 0.0f;
-
-      const float frequency = fm.Next();
-      random_state = random_state * 1664525L + 1013904223L;
-      const float raw_sample =
-          static_cast<float>(random_state) / 4294967296.0f * 2.0f - 1.0f;
-      float raw_amount = 4.0f * (frequency - 0.25f);
-      CONSTRAIN(raw_amount, 0.0f, 1.0f);
-      
-      phase += frequency;
-      
-      if (phase >= 1.0f) {
-        phase -= 1.0f;
-        float t = phase / frequency;
-        float new_sample = raw_sample;
-        float discontinuity = new_sample - sample;
-        this_sample += discontinuity * stmlib::ThisBlepSample(t);
-        next_sample += discontinuity * stmlib::NextBlepSample(t);
-        sample = new_sample;
+    // Below 1/4 of the sample rate the raw input is absent. Keep
+    // the random stream advancing, converting only on a clock edge.
+    // Leave margin for rounding over the 24 interpolation steps.
+    if (__builtin_expect(
+            size == 12 &&
+            phase + 12.0f * (frequency > previous ? frequency : previous) <
+                0.9999f, 1)) {
+      // No clock edge and no raw component. The margin covers rounding of
+      // twelve frequency and phase updates. Keep the additions in order.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#pragma clang loop unroll(full)
+#endif
+      for (size_t i = 0; i < 12; ++i) {
+        phase += fm.Next();
+        *out++ = next_sample;
+        next_sample = sample;
+        random_state = random_state * 1664525u + 1013904223u;
       }
-      next_sample += sample;
-      *out++ = this_sample + raw_amount * (raw_sample - this_sample);
+    } else if (size <= 24 && previous < 0.24999f && frequency < 0.24999f) {
+      while (size--) {
+        const float f = fm.Next();
+        random_state = random_state * 1664525u + 1013904223u;
+        phase += f;
+        float this_sample = next_sample;
+        next_sample = sample;
+        if (phase >= 1.0f) {
+          phase -= 1.0f;
+          const float t = phase / f;
+          const float raw = static_cast<float>(random_state) /
+              4294967296.0f * 2.0f - 1.0f;
+          const float discontinuity = raw - sample;
+          sample = raw;
+          this_sample += discontinuity * stmlib::ThisBlepSample(t);
+          next_sample = sample + discontinuity * stmlib::NextBlepSample(t);
+        }
+        *out++ = this_sample;
+      }
+    } else {
+      while (size--) {
+        float this_sample = next_sample;
+        next_sample = 0.0f;
+
+        const float frequency = fm.Next();
+        random_state = random_state * 1664525L + 1013904223L;
+        const float raw_sample =
+            static_cast<float>(random_state) / 4294967296.0f * 2.0f - 1.0f;
+        float raw_amount = 4.0f * (frequency - 0.25f);
+        raw_amount = FiniteClamp(raw_amount, 0.0f, 1.0f);
+
+        phase += frequency;
+
+        if (phase >= 1.0f) {
+          phase -= 1.0f;
+          float t = phase / frequency;
+          float new_sample = raw_sample;
+          float discontinuity = new_sample - sample;
+          this_sample += discontinuity * stmlib::ThisBlepSample(t);
+          next_sample += discontinuity * stmlib::NextBlepSample(t);
+          sample = new_sample;
+        }
+        next_sample += sample;
+        *out++ = this_sample + raw_amount * (raw_sample - this_sample);
+      }
     }
     next_sample_ = next_sample;
     sample_ = sample;

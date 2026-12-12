@@ -140,7 +140,9 @@ class SyntheticBassDrumAttackNoise {
 
 class SyntheticBassDrum {
  public:
-  SyntheticBassDrum() { }
+  // The model storage is shared with other engines. Clear the transient
+  // at construction, preserving the existing tail across an AUX resume.
+  SyntheticBassDrum() : transient_env_(0.0f), transient_env_lp_(0.0f) { }
   ~SyntheticBassDrum() { }
 
   PLAITS_COLD_INIT_ATTR void Init() {
@@ -157,7 +159,6 @@ class SyntheticBassDrum {
     sustain_gain_ = 0.0f;
     rate2_previous_output_ = 0.0f;
     coefficient_cache_valid_ = false;
-    derived_render_cache_valid_ = false;
     
     click_.Init();
     noise_.Init();
@@ -170,7 +171,7 @@ class SyntheticBassDrum {
     phase += phase_noise * dirtiness;
     MAKE_INTEGRAL_FRACTIONAL(phase);
     phase = phase_fractional;
-    float triangle = (phase < 0.5f ? phase : 1.0f - phase) * 4.0f - 1.0f;
+    float triangle = FiniteMin(phase, 1.0f - phase) * 4.0f - 1.0f;
     float sine = 2.0f * triangle / (1.0f + __builtin_fabsf(triangle));
     float clean_sine = Sine(phase + 0.75f);
     return sine + (1.0f - dirtiness) * (clean_sine - sine);
@@ -258,86 +259,19 @@ class SyntheticBassDrum {
     const size_t updates = rate2 ? (size >> 1) : size;
     if (!updates) return;
 
-    const float input_decay = decay;
-    const float input_fm_envelope_decay = fm_envelope_decay;
-    const float input_dirtiness = dirtiness;
-    const bool refresh_render_coefficients = !derived_render_cache_valid_ ||
-        cached_render_rate2_ != rate2 || cached_render_f0_ != f0 ||
-        cached_render_tone_ != tone || cached_render_decay_ != input_decay ||
-        cached_render_dirtiness_ != input_dirtiness ||
-        cached_render_fm_amount_ != fm_envelope_amount ||
-        cached_render_fm_decay_ != input_fm_envelope_decay;
-    float fm_decay;
-    float fm_decay_rate2;
-    float body_env_decay;
-    float body_env_decay_rate2;
-    float transient_env_decay;
-    float transient_env_decay_rate2;
-    float tone_f;
-    float tone_f_rate2;
-    float transient_level;
-    if (refresh_render_coefficients) {
-      decay *= decay;
-      fm_envelope_decay *= fm_envelope_decay;
-      fm_decay = 1.0f - 1.0f /
-          (0.008f * (1.0f + fm_envelope_decay * 4.0f) * kSampleRate);
-      fm_decay_rate2 = fm_decay * fm_decay;
-      dirtiness *= std::max(1.0f - 8.0f * f0, 0.0f);
-
-      if (!coefficient_cache_valid_ || cached_body_decay_ != decay ||
-          cached_tone_ != tone) {
-        cached_body_decay_ = decay;
-        cached_body_decay_ratio_ = stmlib::SemitonesToRatio(-decay * 60.0f);
-        cached_tone_ = tone;
-        cached_tone_ratio_ = stmlib::SemitonesToRatio(tone * 108.0f);
-        coefficient_cache_valid_ = true;
-      }
-      const float body_decay_ratio = cached_body_decay_ratio_;
-      const float tone_ratio = cached_tone_ratio_;
-      body_env_decay = 1.0f -
-          1.0f / (0.02f * kSampleRate) * body_decay_ratio;
-      body_env_decay_rate2 = body_env_decay * body_env_decay;
-      transient_env_decay = 1.0f - 1.0f / (0.005f * kSampleRate);
-      transient_env_decay_rate2 =
-          transient_env_decay * transient_env_decay;
-      tone_f = std::min(4.0f * f0 * tone_ratio, 1.0f);
-      tone_f_rate2 = 1.0f - (1.0f - tone_f) * (1.0f - tone_f);
-      transient_level = tone;
-
-      cached_render_rate2_ = rate2;
-      cached_render_f0_ = f0;
-      cached_render_tone_ = tone;
-      cached_render_decay_ = input_decay;
-      cached_render_dirtiness_ = input_dirtiness;
-      cached_render_fm_amount_ = fm_envelope_amount;
-      cached_render_fm_decay_ = input_fm_envelope_decay;
-      cached_render_decay_squared_ = decay;
-      cached_render_fm_decay_squared_ = fm_envelope_decay;
-      cached_render_dirtiness_scaled_ = dirtiness;
-      cached_render_fm_decay_coeff_ = fm_decay;
-      cached_render_fm_decay_rate2_ = fm_decay_rate2;
-      cached_render_body_decay_coeff_ = body_env_decay;
-      cached_render_body_decay_rate2_ = body_env_decay_rate2;
-      cached_render_transient_decay_coeff_ = transient_env_decay;
-      cached_render_transient_decay_rate2_ = transient_env_decay_rate2;
-      cached_render_tone_f_ = tone_f;
-      cached_render_tone_f_rate2_ = tone_f_rate2;
-      cached_render_transient_level_ = transient_level;
-      derived_render_cache_valid_ = true;
-    } else {
-      decay = cached_render_decay_squared_;
-      fm_envelope_decay = cached_render_fm_decay_squared_;
-      dirtiness = cached_render_dirtiness_scaled_;
-      fm_decay = cached_render_fm_decay_coeff_;
-      fm_decay_rate2 = cached_render_fm_decay_rate2_;
-      body_env_decay = cached_render_body_decay_coeff_;
-      body_env_decay_rate2 = cached_render_body_decay_rate2_;
-      transient_env_decay = cached_render_transient_decay_coeff_;
-      transient_env_decay_rate2 = cached_render_transient_decay_rate2_;
-      tone_f = cached_render_tone_f_;
-      tone_f_rate2 = cached_render_tone_f_rate2_;
-      transient_level = cached_render_transient_level_;
-    }
+    PrepareCoefficients(tone, decay, fm_envelope_decay);
+    const float fm_decay = cached_fm_coefficient_;
+    const float fm_decay_rate2 = fm_decay * fm_decay;
+    const float body_env_decay = cached_body_coefficient_;
+    const float body_env_decay_rate2 = body_env_decay * body_env_decay;
+    const float transient_env_decay = 1.0f - 1.0f / (0.005f * kSampleRate);
+    const float transient_env_decay_rate2 =
+        transient_env_decay * transient_env_decay;
+    const float tone_f = FiniteMin(4.0f * f0 * cached_tone_ratio_, 1.0f);
+    const float tone_f_rate2 = 1.0f - (1.0f - tone_f) * (1.0f - tone_f);
+    const float transient_level = tone;
+    dirtiness *= FiniteMax(1.0f - 8.0f * f0, 0.0f);
+    decay *= decay;
 
     if (trigger) {
       fm_ = 1.0f;
@@ -416,7 +350,7 @@ class SyntheticBassDrum {
           if (!rate2) f0_value += f0_increment;
           fm_state *= rate2 ? fm_decay_rate2 : fm_decay;
           const float fm = 1.0f + fm_envelope_amount * 3.5f * fm_lp;
-          const float step = std::min(f0_value * fm, rate2 ? 1.0f : 0.5f);
+          const float step = FiniteMin(f0_value * fm, rate2 ? 1.0f : 0.5f);
           phase_midpoint += rate2 ? 0.5f * step : step;
           if (phase_midpoint >= 1.0f) phase_midpoint -= 1.0f;
           phase += step;
@@ -487,13 +421,144 @@ class SyntheticBassDrum {
         *out++ = tone_lp;
       }
     };
-    size_t i = 0;
-    // Trigger pulses (about 1 ms) first, then the pulse-free tail.
-    for (; i < updates && (fm_pulse_width || body_pulse_width); ++i) {
-      render_update(false);
-    }
-    for (; i < updates; ++i) {
-      render_update(true);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (local_random && !sustain) {
+#pragma clang fp reassociate(off)
+      // Full rate uses one draw for phase and one for noise. The
+      // half-rate kit uses a pair for each. Compose two KitRandomWord
+      // steps modulo 2^32 to keep the two passes on the same sequence.
+      // The transient pass leaves rng at the end of the block.
+      constexpr uint32_t multiplier = 1664525u * 1664525u;
+      constexpr uint32_t increment = 1013904223u * (1664525u + 1u);
+      uint32_t phase_rng = rng;
+      if (!rate2) KitRandomWord(&phase_rng);
+      const size_t n = updates;
+      const int width_step = rate2 ? 2 : 1;
+      // Click and transient use the same pulse as the body. Carry a
+      // separate counter so the body sees the original pulse width.
+      int transient_width = body_pulse_width;
+      float* wet = out;
+      const float rg = click_r + click_g;
+      const float gh = click_g * click_h;
+      const bool settled = !body_pulse_width && click_lp == 1.0f &&
+          click_hp + (rate2 ? 0.0784f : 0.04f) * (click_lp - click_hp) == click_hp;
+      for (size_t j = 0; j < n; ++j) {
+        if (!settled) {
+          // The click uses the width after decrement. Its input rises
+          // to one on the last held sample, before envelope decay starts.
+          if (transient_width > width_step) {
+            click_lp += (0.0f - click_lp) * (rate2 ? 0.19f : 0.1f);
+          } else {
+            click_lp += (1.0f - click_lp) * (rate2 ? 0.75f : 0.5f);
+          }
+          ONE_POLE(click_hp, click_lp, (rate2 ? 0.0784f : 0.04f));
+        }
+        const float d = gh * (click_lp - ((click_s2 + rg * click_s1) + click_hp));
+        const float bp = d + click_s1;
+        click_s1 = d + bp;
+        const float click_out = click_g * bp + click_s2;
+        click_s2 = click_g * bp + click_out;
+        rng = rng * multiplier + increment;
+        float sample;
+        if (rate2) {
+          const float a = static_cast<float>(KitRandomWord(&rng));
+          const float b = static_cast<float>(KitRandomWord(&rng));
+          sample = (a + b) * (0.5f / 4294967296.0f);
+        } else {
+          sample = static_cast<float>(rng) * (1.0f / 4294967296.0f);
+        }
+        ONE_POLE(noise_lp, sample, rate2 ? 0.0975f : 0.05f);
+        ONE_POLE(noise_hp, noise_lp, rate2 ? 0.009975f : 0.005f);
+        if (transient_width) {
+          transient_width = std::max(0, transient_width - width_step);
+        } else {
+          transient_env *= rate2 ? transient_env_decay_rate2 : transient_env_decay;
+        }
+        ONE_POLE(transient_env_lp, transient_env, rate2 ? 0.19f : 0.1f);
+        *wet = (transient_env_lp * transient_level) *
+            (noise_hp - (noise_lp + click_out));
+        wet += rate2 ? 2 : 1;
+      }
+      // The oscillator pass reads the transient at each output frame
+      // (or first frame of a kit pair). Preserve R3's rounding order.
+      const auto render_body = [&](bool pulse) __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+        for (size_t j = 0; j < n; ++j) {
+          float random;
+          if (rate2) {
+            const float a = static_cast<float>(KitRandomWord(&phase_rng));
+            const float b = static_cast<float>(KitRandomWord(&phase_rng));
+            random = (a + b) * (0.5f / 4294967296.0f);
+          } else {
+            random = static_cast<float>(phase_rng) * (1.0f / 4294967296.0f);
+          }
+          phase_rng = phase_rng * multiplier + increment;
+          phase_noise += ((-0.5f - phase_noise) + random) *
+              (rate2 ? 0.003996f : 0.002f);
+          // The kit ramp advances through the held pulse. Full rate
+          // starts its ramp on the first free-running sample.
+          if (rate2) f0_value += f0_increment;
+          float midpoint;
+          if (pulse && fm_pulse_width) {
+            fm_pulse_width = std::max(0, fm_pulse_width - width_step);
+            midpoint = phase = 0.25f;
+          } else {
+            if (!rate2) f0_value += f0_increment;
+            fm_state *= rate2 ? fm_decay_rate2 : fm_decay;
+            const float fm = 1.0f + (fm_envelope_amount * 3.5f) * fm_lp;
+            const float step = FiniteMin(f0_value * fm, rate2 ? 1.0f : 0.5f);
+            midpoint = phase + (rate2 ? 0.5f * step : step);
+            if (midpoint >= 1.0f) midpoint -= 1.0f;
+            phase += step;
+            if (phase >= 1.0f) phase -= 1.0f;
+          }
+          ONE_POLE(fm_lp, fm_state, rate2 ? 0.19f : 0.1f);
+          if (pulse && body_pulse_width) {
+            body_pulse_width = std::max(0, body_pulse_width - width_step);
+          } else {
+            body_env *= rate2 ? body_env_decay_rate2 : body_env_decay;
+          }
+          ONE_POLE(body_env_lp, body_env, rate2 ? 0.19f : 0.1f);
+          float ph = midpoint + phase_noise * dirtiness;
+          if (ph >= 1.0f) ph -= 1.0f;
+          // For ph in [0.5, 1], 1 - ph is exact. Scaling it by
+          // four and subtracting one rounds just like 3 - 4 * ph.
+          const float triangle = FiniteMin(ph, 1.0f - ph) * 4.0f - 1.0f;
+          const float sine = (triangle + triangle) /
+              (1.0f + __builtin_fabsf(triangle));
+          const float cell = (ph + 0.75f) * kSineLUTSize;
+          MAKE_INTEGRAL_FRACTIONAL(cell);
+          const int index = cell_integral & ((1 << kSineLUTBits) - 1);
+          const float l = lut_sine[index];
+          const float interp = (l - sine) +
+              (lut_sine[index + 1] - l) * cell_fractional;
+          const float value = ((sine - 0.6f) +
+              (1.0f - dirtiness) * interp) * body_env_lp;
+          const float body = -3.0f * value / (2.0f + __builtin_fabsf(value));
+          const float base = -0.3f * body_env_lp - tone_lp;
+          tone_lp += (rate2 ? tone_f_rate2 : tone_f) * ((base + *out) + body);
+          if (rate2) {
+            *out++ = previous_output + 0.25f * (tone_lp - previous_output);
+            *out++ = previous_output + 0.75f * (tone_lp - previous_output);
+            previous_output = tone_lp;
+          } else {
+            *out++ = tone_lp;
+          }
+        }
+      };
+      if (fm_pulse_width || body_pulse_width) render_body(true);
+      else render_body(false);
+    } else
+#endif
+    {
+      size_t i = 0;
+      // Trigger pulses (about 1 ms) first, then the pulse-free tail.
+      for (; i < updates && (fm_pulse_width || body_pulse_width); ++i) {
+        render_update(false);
+      }
+      for (; i < updates; ++i) {
+        render_update(true);
+      }
     }
     phase_ = phase;
     phase_noise_ = phase_noise;
@@ -539,32 +604,43 @@ class SyntheticBassDrum {
   SyntheticBassDrumClick click_;
   SyntheticBassDrumAttackNoise noise_;
 
-  float cached_body_decay_;
-  float cached_body_decay_ratio_;
+  // These are the only expensive control calculations. Both rates
+  // use the same base coefficients, including on odd kit slices.
+  __attribute__((noinline)) void PrepareCoefficients(
+      float tone, float decay, float fm_decay) {
+    if (!coefficient_cache_valid_ || cached_decay_ != decay ||
+        cached_tone_ != tone) {
+      cached_decay_ = decay;
+      cached_tone_ = tone;
+      decay *= decay;
+      {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // The original ratio cache rounded the product of the two
+        // pitch tables before applying the decay scale.
+#pragma clang fp reassociate(off)
+#endif
+        cached_body_coefficient_ = 1.0f - 1.0f / (0.02f * kSampleRate) *
+            stmlib::SemitonesToRatio(-decay * 60.0f);
+      }
+      cached_tone_ratio_ = stmlib::SemitonesToRatio(tone * 108.0f);
+    }
+    if (!coefficient_cache_valid_ || cached_fm_decay_ != fm_decay) {
+      cached_fm_decay_ = fm_decay;
+      fm_decay *= fm_decay;
+      cached_fm_coefficient_ = 1.0f - 1.0f /
+          (0.008f * (1.0f + fm_decay * 4.0f) * kSampleRate);
+    }
+    coefficient_cache_valid_ = true;
+  }
+
+  float cached_decay_;
+  float cached_body_coefficient_;
   float cached_tone_;
   float cached_tone_ratio_;
+  float cached_fm_decay_;
+  float cached_fm_coefficient_;
   bool coefficient_cache_valid_;
-  float cached_render_f0_;
-  float cached_render_tone_;
-  float cached_render_decay_;
-  float cached_render_dirtiness_;
-  float cached_render_fm_amount_;
-  float cached_render_fm_decay_;
-  float cached_render_decay_squared_;
-  float cached_render_fm_decay_squared_;
-  float cached_render_dirtiness_scaled_;
-  float cached_render_fm_decay_coeff_;
-  float cached_render_fm_decay_rate2_;
-  float cached_render_body_decay_coeff_;
-  float cached_render_body_decay_rate2_;
-  float cached_render_transient_decay_coeff_;
-  float cached_render_transient_decay_rate2_;
-  float cached_render_tone_f_;
-  float cached_render_tone_f_rate2_;
-  float cached_render_transient_level_;
-  bool cached_render_rate2_;
-  bool derived_render_cache_valid_;
-  
+
   int body_env_pulse_width_;
   int fm_pulse_width_;
   

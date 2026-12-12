@@ -433,6 +433,12 @@ const Algorithms<6>::RendererSpecs Algorithms<6>::renderers_[] = {
   INSTANTIATE_RENDERER(1,  0, false),
   INSTANTIATE_RENDERER(1,  0, true),
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Let Compile fuse chains whose intermediate bus has no other reader.
+  { 2, -1, true, &RenderOperatorBlock<2, -1, true> },
+  { 2, -2, true, &RenderOperatorBlock<2, -2, true> },
+#endif
+
   // Pesky feedback loops spanning several operators
   INSTANTIATE_RENDERER(3,  2, true),
   INSTANTIATE_RENDERER(2,  1, true),

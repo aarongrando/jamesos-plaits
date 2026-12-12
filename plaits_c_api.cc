@@ -268,8 +268,8 @@ void UpdateControls(PlaitsState* s, uint32_t model, int32_t pitch_q7,
   s->harmonics_q15 = harmonics_q15;
 }
 
-/* The large-call wrapper reuses the same bounded render body as the legacy
- * 32-frame recursion, but shares its prepared controls across all chunks. */
+// The caller prepares the controls once. Keep each chunk within the
+// FIFO even if the last render left a partial block queued.
 inline void RenderPreparedChunk(PlaitsState* s,
                                 const plaits::Patch& patch,
                                 plaits::Modulations& mod,
@@ -279,11 +279,8 @@ inline void RenderPreparedChunk(PlaitsState* s,
   if (aux_mix_q15 > 32767u) aux_mix_q15 = 32767u;
   const uint32_t out_gain = 32767u - aux_mix_q15;
   SelectOutputs(s, aux_mix_q15);
-  uint32_t index = 0u;
-  uint32_t phase_remainder = s->phase_q16;
-  // Fill exactly far enough for this output block before entering its sample
-  // loop. The 44.1 kHz path is unity-rate; 32 kHz advances by 320/441,
-  // 38.4 kHz by 128/147, and 48 kHz by 160/147 source frames per output sample.
+  // Source and output both run at 44.1 kHz. Fill the FIFO before mixing
+  // so the common path can consume a contiguous span of complete frames.
   if (n) {
     const uint32_t required = n;
     while (s->fifo_count < required) {
@@ -293,11 +290,8 @@ inline void RenderPreparedChunk(PlaitsState* s,
       if (s->fifo_count == previous_count) break;
     }
   }
-#if FM1_PLAITS_NATIVE_RATE
-  /* The FIFO is filled above; native output consumes one source frame per
-   * output frame. Move the bounds check outside the common sample loop. */
-  const uint32_t available = s->fifo_count < n ? s->fifo_count : n;
-  for (uint32_t i = 0; i < available; ++i) {
+  const uint32_t consumed = s->fifo_count < n ? s->fifo_count : n;
+  for (uint32_t i = 0; i < consumed; ++i) {
     int32_t sample;
     if (!aux_mix_q15) {
       sample = s->fifo[i].out;
@@ -309,35 +303,14 @@ inline void RenderPreparedChunk(PlaitsState* s,
     }
     out[i] = static_cast<int16_t>(sample);
   }
-  for (uint32_t i = available; i < n; ++i) out[i] = 0;
-  index = available;
-#else
-  for (uint32_t i = 0; i < n; ++i) {
-    if (s->fifo_count <= index) { out[i] = 0; continue; }
-    /* Native source and output rates coincide, so the FIFO sample is already
-     * at the requested time. Avoid the interpolator and its lookahead read. */
-    int32_t sample;
-    if (!aux_mix_q15) {
-      sample = s->fifo[index].out;
-    } else {
-      const int32_t weighted =
-          static_cast<int32_t>(s->fifo[index].out) * out_gain +
-          static_cast<int32_t>(s->fifo[index].aux) * aux_mix_q15;
-      sample = MixAuxQ15(weighted);
-    }
-    out[i] = static_cast<int16_t>(sample);
-    ++index;
-  }
-#endif
-  const uint32_t consumed = index;
-  if (consumed && consumed <= s->fifo_count) {
+  for (uint32_t i = consumed; i < n; ++i) out[i] = 0;
+  if (consumed) {
     if (consumed < s->fifo_count) {
       memmove(s->fifo, s->fifo + consumed,
               (s->fifo_count - consumed) * sizeof(s->fifo[0]));
     }
     s->fifo_count -= consumed;
   }
-  s->phase_q16 = phase_remainder;
   if (!s->gate) {
     s->quiet_frames += n;
     if (s->quiet_frames > kQuietFrames) s->quiet_frames = kQuietFrames;
@@ -512,61 +485,6 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
   /* Keep each source render within the adapter's bounded FIFO window while
    * honoring a larger caller block. Splitting here makes a 64-frame request
    * exactly equivalent to two existing 32-frame calls. */
-  if (n > 32u) {
-    PlaitsState* s = static_cast<PlaitsState*>(state);
-    UpdateControls(s, model, pitch_q7, timbre_q15, morph_q15, harmonics_q15);
-    plaits::Patch patch;
-#if FM1_PLAITS_CACHE_FLOAT_CONTROLS
-    patch.note = s->note;
-    patch.harmonics = s->harmonics;
-    patch.timbre = s->timbre;
-    patch.morph = s->morph;
-#else
-    patch.note = PitchQ7(s->pitch_q7);
-    patch.harmonics = UnitQ15(s->harmonics_q15);
-    patch.timbre = UnitQ15(s->timbre_q15);
-    patch.morph = UnitQ15(s->morph_q15);
-#endif
-    patch.frequency_modulation_amount = 0.0f;
-    patch.timbre_modulation_amount = 0.0f;
-    patch.morph_modulation_amount = 0.0f;
-    patch.engine = static_cast<int>(s->model);
-    patch.decay = 0.5f;
-    patch.lpg_colour = 0.0f;
-    plaits::Modulations mod;
-    mod.engine = 0.0f;
-    mod.note = 0.0f;
-    mod.frequency = 0.0f;
-    mod.harmonics = 0.0f;
-    mod.timbre = 0.0f;
-    mod.morph = 0.0f;
-    mod.trigger = 0.0f;
-    mod.level = 0.0f;
-    mod.frequency_patched = false;
-    mod.timbre_patched = false;
-    mod.morph_patched = false;
-    mod.trigger_patched = true;
-    mod.level_patched = true;
-    uint32_t offset = 0u;
-    while (offset < n) {
-      uint32_t chunk = n - offset;
-      if (chunk > 32u) chunk = 32u;
-      RenderPreparedChunk(s, patch, mod, aux_mix_q15, out + offset, chunk);
-      offset += chunk;
-    }
-    return;
-  }
-  if (n > 32u) {
-    uint32_t offset = 0u;
-    while (offset < n) {
-      uint32_t chunk = n - offset;
-      if (chunk > 32u) chunk = 32u;
-      plaits_render(state, model, pitch_q7, timbre_q15, morph_q15,
-                    harmonics_q15, aux_mix_q15, out + offset, chunk);
-      offset += chunk;
-    }
-    return;
-  }
   PlaitsState* s = static_cast<PlaitsState*>(state);
   UpdateControls(s, model, pitch_q7, timbre_q15, morph_q15, harmonics_q15);
   plaits::Patch patch;
@@ -601,75 +519,13 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
   mod.morph_patched = false;
   mod.trigger_patched = true;
   mod.level_patched = true;
-  if (aux_mix_q15 > 32767u) aux_mix_q15 = 32767u;
-  const uint32_t out_gain = 32767u - aux_mix_q15;
-  SelectOutputs(s, aux_mix_q15);
-  uint32_t index = 0u;
-  uint32_t phase_remainder = s->phase_q16;
-  // Fill exactly far enough for this output block before entering its sample
-  // loop. The 44.1 kHz experiment is unity-rate and needs no interpolation
-  // lookahead; 32 kHz advances by 320/441 and 48 kHz by 160/147 source frames
-  // per output sample.
-  if (n) {
-    const uint32_t required = n;
-    while (s->fifo_count < required) {
-      const uint32_t previous_count = s->fifo_count;
-      const uint32_t frames = RenderFramesForModel(s->model);
-      AppendFrames(s, patch, mod, frames);
-      if (s->fifo_count == previous_count) break;
-    }
-  }
-#if FM1_PLAITS_NATIVE_RATE
-  /* The FIFO is filled above; native output consumes one source frame per
-   * output frame. Move the bounds check outside the common sample loop. */
-  const uint32_t available = s->fifo_count < n ? s->fifo_count : n;
-  for (uint32_t i = 0; i < available; ++i) {
-    int32_t sample;
-    if (!aux_mix_q15) {
-      sample = s->fifo[i].out;
-    } else {
-      const int32_t weighted =
-          static_cast<int32_t>(s->fifo[i].out) * out_gain +
-          static_cast<int32_t>(s->fifo[i].aux) * aux_mix_q15;
-      sample = MixAuxQ15(weighted);
-    }
-    out[i] = static_cast<int16_t>(sample);
-  }
-  for (uint32_t i = available; i < n; ++i) out[i] = 0;
-  index = available;
-#else
-  for (uint32_t i = 0; i < n; ++i) {
-    if (s->fifo_count <= index) { out[i] = 0; continue; }
-    /* Native source and output rates coincide, so the FIFO sample is already
-     * at the requested time. Avoid the interpolator and its lookahead read. */
-    int32_t sample;
-    if (!aux_mix_q15) {
-      sample = s->fifo[index].out;
-    } else {
-      const int32_t weighted =
-          static_cast<int32_t>(s->fifo[index].out) * out_gain +
-          static_cast<int32_t>(s->fifo[index].aux) * aux_mix_q15;
-      sample = MixAuxQ15(weighted);
-    }
-    out[i] = static_cast<int16_t>(sample);
-    ++index;
-  }
-#endif
-  const uint32_t consumed = index;
-  if (consumed && consumed <= s->fifo_count) {
-    if (consumed < s->fifo_count) {
-      memmove(s->fifo, s->fifo + consumed,
-              (s->fifo_count - consumed) * sizeof(s->fifo[0]));
-    }
-    s->fifo_count -= consumed;
-  }
-  s->phase_q16 = phase_remainder;
-  if (!s->gate) {
-    s->quiet_frames += n;
-    if (s->quiet_frames > kQuietFrames) s->quiet_frames = kQuietFrames;
-  } else {
-    s->quiet_frames = 0u;
-  }
+  // A zero-length call still applies the controls and output selection.
+  uint32_t offset = 0u;
+  do {
+    const uint32_t chunk = n - offset > 32u ? 32u : n - offset;
+    RenderPreparedChunk(s, patch, mod, aux_mix_q15, out + offset, chunk);
+    offset += chunk;
+  } while (offset < n);
 }
 
 }  // extern "C"

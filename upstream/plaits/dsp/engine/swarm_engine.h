@@ -54,25 +54,25 @@ class GrainEnvelope {
     phase_ = 1.0f;
     fm_ = 0.0f;
     amplitude_ = 0.5f;
-    previous_size_ratio_ = 0.0f;
+    was_spaced_ = false;
     filter_coefficient_ = 0.0f;
   }
   
   inline void Step(float rate, bool burst_mode, bool start_burst) {
     bool randomize = false;
-    if (start_burst) {
+    if (__builtin_expect(start_burst, 0)) {
       phase_ = 0.5f;
       fm_ = 16.0f;
       randomize = true;
     } else {
       phase_ += rate * fm_;
-      if (phase_ >= 1.0f) {
+      if (__builtin_expect(phase_ >= 1.0f, 0)) {
         phase_ -= static_cast<float>(static_cast<int>(phase_));
         randomize = true;
       }
     }
     
-    if (randomize) {
+    if (__builtin_expect(randomize, 0)) {
       from_ += interval_;
       interval_ = stmlib::Random::GetFloat() - from_;
       // Randomize the duration of the grain.
@@ -84,32 +84,32 @@ class GrainEnvelope {
     }
   }
   
-  inline float frequency(float size_ratio) const {
-    // We approximate two overlapping grains of frequencies f1 and f2
-    // By a continuous tone ramping from f1 to f2. This allows a continuous
-    // transition between the "grain cloud" and "swarm of glissandi" textures.
-    if (size_ratio < 1.0f) {
-      return 2.0f * (from_ + interval_ * phase_) - 1.0f;
-    } else {
-      return from_;
-    }
-  }
-  
-  inline float amplitude(float size_ratio) {
+  // The grain spacing selects both the pitch trajectory and the
+  // amplitude curve. Only a change of mode resets the smoothing.
+  inline float Evaluate(float size_ratio, float* expo_amount) {
+    const bool spaced = size_ratio >= 1.0f;
     float target_amplitude = 1.0f;
-    if (size_ratio >= 1.0f) {
+    if (__builtin_expect(spaced, 1)) {
+      *expo_amount = from_;
       float phase = (phase_ - 0.5f) * size_ratio;
-      CONSTRAIN(phase, -1.0f, 1.0f);
-      float e = Sine(0.5f * phase + 1.25f);
-      target_amplitude = 0.5f * (e + 1.0f);
+      // Both clipped endpoints land on sine cell 384, exactly -1.
+      if (__builtin_fabsf(phase) >= 1.0f) {
+        target_amplitude = 0.0f;
+      } else {
+        float e = ReadWrappedSine<true>(0.5f * phase + 1.25f);
+        target_amplitude = 0.5f * (e + 1.0f);
+      }
+    } else {
+      // Two overlapping grains become one continuous pitch ramp.
+      *expo_amount = 2.0f * (from_ + interval_ * phase_) - 1.0f;
     }
     
-    if ((size_ratio >= 1.0f) ^ (previous_size_ratio_ >= 1.0f)) {
+    if (spaced != was_spaced_) {
       filter_coefficient_ = 0.5f;
     }
     filter_coefficient_ *= 0.95f;
     
-    previous_size_ratio_ = size_ratio;
+    was_spaced_ = spaced;
     ONE_POLE(amplitude_, target_amplitude, 0.5f - filter_coefficient_);
     return amplitude_;
   }
@@ -120,7 +120,7 @@ class GrainEnvelope {
   float phase_;
   float fm_;
   float amplitude_;
-  float previous_size_ratio_;
+  bool was_spaced_;
   float filter_coefficient_;
   
   DISALLOW_COPY_AND_ASSIGN(GrainEnvelope);
@@ -134,21 +134,29 @@ class AdditiveSawOscillator {
   inline void Init() {
     phase_ = 0.0f;
     next_sample_ = 0.0f;
-    frequency_ = 0.01f;
+    frequency_ = 0.02f;
     gain_ = 0.0f;
   }
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((always_inline))
+#endif
   inline void Render(
       float frequency,
       float level,
       float* out,
       size_t size) {
-    // At high pitch the phase wraps too often to amortize a whole-block test.
-    if (frequency < 0.0625f && TryNoWrap(frequency, level, out, size)) {
+    // Keep pitch, phase and the pending BLEP in a two-unit cycle.
+    // This moves the output scale into the ramp and edge correction.
+    frequency *= 2.0f;
+    // Short calls can remain edge-free above the 12-frame threshold.
+    // Leave clamped frequencies on the regular path.
+    if (frequency < 2.0f * kMaxFrequency &&
+        TryNoWrap(frequency, level, out, size)) {
       return;
     }
-    if (frequency >= kMaxFrequency) {
-      frequency = kMaxFrequency;
+    if (frequency >= 2.0f * kMaxFrequency) {
+      frequency = 2.0f * kMaxFrequency;
     }
     stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
     stmlib::ParameterInterpolator gain(&gain_, level, size);
@@ -164,44 +172,73 @@ class AdditiveSawOscillator {
 
       phase += frequency;
 
-      if (phase >= 1.0f) {
-        phase -= 1.0f;
+      if (__builtin_expect(phase >= 2.0f, 0)) {
+        phase -= 2.0f;
         float t = phase / frequency;
-        this_sample -= stmlib::ThisBlepSample(t);
-        next_sample -= stmlib::NextBlepSample(t);
+        this_sample -= t * t;
+        next_sample = (1.0f - t) * (1.0f - t);
       }
 
       next_sample += phase;
-      *out++ += (2.0f * this_sample - 1.0f) * gain.Next();
+      *out++ += (this_sample - 1.0f) * gain.Next();
     }
     phase_ = phase;
     next_sample_ = next_sample;
   }
 
  private:
-  // Keep the original BLEP loop in the caller on the frequent-wrap path.
-  __attribute__((noinline)) bool TryNoWrap(
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((always_inline))
+#else
+  __attribute__((noinline))
+#endif
+  bool TryNoWrap(
       float frequency, float level, float* out, size_t size) {
-    const float high_frequency = frequency_ > frequency ? frequency_ : frequency;
-    // With at most 24 steps, 0.0001 exceeds the combined rounding error in
-    // frequency interpolation, repeated phase additions and this bound.
+    const float high_frequency = FiniteMax(frequency_, frequency);
+    // The 0.0002 margin covers rounding of all the ramp and phase
+    // additions for up to 24 frames, as well as this bound.
     if (!size || size > kMaxBlockSize ||
-        phase_ + static_cast<float>(size) * high_frequency >= 0.9999f) {
+        phase_ + static_cast<float>(size) * high_frequency >= 1.9998f) {
       return false;
     }
-
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (__builtin_expect(size == 12, 1)) {
+      // Avoid a taken branch per frame on the normal block. Advance
+      // each ramp one rounded addition at a time even after unrolling.
+      float f = frequency_;
+      float vol = gain_;
+      const float df = (frequency - f) / 12.0f;
+      const float da = (level - vol) / 12.0f;
+      float phase = phase_;
+      float sample = next_sample_;
+#pragma clang loop unroll_count(12)
+      for (size_t i = 0; i < 12; ++i) {
+#pragma clang fp reassociate(off)
+        f += df;
+        vol += da;
+        out[i] += (sample - 1.0f) * vol;
+        // Keep one running frequency to avoid spills in the unrolled loop.
+        __asm__("" : "+r"(f));
+        phase += f;
+        sample = phase;
+      }
+      gain_ = vol;
+      frequency_ = f;
+      phase_ = next_sample_ = phase;
+      return true;
+    }
+#endif
     stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
     stmlib::ParameterInterpolator gain(&gain_, level, size);
     float phase = phase_;
-    *out++ += (2.0f * next_sample_ - 1.0f) * gain.Next();
-    phase += fm.Next();
-    // Relaxed FP can merge successive interpolation increments in an unroll.
+    float sample = next_sample_;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
-    while (--size) {
-      *out++ += (2.0f * phase - 1.0f) * gain.Next();
+    while (size--) {
+      *out++ += (sample - 1.0f) * gain.Next();
       phase += fm.Next();
+      sample = phase;
     }
     phase_ = phase;
     next_sample_ = phase;
@@ -231,6 +268,9 @@ class SwarmVoice {
     sine_.Init();
   }
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((always_inline))
+#endif
   void Render(
       float f0,
       float density,
@@ -241,16 +281,20 @@ class SwarmVoice {
       float* saw,
       float* sine,
       size_t size) {
-    // Not inlined into SwarmEngine::Render, so its constant does not reach
-    // here; burst mode is the only reachable mode (plaits_config.h).
+    // Burst mode is the only reachable mode (plaits_config.h).
     burst_mode = true;
     envelope_.Step(density, burst_mode, start_burst);
     
     const float scale = 1.0f / kNumSwarmVoices;
-    const float amplitude = envelope_.amplitude(size_ratio) * scale;
+    float expo_amount;
+    const float amplitude = envelope_.Evaluate(size_ratio, &expo_amount) * scale;
 
-    const float expo_amount = envelope_.frequency(size_ratio);
-    f0 *= stmlib::SemitonesToRatio(48.0f * expo_amount * spread * rank_);
+    // The maximum rank is 4/3, so detuning stays within 64 semitones.
+    // Truncate the biased 8.8 pitch once for both table indices.
+    const float pitch = 128.0f + 48.0f * expo_amount * spread * rank_;
+    const int32_t cell = static_cast<int32_t>(pitch * 256.0f);
+    f0 *= stmlib::lut_pitch_ratio_high[cell >> 8] *
+        stmlib::lut_pitch_ratio_low[cell & 255];
     
     const float linear_amount = rank_ * (rank_ + 0.01f) * spread * 0.25f;
     f0 *= 1.0f + linear_amount;

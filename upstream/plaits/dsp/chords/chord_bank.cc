@@ -109,46 +109,37 @@ int ChordBank::ComputeChordInversion(
     float* ratios,
     float* amplitudes) {
   const float* base_ratio = this->ratios();
-  inversion = inversion * float(kChordNumNotes * kChordNumVoices);
+  // Bound the rotation before indexing the circular voice order below.
+  inversion = std::max(0.0f, std::min(1.0f, inversion));
+  inversion *= float(kChordNumNotes * kChordNumVoices);
 
   MAKE_INTEGRAL_FRACTIONAL(inversion);
   
-  int num_rotations = inversion_integral / kChordNumNotes;
-  int rotated_note = inversion_integral % kChordNumNotes;
-  
-  const float kBaseGain = 0.25f;
-  
-  int mask = 0;
-  
-  for (int i = 0; i < kChordNumNotes; ++i) {
-    float transposition = 0.25f * static_cast<float>(
-        1 << ((kChordNumNotes - 1 + inversion_integral - i) / kChordNumNotes));
-    int target_voice = (i - num_rotations + kChordNumVoices) % kChordNumVoices;
-    int previous_voice = (target_voice - 1 + kChordNumVoices) % kChordNumVoices;
-    
-    if (i == rotated_note) {
-      ratios[target_voice] = base_ratio[i] * transposition;
-      ratios[previous_voice] = ratios[target_voice] * 2.0f;
-      amplitudes[previous_voice] = kBaseGain * inversion_fractional;
-      amplitudes[target_voice] = kBaseGain * (1.0f - inversion_fractional);
-    } else if (i < rotated_note) {
-      ratios[previous_voice] = base_ratio[i] * transposition;
-      amplitudes[previous_voice] = kBaseGain;
-    } else {
-      ratios[target_voice] = base_ratio[i] * transposition;
-      amplitudes[target_voice] = kBaseGain;
-    }
-    
-    if (i == 0) {
-      if (i >= rotated_note) {
-        mask |= 1 << target_voice;
-      }
-      if (i <= rotated_note) {
-        mask |= 1 << previous_voice;
-      }
-    }
+  // Every rotation advances the same five voice slots, in ring order.
+  // The split note takes two slots, an octave apart. All preceding notes
+  // have already moved up an octave.
+  const int rotation = inversion_integral / kChordNumNotes;
+  const int split = inversion_integral % kChordNumNotes;
+  static_assert(kChordNumNotes == 4, "Inversion needs four notes");
+  static constexpr uint8_t order[] = { 4, 0, 1, 2, 3, 4, 0, 1, 2, 3 };
+  const uint8_t* slots = order + (kChordNumVoices - rotation);
+  const float low = 0.25f * static_cast<float>(1 << rotation);
+  const float high = 2.0f * low;
+  const float gain = 0.25f;
+  ratios[slots[0]] = base_ratio[0] * high;
+  ratios[slots[1]] = split >= 1 ? base_ratio[1] * high : base_ratio[0] * low;
+  ratios[slots[2]] = split >= 2 ? base_ratio[2] * high : base_ratio[1] * low;
+  ratios[slots[3]] = split >= 3 ? base_ratio[3] * high : base_ratio[2] * low;
+  ratios[slots[4]] = base_ratio[3] * low;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(full)
+#endif
+  for (int i = 0; i < kChordNumVoices; ++i) {
+    amplitudes[i] = gain;
   }
-  return mask;
+  amplitudes[slots[split]] = gain * inversion_fractional;
+  amplitudes[slots[split + 1]] = gain * (1.0f - inversion_fractional);
+  return (1 << slots[0]) | (split == 0 ? (1 << slots[1]) : 0);
 }
 
 }  // namespace plaits
