@@ -46,11 +46,24 @@ using namespace stmlib;
 static inline __attribute__((always_inline)) float FmSine(
     uint32_t phase, float pm_arg) {
   phase += static_cast<uint32_t>(pm_arg) * 64u;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_SIX_OP_SINE_SLOPE_TABLE && FM1_PLAITS_SCALE_SINE_SLOPES && \
+    !FM1_SIX_OP_SINE_SLOPE_TEST
+  // Split the phase word once. Keep the two table indices identical and
+  // the unsigned fraction conversion independent of the indexed loads.
+  uint32_t integral = phase >> (32 - kSineLUTBits);
+  uint32_t fraction = phase << kSineLUTBits;
+  __asm__("" : "+r"(integral), "+r"(fraction));
+  float fraction_bits;
+  __asm__("%0 = utof(%1)" : "=r"(fraction_bits) : "r"(fraction));
+  return lut_sine[integral] + fm1_sine_slopes[integral] * fraction_bits;
+#else
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   // Keep the phase word intact for the two table lookups on R3.
   __asm__("" : "+r"(phase));
 #endif
   return SinePhaseWord<true>(phase);
+#endif
 }
 
 // Interpolate frequencies in phase units. The power-of-two scale

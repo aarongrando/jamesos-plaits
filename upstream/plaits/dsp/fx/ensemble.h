@@ -125,6 +125,8 @@ class Ensemble {
       pos_ = pos >= period ? pos - period : pos;
       return;
     }
+    // Keep the fast phase local across the stereo loop's memory barrier.
+    uint32_t fast = phase_2_;
     while (size) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang fp reassociate(off)
@@ -135,15 +137,25 @@ class Ensemble {
       size_t slow_run = std::min(size, static_cast<size_t>(
           1 + FramesBeforeCellChange<kSlowStep>(phase_1_)));
       size -= slow_run;
-      const float slow_0 = SineRaw(phase_1_);
-      const float slow_120 = SineRaw(phase_1_ + kOneThird);
-      const float slow_240 = SineRaw(phase_1_ + kTwoThirds);
+      const auto cell = [](uint32_t phase) __attribute__((always_inline)) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // Preserve SineRaw's cell index for three scaled R3 word loads.
+        uint32_t index = phase >> (32 - kSineLUTBits);
+        __asm__("" : "+r"(index));
+        return lut_sine[index];
+#else
+        return SineRaw(phase);
+#endif
+      };
+      const float slow_0 = cell(phase_1_);
+      const float slow_120 = cell(phase_1_ + kOneThird);
+      const float slow_240 = cell(phase_1_ + kTwoThirds);
       phase_1_ += (slow_run - 1) * kSlowStep;
       while (slow_run) {
-        phase_2_ += kFastStep;
-        const float fast_0 = SineRaw(phase_2_);
-        const float fast_120 = SineRaw(phase_2_ + kOneThird);
-        const float fast_240 = SineRaw(phase_2_ + kTwoThirds);
+        fast += kFastStep;
+        const float fast_0 = SineRaw(fast);
+        const float fast_120 = SineRaw(fast + kOneThird);
+        const float fast_240 = SineRaw(fast + kTwoThirds);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
         // Preserve pi32v2's relaxed-FP grouping of the tap offsets and sums.
         const float mod_1 = (192.0f + fast_0 * fast_depth) + slow_0 * slow_depth;
@@ -158,16 +170,25 @@ class Ensemble {
         // SineRaw reads a single table cell. Hold the three offsets for exactly
         // as long as all six lookups select their current cells.
         const size_t run = std::min(slow_run, static_cast<size_t>(
-            1 + FramesBeforeCellChange<kFastStep>(phase_2_)));
+            1 + FramesBeforeCellChange<kFastStep>(fast)));
         slow_run -= run;
-        phase_2_ += (run - 1) * kFastStep;
+        fast += (run - 1) * kFastStep;
         MAKE_INTEGRAL_FRACTIONAL(mod_1);
         MAKE_INTEGRAL_FRACTIONAL(mod_2);
         MAKE_INTEGRAL_FRACTIONAL(mod_3);
         const auto tap = [=](int delay) {
           // Start at the older of the two samples used in interpolation.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+          // Share the origin across the taps. R3 sign-extends the
+          // shifted difference, adding one period only on wrap.
+          int origin = int(pos) - 1;
+          __asm__("" : "+r"(origin));
+          int base = origin - delay;
+          base += (base >> 31) & int(period);
+#else
           int base = int(pos) - 1 - delay;
           if (base < 0) base += period;
+#endif
           return buffer + 2 * base;
         };
         const float* t1 = tap(mod_1_integral);
@@ -208,12 +229,80 @@ class Ensemble {
           }
         };
         if (__builtin_expect(with_aux, 1)) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+          // Use the low R3 registers for the memory slot. Each packet
+          // reads both operands before either write. The first two tap
+          // pointers advance four bytes per channel, while the third
+          // reads the opposite channel and advances once per pair.
+          // Preserve the wet sum and its two separate rounded gains.
+          for (size_t i = 0; i < run; ++i) {
+            float x, y, z, acc;
+            __asm__ volatile(
+                // Left channel. Accumulate a1+a2, then the first
+                // interpolation term, a3 and the remaining two terms.
+                "%0 = [%4++=4]\n"
+                "%1 = [%4+4]\n"
+                "%2 = [%5+8]\n"
+                "%0 = %0 - %1 (f)\n"
+                "%3 = %1 + %2 (f) #\n"
+                "%1 = [%5++=4]\n"
+                "%0 = %0 * %9 (f)\n"
+                "%1 = %1 - %2 (f) #\n"
+                "%2 = [%6+12]\n"
+                "%3 = %3 + %0 (f) #\n"
+                "%0 = [%6+4]\n"
+                "%1 = %1 * %10 (f)\n"
+                "%3 = %3 + %2 (f)\n"
+                "%0 = %0 - %2 (f) #\n"
+                "%2 = [%7+0]\n"
+                "%3 = %3 + %1 (f)\n"
+                "%0 = %0 * %11 (f) #\n"
+                "%1 = [%4+8]\n"
+                "%2 = %2 * %12 (f)\n"
+                "%3 = %3 + %0 (f) #\n"
+                "%0 = [%4++=4]\n"
+                "%3 = %3 * %13 (f)\n"
+                "%3 = %3 * %14 (f)\n"
+                "%2 = %2 + %3 (f)\n"
+                // Begin the right channel as the left mix is stored.
+                "%0 = %0 - %1 (f) #\n"
+                "[%7++=4] = %2\n"
+                "%0 = %0 * %9 (f) #\n"
+                "%2 = [%5+8]\n"
+                "%3 = %1 + %2 (f) #\n"
+                "%1 = [%5++=4]\n"
+                "%3 = %3 + %0 (f) #\n"
+                "%0 = [%6+0]\n"
+                "%1 = %1 - %2 (f) #\n"
+                "%2 = [%6+8]\n"
+                "%1 = %1 * %10 (f)\n"
+                "%3 = %3 + %2 (f)\n"
+                "%0 = %0 - %2 (f) #\n"
+                "%2 = [%8+0]\n"
+                "%3 = %3 + %1 (f)\n"
+                "%0 = %0 * %11 (f)\n"
+                "%2 = %2 * %12 (f)\n"
+                "%3 = %3 + %0 (f)\n"
+                "%3 = %3 * %13 (f)\n"
+                "%3 = %3 * %14 (f)\n"
+                "%2 = %2 + %3 (f)\n"
+                "%6 = %6 + 8 #\n"
+                "[%8++=4] = %2\n"
+                : "=&w"(x), "=&w"(y), "=&w"(z), "=&r"(acc),
+                  "+&w"(t1), "+&w"(t2), "+&w"(t3), "+&w"(left), "+&w"(right)
+                : "r"(mod_1_fractional), "r"(mod_2_fractional), "r"(mod_3_fractional),
+                  "r"(dry_amount), "r"(0.33f), "r"(amount)
+                : "cc", "memory");
+          }
+#else
           mix(true);
+#endif
         } else {
           mix(false);
         }
       }
     }
+    phase_2_ = fast;
     pos_ = pos;
   }
 

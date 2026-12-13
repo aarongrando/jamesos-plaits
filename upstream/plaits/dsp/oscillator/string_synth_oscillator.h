@@ -125,6 +125,20 @@ class StringSynthOscillator {
   }
 
  private:
+  // Keep each gain's current value and increment visible to the
+  // R3 oscillator. The first rounded addition also detects a fixed ramp.
+  struct DrawbarRamp {
+    DrawbarRamp(float* state, float target, size_t size)
+        : dest(state), current(*state),
+          step((target - *state) / static_cast<float>(size)) { }
+    ~DrawbarRamp() { *dest = current; }
+    float Next() { return current += step; }
+    float subsample(float t) const { return current + step * t; }
+    float* dest;
+    float current;
+    float step;
+  };
+
   template<bool settled>
   __attribute__((always_inline)) inline bool Run(
       float frequency,
@@ -167,19 +181,19 @@ class StringSynthOscillator {
     // by 0.125, 0.25, 0.5 and the final 2.0 vanish. Scaling by a power of two
     // commutes exactly with every rounded operation below (no change in output
     // bits), including the interpolation increments.
-    stmlib::ParameterInterpolator saw_8_gain_modulation(
+    DrawbarRamp saw_8_gain_modulation(
         &saw_8_gain_,
         drawbars->saw[0] * gain * 0.25f,
         size);
-    stmlib::ParameterInterpolator saw_4_gain_modulation(
+    DrawbarRamp saw_4_gain_modulation(
         &saw_4_gain_,
         drawbars->saw[1] * gain * 0.5f,
         size);
-    stmlib::ParameterInterpolator saw_2_gain_modulation(
+    DrawbarRamp saw_2_gain_modulation(
         &saw_2_gain_,
         drawbars->saw[2] * gain,
         size);
-    stmlib::ParameterInterpolator saw_1_gain_modulation(
+    DrawbarRamp saw_1_gain_modulation(
         &saw_1_gain_,
         drawbars->saw[3] * gain * 2.0f,
         size);
@@ -225,6 +239,59 @@ class StringSynthOscillator {
         next_sample = 0.0f;
 
         const float frequency = fixed ? start_frequency : fm.Next();
+        phase += frequency;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // On an interior step the segment stays fixed and there is no BLEP.
+        // Interleave the gain advances with midpoint loads so the arithmetic
+        // can proceed before the loaded value becomes available.
+        if (forward && !fixed && __builtin_expect(phase < end, 1)) {
+          static_assert(__builtin_offsetof(Centers, saw_4) == 0 &&
+                        __builtin_offsetof(Centers, saw_2) == 4 &&
+                        __builtin_offsetof(Centers, saw_1) == 8 &&
+                        __builtin_offsetof(Centers, saw_8) == 12,
+                        "R3 midpoint offsets");
+          // The operands advance in place. R3 snapshots both packet
+          // slots before writing either result. Keep the original
+          // saw sum in 8, 4, 2, 1 order and add the delayed output first.
+          float scratch;
+          __asm__ volatile(
+              "%0 = [%2+0]\n"
+              "%3 = %3 + %9 (f)\n"
+              "%1 = %0 + %1 (f) #\n"
+              "%0 = [%7+12]\n"
+              "%0 = %8 - %0 (f) #\n"
+              "[%2++=4] = %1\n"
+              "%0 = %0 * %3 (f) #\n"
+              "%1 = [%7+0]\n"
+              "%4 = %4 + %10 (f)\n"
+              "%1 = %8 - %1 (f)\n"
+              "%1 = %1 * %4 (f)\n"
+              "%0 = %0 + %1 (f) #\n"
+              "%1 = [%7+4]\n"
+              "%5 = %5 + %11 (f)\n"
+              "%1 = %8 - %1 (f)\n"
+              "%1 = %1 * %5 (f)\n"
+              "%0 = %0 + %1 (f) #\n"
+              "%1 = [%7+8]\n"
+              "%6 = %6 + %12 (f)\n"
+              "%1 = %8 - %1 (f)\n"
+              "%1 = %1 * %6 (f)\n"
+              "%1 = %0 + %1 (f)"
+              : "=&w"(scratch), "+&w"(this_sample), "+&w"(out),
+                "+&r"(saw_8_gain_modulation.current),
+                "+&r"(saw_4_gain_modulation.current),
+                "+&r"(saw_2_gain_modulation.current),
+                "+&r"(saw_1_gain_modulation.current)
+              : "w"(center), "r"(phase),
+                "r"(saw_8_gain_modulation.step),
+                "r"(saw_4_gain_modulation.step),
+                "r"(saw_2_gain_modulation.step),
+                "r"(saw_1_gain_modulation.step)
+              : "memory", "cc");
+          next_sample = this_sample;
+          return;
+        }
+#endif
         const float saw_8_gain =
             fixed ? start_saw_8_gain : saw_8_gain_modulation.Next();
         const float saw_4_gain =
@@ -234,60 +301,19 @@ class StringSynthOscillator {
         const float saw_1_gain =
             fixed ? start_saw_1_gain : saw_1_gain_modulation.Next();
 
-        phase += frequency;
         int next_segment = segment + 1;
         // Between edges the previous sample has no BLEP correction.
         // Store it early to free a register for the four gain ramps.
         if (__builtin_expect(
                 forward ? phase < end : static_cast<int>(phase) == segment, 1)) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-          // R3 reads both slots before writing either result. Pair
-          // midpoint loads with the previous product or sum, keeping
-          // the four contributions in 8, 4, 2, 1 order. The mix uses
-          // the delayed sample before that register becomes scratch.
-          if (forward && !fixed) {
-            static_assert(__builtin_offsetof(Centers, saw_4) == 0 &&
-                          __builtin_offsetof(Centers, saw_2) == 4 &&
-                          __builtin_offsetof(Centers, saw_1) == 8 &&
-                          __builtin_offsetof(Centers, saw_8) == 12,
-                          "R3 midpoint offsets");
-            float scratch;
-            __asm__ volatile(
-                "%0 = [%2+0]\n"
-                "%1 = %0 + %1 (f) #\n"
-                "%0 = [%3+12]\n"
-                "%0 = %4 - %0 (f) #\n"
-                "[%2++=4] = %1\n"
-                "%0 = %0 * %5 (f) #\n"
-                "%1 = [%3+0]\n"
-                "%1 = %4 - %1 (f)\n"
-                "%1 = %1 * %6 (f)\n"
-                "%0 = %0 + %1 (f) #\n"
-                "%1 = [%3+4]\n"
-                "%1 = %4 - %1 (f)\n"
-                "%1 = %1 * %7 (f)\n"
-                "%0 = %0 + %1 (f) #\n"
-                "%1 = [%3+8]\n"
-                "%1 = %4 - %1 (f)\n"
-                "%1 = %1 * %8 (f)\n"
-                "%1 = %0 + %1 (f)"
-                : "=&w"(scratch), "+&w"(this_sample), "+&w"(out)
-                : "w"(center), "r"(phase), "r"(saw_8_gain), "r"(saw_4_gain),
-                  "r"(saw_2_gain), "r"(saw_1_gain)
-                : "memory", "cc");
-            next_sample = this_sample;
-          } else
-#endif
-          {
-            const Centers& row = fixed ? held : *center;
-            mix(this_sample);
-            next_sample = (phase - row.saw_8) * saw_8_gain;
-            next_sample += (phase - row.saw_4) * saw_4_gain;
-            STRING_SYNTH_ORDER(next_sample);
-            next_sample += (phase - row.saw_2) * saw_2_gain;
-            if (forward) STRING_SYNTH_ORDER(next_sample);
-            next_sample += (phase - row.saw_1) * saw_1_gain;
-          }
+          const Centers& row = fixed ? held : *center;
+          mix(this_sample);
+          next_sample = (phase - row.saw_8) * saw_8_gain;
+          next_sample += (phase - row.saw_4) * saw_4_gain;
+          STRING_SYNTH_ORDER(next_sample);
+          next_sample += (phase - row.saw_2) * saw_2_gain;
+          if (forward) STRING_SYNTH_ORDER(next_sample);
+          next_sample += (phase - row.saw_1) * saw_1_gain;
           return;
         }
         {

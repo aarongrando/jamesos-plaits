@@ -14,13 +14,42 @@ from pathlib import Path
 from functools import lru_cache
 from collections import deque, Counter, defaultdict
 import itertools
+from contextvars import ContextVar
 import subprocess as sp
 reg = 'r(?:1[0-5]|[0-9])'
 num = '-?(?:0x[0-9a-fA-F]+|[0-9]+)'
 addr = f'(?:b|h)?\\[(?:{reg}|sp)(?:\\+(?:{num}|{reg}(?:<<[0-2])?)|\\+\\+=[124])?\\]'
 
-@lru_cache(None)
+# A pre-indexed load reads both address operands, writes the base and
+# loads from the updated address. It always occupies a whole issue slot.
+preload = re.compile(
+    rf'({reg}) = (?:b|h)?\[\+\+({reg})=(?:{reg}|{num})\](?: \([us]\))?')
+
+# The wider search and store forwarding are useful in different proportions
+# across R3 kernels. Keep the compact search for units where its measured
+# dual-output cost was lower or its held path was substantially cheaper.
+FORWARDING_UNITS = frozenset({
+    'virtual_analog_vcf_engine', 'phase_distortion_engine', 'six_op_engine',
+    'algorithms', 'wave_terrain_engine', 'string_machine_engine',
+    'virtual_analog_engine', 'additive_engine', 'wavetable_engine',
+    'swarm_engine', 'particle_engine',
+})
+_forwarding = ContextVar('forwarding', default=True)
+
+
 def parse(s):
+    return _parse(s, _forwarding.get())
+
+
+@lru_cache(None)
+def _parse(s, forwarding):
+    # Treat these integer operations as ordered condition-code writers.
+    # None can prove all four flags dead for a counted-loop substitution.
+    if forwarding and re.fullmatch(rf'{reg} = (?:sat16\({reg}\) \(s\)|[us](?:min|max)\({reg}, {reg}\)|sextra\({reg}, p:\d+, l:\d+\))|{reg} \*= {reg}', s):
+        return 'alu'
+    m = preload.fullmatch(s)
+    if m and m[1] != m[2]:
+        return 'load'
     if re.fullmatch(f'{reg} = _Z[a-zA-Z0-9_]+', s):
         return 'symbol'
     if re.fullmatch(f'{reg} = (?:ftoi|ftof)\\({reg}\\) \\(floor\\)', s):
@@ -70,7 +99,7 @@ def packet(lines):
             writes[d] = dict(symbol=1, div=3, fp=3, minmax=3, load=2, alu=1, mov=1)[cat]
             if ' = ' in op:
                 regs.pop(0)
-        if '++=' in op:
+        if '++=' in op or '[++' in op:
             writes[regs[0]] = 1
         if cat in ('alu', 'minmax'):
             writes['cc'] = 1
@@ -85,6 +114,8 @@ def kind(line):
     """Classify candidate packet slots. Require the decoder to confirm all widths."""
     s = line.split(';')[0].strip()
     c = parse(s)
+    # R3 prints negative displacements as [r3+-4].
+    s = s.replace('+-', '-')
     if c == 'mov':
         m = re.fullmatch('r\\d+ = (0x[0-9a-fA-F]+|\\d+)', s)
         if m and int(m[1], 0):
@@ -148,8 +179,37 @@ def verify(seq, idx, orig):
     assert sorted((i for p in idx for i in p)) == list(range(len(seq)))
     assert record(idx) == record(orig)
 
-def verify_memory(parts, idx):
+def private_frame(fn):
+    """Return the size of a fixed frame whose address never escapes.
+
+    Only admit the R3 prologue, matching frame adjustments and direct
+    stack references. In particular, reject sp copied into a register,
+    used for indirect addressing or passed as a call argument.
+    """
+    ops = [line.split(';')[0].strip().rstrip('#').strip()
+           for line in fn.splitlines()]
+    ops = [op for op in ops if re.search(r'\bsp\b', op)]
+    if len(ops) < 4 or not saved.fullmatch(ops[0]):
+        return 0
+    m = re.fullmatch(r'sp \+= -(\d+)', ops[1])
+    if not m:
+        return 0
+    size = int(m[1])
+    if not size or size % 4 or ops[-2] != f'sp += {size}':
+        return 0
+    if not re.fullmatch(r'\{(?:pc, |rets, )?r\d+-r4\} = \[sp\+\+\]', ops[-1]):
+        return 0
+    for op in ops[2:-2]:
+        if not re.fullmatch(r'(?:r\d+ = \[sp(?:\+\d+)?\]|\[sp(?:\+\d+)?\] = r\d+)', op):
+            return 0
+    return size
+
+
+def verify_memory(parts, idx, frame=0):
     """Independently check store ordering from original operation IDs."""
+    changed = set()
+    for lines in parts:
+        changed.update(packet(lines)[1])
     # The R3 DSP units use ordinary data memory. Each packet contains at
     # most one memory operation, in its last slot. Do not assume that two
     # different base registers designate disjoint storage.
@@ -159,27 +219,39 @@ def verify_memory(parts, idx):
             op = parts[i][-1].split(';')[0].strip()
             kind = parse(op)
             if kind in ('load', 'store'):
-                slot = re.search(r'(?<![bh])\[sp(?:\+(\d+))?\]', op)
-                offset = int(slot[1] or 0) if slot else None
+                slot = re.search(r'(?<![bh])\[(sp|r\d+)(?:\+(-?\d+))?\]', op)
+                offset = None
+                if slot and slot[1] not in changed:
+                    offset = (slot[1], int(slot[2] or 0))
                 accesses.append((i, kind, offset))
     for n, (i, a, x) in enumerate(accesses):
         for j, b, y in accesses[:n]:
             if j < i or a == b == 'load':
                 continue
+            # Allow a register access past a word in a private frame.
+            if frame and any(
+                    slot and slot[0] == 'sp' and 0 <= slot[1] <= frame - 4
+                    and slot[1] % 4 == 0 and '[sp' not in parts[other][-1]
+                    for slot, other in ((x, j), (y, i))):
+                continue
             assert x is not None and y is not None
-            assert x % 4 == y % 4 == 0 and x != y
+            assert x[0] == y[0] and x[1] % 4 == y[1] % 4 == 0 and x != y
 
 
-width = 26
 
-def emit(group, parts, result, next_reads=()):
+def emit(group, parts, result, next_reads=(), frame=0):
     """Try alternate packets and orders within one short straight-line region.
 
     RAW and WAW dependencies require a previous cycle. WAR can share a packet.
     Allow independent DSP loads to change order. Preserve the order of
-    every store against all other accesses except within runs of
-    distinct, aligned stack words.
+    every store against all other accesses except between aligned words
+    at different offsets from a common, unchanged base register, or
+    between an unexposed frame word and register-based memory.
     """
+    forwarding = _forwarding.get()
+    width = 50 if forwarding else 26
+    load_use, alu_use, fp_use, fp_gap, convert = (
+        (98, 4, 39, 11, 14) if forwarding else (65, 6, 5, 5, 10))
     orig = []
     flat = []
     lst = []
@@ -213,32 +285,41 @@ def emit(group, parts, result, next_reads=()):
     if n < 2:
         write(orig)
         return 0
-    run = []
-    for (k, lines) in enumerate(parts + [['']]):
-        if k < n and 'mem' not in group[k][1]:
-            continue
-        stk = re.search('(?<![bh])\\[sp(?:\\+(\\d+))?\\]', lines[-1])
-        if stk and int(stk[1] or '0') % 4 == 0:
-            run.append(k)
-        else:
-            if len(run) > 1:
-                for i in run:
-                    (r, w) = group[i]
-                    slot = re.search('\\[sp(?:\\+(\\d+))?\\]', parts[i][-1])
-                    del w['mem']
-                    w['stack' + str(int(slot[1] or '0'))] = 1
-                    r.add('mem')
-            run = []
-    # Loads of ordinary DSP data may commute with each other. Alias
-    # every direct stack slot that the preceding pass split off from
-    # the memory chain. All other stores still write the mem token.
-    slots = {k for r, w in group for k in w if k.startswith('stack')}
+    # Disjoint direct word offsets from the same invariant base can
+    # move past each other. Separate registers can point at the same
+    # location. Each named slot aliases all slots on every other base.
+    changed = {k for _, w in group for k in w}
+    accesses = {}
     for i, lines in enumerate(parts):
+        if 'mem' not in group[i][1]:
+            continue
+        op = lines[-1].split(';')[0].strip()
+        match = re.search(r'(?<![bh])\[(sp|r\d+)(?:\+(-?\d+))?\]', op)
+        slot = None
+        if match and match[1] not in changed and int(match[2] or 0) % 4 == 0:
+            slot = (match[1], int(match[2] or 0))
+        accesses[i] = (slot, parse(op))
+    slots = {s for s, cat in accesses.values() if s and cat == 'store'}
+    # No register can address this function's unexposed local storage.
+    # Treat frame slots as independent of indirect memory, while keeping
+    # ordering between reads and writes to each individual stack location.
+    local = {s for s, _ in accesses.values()
+             if s and s[0] == 'sp' and 0 <= s[1] <= frame - 4}
+    if any(not s and '[sp' in parts[i][-1] for i, (s, _) in accesses.items()):
+        local.clear()
+    for i, (slot, cat) in accesses.items():
         r, w = group[i]
-        if 'mem' in w and parse(lines[-1].split(';')[0].strip()) == 'load':
-            del w['mem']
+        if slot is None and cat == 'store':
+            continue
+        del w['mem']
+        if slot not in local:
             r.add('mem')
-            r.update(slots)
+        if cat == 'store':
+            w[slot] = 1
+        if slot not in local:
+            r.update(k for k in slots if k not in local and (not slot or slot[0] != k[0]))
+        if slot in slots and cat == 'load':
+            r.add(slot)
     # No admitted instruction reads flags. An unconditional register add,
     # subtract or floating min/max overwrites all four low flags. Require it
     # to follow every earlier flag writer and preserve all later writers.
@@ -277,7 +358,7 @@ def emit(group, parts, result, next_reads=()):
     # Distinguish data from address generation and arithmetic from conversions.
     def classify(i):
         read = group[i][0]
-        fp, ld, alu, cvt, addr, value, ptr = (set() for _ in range(7))
+        fp, ld, alu, cvt, addr, ptr, data = (set() for _ in range(7))
         lines = parts[i]
         for line in lines:
             op = line.split(';')[0].strip().rstrip('#').strip()
@@ -286,19 +367,20 @@ def emit(group, parts, result, next_reads=()):
             if cat in ('load', 'store'):
                 mem = op[op.index('['):op.index(']')]
                 addr.update(m[0] for m in regno.finditer(mem))
-                if '++=' in mem:
+                if '++=' in mem or '[++' in mem:
                     ptr.add(regno.search(mem)[0])
                 if cat == 'load':
                     ld.add(regs[0])
+                elif regs[-1] not in addr:
+                    data.add(regs[-1])
             elif cat in ('fp', 'div', 'minmax'):
                 if 'tof(' in op or 'fto' in op or cat == 'minmax':
                     cvt.add(regs[0])
                 else:
                     fp.add(regs[0])
-                    value.update(regs[1:] if ' = ' in op else regs)
             else:
                 alu.add(regs[0])
-        return read, fp, ld, alu, cvt, addr, value, ptr
+        return read, fp, ld, alu, cvt, addr, ptr, data
     iss = [classify(i) for i in range(n)]
     empty = (set(),) * 8
 
@@ -308,24 +390,27 @@ def emit(group, parts, result, next_reads=()):
         return tuple(x | y for x, y in zip(iss[p[0]], iss[p[1]]))
 
     def cost(last, a, b):
-        (_, f, l, o, c, _, _, ptr) = a
-        (r, _, _, _, _, addr, value, _) = b
+        (_, f, l, o, c, _, ptr, _) = a
+        (r, _, _, _, _, addr, _, data) = b
+        # Forwarding store data costs less than using the same value as
+        # an address. This discount affects ranking only. The dependency
+        # graph and reaching-definition checks still use every operand.
+        if forwarding:
+            r = r - data
         stale = f | l | o | c | ptr
         old = r - stale
         # Relative ranking from earlier FM-1 passes. In particular, leave
-        # space before using a new address or a converted operand. These
-        # weights do not represent measured instruction latencies.
+        # space before using a new address, including an address loaded
+        # indirectly or obtained via a conversion. The weights rank
+        # alternatives and do not represent instruction latencies.
         risk = max(
-            80 if l & r else 0,
-            6 if o & r else 0,
-            10 if f & r else 0,
-            6 if last[1] & old else 0,
-            16 if c & r else 0,
-            60 if (c | l) & addr else 0,
-            145 if o & addr else 0,
-            95 if (last[2] | last[3] | last[4]) & old & addr else 0,
-            103 if c & value else 0,
-            73 if last[4] & old & value else 0)
+            load_use if l & r else 0,
+            alu_use if o & r else 0,
+            fp_use if f & r else 0,
+            fp_gap if last[1] & old else 0,
+            convert if c & r else 0,
+            165 if (l | o | c) & addr else 0,
+            110 if (last[2] | last[3] | last[4]) & old & addr else 0)
         return 110 + risk
 
     def tail_cost(prev, last):
@@ -379,11 +464,11 @@ def emit(group, parts, result, next_reads=()):
         write(orig)
         return 0
     verify(group, idx, orig)
-    verify_memory(parts, idx)
+    verify_memory(parts, idx, frame)
     write(idx)
     return 1
 
-def reorder(src):
+def reorder(src, frame=0):
     result = []
     group = []
     parts = []
@@ -391,7 +476,7 @@ def reorder(src):
 
     def flush(next_reads=()):
         nonlocal changes
-        changes += emit(group, parts, result, next_reads)
+        changes += emit(group, parts, result, next_reads, frame)
         group.clear()
         parts.clear()
     inside = False
@@ -641,6 +726,37 @@ def fix_pairs(src):
         out.extend([a, b] if k == 1 else [b, a])
     return ''.join(out)
 
+# RenderPrepared starts its interior path by reading the output word and
+# advancing the first drawbar gain. A spilled step for a later gain can
+# share the gain packet. Limit this to the known nonvolatile output load.
+# Both loads read ordinary memory, and no label or store may intervene.
+_DRAWBAR = re.compile(
+    r'(?m)^[ \t]*(r\d+ = \[sp\+\d+\])[ \t]+; 4-byte Folded Reload\n'
+    r'([ \t]*;APP\n)[ \t]*(r\d+ = \[r\d+\+0\])\n\n'
+    r'[ \t]*(r\d+ = r\d+ \+ r\d+ \(f\))\n\n'
+    r'(?=[ \t]*r\d+ = r\d+ \+ r\d+ \(f\)[ \t]+#\n)')
+
+
+def pair_drawbar_load(match):
+    reload, marker, output, gain = match.groups()
+    if kind(reload) != 'b' or kind(gain) != 'a':
+        return match[0]
+    # No dependence on the reload in either instruction. The other two
+    # keep their original order. Verify all register versions as well.
+    dest = reload.split()[0]
+    if dest in {m[0] for m in regno.finditer(output + ' ' + gain)}:
+        return match[0]
+    ops = [packet([s]) for s in (reload, output, gain)]
+    for i in (0, 1):
+        reads, writes = ops[i]
+        del writes['mem']
+        reads.add('mem')
+    order = [(1,), (2, 0)]
+    verify(ops, order, [(0,), (1,), (2,)])
+    verify_memory([[reload], [output], [gain]], order)
+    return f'{marker}\t\t{output}\n\n\t\t{gain}  #\n\t\t{reload}\n\n'
+
+
 def rewrite(src):
     s = fix_pairs(rename(src))
     s = re.sub('(?m)^[ \\t]*;APP\\n[ \\t]*;NO_APP\\n', '', s)
@@ -649,9 +765,32 @@ def rewrite(src):
     # hidden reads, memory side effects, or changes to the rounding mode.
     def unwrap(m):
         line = m[1]
-        return line if parse(line.strip()) in ('fp', 'minmax') else m[0]
+        return line if (parse(line.strip()) in ('fp', 'minmax')
+                        or _forwarding.get() and re.fullmatch(rf'{reg} = sat16\({reg}\) \(s\)', line.strip())) else m[0]
     s = re.sub(r'(?m)^[ \t]*;APP\n([ \t]*r\d+ [^;\n]+\n)\n?^[ \t]*;NO_APP\n', unwrap, s)
-    (v, c) = reorder(s)
+    if not func.search(s):
+        v, count = reorder(s)
+        return v, count + int(v != src)
+
+    c = 0
+
+    def schedule_function(m):
+        nonlocal c
+        # String Machine and Chords instantiate this same weak function.
+        # Give it the compact schedule regardless of which copy is linked.
+        shared = m[1].startswith('_ZN6plaits21StringSynthOscillator14RenderPreparedE')
+        token = _forwarding.set(False) if shared else None
+        try:
+            text, count = reorder(m[0], private_frame(m[0]))
+        finally:
+            if token is not None:
+                _forwarding.reset(token)
+        if shared:
+            text = _DRAWBAR.sub(pair_drawbar_load, text)
+        c += count
+        return text
+
+    v = func.sub(schedule_function, s)
     return (v, c + int(v != src))
 
 def canon(op):
@@ -687,7 +826,7 @@ def check(tc, obj, orig, final, new):
     for ((j, s, paired), row) in zip(b, y):
         want = q[s].popleft()
         assert paired == row[-1] and want == (row[0], canon(row[1]), row[2]), (new, j, s, want, row)
-    return len(x)
+    return names, y
 
 UNITS = {
     'additive_engine',
@@ -731,6 +870,14 @@ def schedule(tc, obj, stem):
         return
     if not __debug__:
         raise RuntimeError('Requires assertion checks')
+    token = _forwarding.set(stem in FORWARDING_UNITS)
+    try:
+        _schedule(tc, obj, stem)
+    finally:
+        _forwarding.reset(token)
+
+
+def _schedule(tc, obj, stem):
     folder = obj.parent
     src = folder / (stem + '.s')
     original = src.read_text()
@@ -747,8 +894,22 @@ def schedule(tc, obj, stem):
     assert obj.read_bytes() == plain.read_bytes(), stem
     temp.write_text(revised)
     assemble(temp, final)
-    checked = check(tc, plain, original, revised, final)
+    names, checked = check(tc, plain, original, revised, final)
+
+    # Run after scheduling so that the flag and counter proofs see the
+    # actual packet order. The second decode checks every adjusted target.
+    import r3_loops
+    layout = positions(revised)
+    loops = r3_loops.find_loops(checked, layout, revised, parse)
+    if loops:
+        revised = r3_loops.fold(revised, layout, loops)
+        temp.write_text(revised)
+        assemble(temp, final)
+        sections, result = decode(tc, final, revised)
+        assert names == sections
+        r3_loops.verify(checked, result, loops)
     final.replace(obj)
-    print(f'R3 Plaits {stem} checked {checked} instructions, {count} rescheduled regions', flush=True)
+    print(f'R3 Plaits {stem} checked {len(checked)} instructions, '
+          f'{count} rescheduled regions, {len(loops)} counted loops', flush=True)
 if __name__ == '__main__':
     schedule(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
