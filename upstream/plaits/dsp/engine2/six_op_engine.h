@@ -36,6 +36,7 @@
 #include "plaits/dsp/fm/lfo.h"
 #include "plaits/dsp/fm/voice.h"
 #include "plaits/dsp/fm/patch.h"
+#include "plaits/wavetable_pack.h"
 
 namespace plaits {
 
@@ -104,11 +105,28 @@ class SixOpEngine : public Engine {
   stmlib::HysteresisQuantizer2 patch_index_quantizer_;
   fm::Algorithms<6> algorithms_;
   fm::Patch* patches_;
+#if FM1_SIX_OP_PACK_BANKS
+  struct BankCache {
+    const uint8_t* bank;
+    uint32_t ready;
+    uint8_t syx[fm::Patch::SYX_SIZE];
+  };
+  BankCache* cache_;
+  fm::Patch* GetPatch(int index);
+#else
+  fm::Patch* GetPatch(int index) { return &patches_[index]; }
+#endif
   FMVoice voice_[kNumSixOpVoices];
   float* temp_buffer_;
   float* acc_buffer_;
+#if FM1_SIX_OP_PACK_BANKS
+  // Both are 0 or 1. Recover the cache pointer's four bytes on the unit.
+  uint16_t active_voice_;
+  uint16_t rendered_voice_;
+#else
   int active_voice_;
   int rendered_voice_;
+#endif
   
   DISALLOW_COPY_AND_ASSIGN(SixOpEngine);
 };

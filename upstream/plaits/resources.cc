@@ -74,6 +74,22 @@ uint8_t fm1_syx_bank_2_storage[SYX_BANK_2_SIZE]
 #undef FM1_PLAITS_SYX2_SYMBOL
 #undef FM1_PLAITS_SYX_STORAGE_ATTR
 #include "plaits/syx_banks_packed.inc"
+#elif FM1_SIX_OP_PACK_BANKS
+#include "plaits/syx_patches.inc"
+
+// Only immutable factory records reach this decoder. Each offset addresses
+// one complete patch. Every group contains a mask and at most eight literals.
+void DecodeFactoryPatch(const uint8_t* bank, int index, uint8_t* syx) {
+  const uint8_t* entry = bank + 2 * index;
+  const uint8_t* data = bank + (entry[0] | (entry[1] << 8));
+  static_assert(sizeof(syx_defaults) == 128, "DX7 bulk patch size");
+  for (size_t i = 0; i < sizeof(syx_defaults); i += 8) {
+    uint8_t mask = *data++;
+    for (size_t j = i; j < i + 8; ++j, mask >>= 1) {
+      syx[j] = (mask & 1) ? *data++ : syx_defaults[j];
+    }
+  }
+}
 #else
 const uint8_t syx_bank_0[] = {
       99,     58,     99,     60,
@@ -3158,9 +3174,15 @@ const uint8_t syx_bank_2[] = {
 #endif  // FM1_PLAITS_PACK_SYX
 
 const uint8_t* const fm_patches_table[] = {
+#if FM1_SIX_OP_PACK_BANKS
+  syx_packed_0,
+  syx_packed_1,
+  syx_packed_2,
+#else
   syx_bank_0,
   syx_bank_1,
   syx_bank_2,
+#endif
 };
 
 #if FM1_PLAITS_PACK_SINE

@@ -46,6 +46,17 @@
 #define FM1_PLAITS_PACK_SYX 0
 #endif
 
+/* Indexed factory SysEx records, decoded into the existing per-voice arena. */
+#ifndef FM1_SIX_OP_PACK_BANKS
+#define FM1_SIX_OP_PACK_BANKS 0
+#endif
+#if FM1_SIX_OP_PACK_BANKS != 0 && FM1_SIX_OP_PACK_BANKS != 1
+#error "FM1_SIX_OP_PACK_BANKS must be zero or one"
+#endif
+#if FM1_SIX_OP_PACK_BANKS && FM1_PLAITS_PACK_SYX
+#error "Choose either indexed patches or whole-bank decoding"
+#endif
+
 /* Place only the reconstructed SysEx backing arrays in zeroed .bss. */
 #ifndef FM1_PLAITS_SYX_DECODE_TO_BSS
 #define FM1_PLAITS_SYX_DECODE_TO_BSS 0

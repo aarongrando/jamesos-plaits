@@ -43,6 +43,8 @@ namespace plaits {
 
 typedef uint8_t ResourceId;
 
+// Pass these factory bank handles to SixOpEngine::LoadUserData. In indexed
+// mode the handles point to encoded records, not contiguous SysEx files.
 extern const uint8_t* const fm_patches_table[];
 
 extern const float* const lookup_table_table[];
@@ -55,9 +57,13 @@ extern const int8_t* const lookup_table_i8_table[];
 
 extern const int16_t* const wavetables_table[];
 
+#if FM1_SIX_OP_PACK_BANKS
+void DecodeFactoryPatch(const uint8_t* bank, int index, uint8_t* syx);
+#else
 extern const uint8_t syx_bank_0[];
 extern const uint8_t syx_bank_1[];
 extern const uint8_t syx_bank_2[];
+#endif
 extern const float lut_sine[];
 #if FM1_SIX_OP_SINE_SLOPE_TABLE
 /* Read-only after fm1_plaits_waves_init completes before audio workers start. */

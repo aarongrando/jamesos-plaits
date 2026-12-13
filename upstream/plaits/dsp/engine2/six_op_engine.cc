@@ -94,6 +94,11 @@ PLAITS_COLD_INIT_ATTR void SixOpEngine::Init(BufferAllocator* allocator) {
   // still contain the previous model's scratch samples.
   std::fill(acc_buffer_, acc_buffer_ + kMaxBlockSize, 0.0f);
   patches_ = allocator->Allocate<fm::Patch>(kNumPatchesPerBank);
+#if FM1_SIX_OP_PACK_BANKS
+  cache_ = allocator->Allocate<BankCache>();
+  cache_->bank = NULL;
+  cache_->ready = ~0u;
+#endif
   
   active_voice_ = kNumSixOpVoices - 1;
   rendered_voice_ = 0;
@@ -104,13 +109,41 @@ PLAITS_COLD_INIT_ATTR void SixOpEngine::Reset() {
 }
 
 void SixOpEngine::LoadUserData(const uint8_t* user_data) {
-  for (int i = 0; i < kNumPatchesPerBank; ++i) {
-    patches_[i].Unpack(user_data + i * fm::Patch::SYX_SIZE);
+#if FM1_SIX_OP_PACK_BANKS
+  // External SysEx may expire immediately after this call. Only keep a
+  // pointer for factory banks, which live in flash for the whole session.
+  cache_->bank = NULL;
+  for (int i = 0; i < 3; ++i) {
+    if (user_data == fm_patches_table[i]) cache_->bank = user_data;
+  }
+  cache_->ready = cache_->bank ? 0u : ~0u;
+  if (!cache_->bank)
+#endif
+  {
+    for (int i = 0; i < kNumPatchesPerBank; ++i) {
+      patches_[i].Unpack(user_data + i * fm::Patch::SYX_SIZE);
+    }
   }
   for (int i = 0; i < kNumSixOpVoices; ++i) {
     voice_[i].UnloadPatch();
   }
 }
+
+#if FM1_SIX_OP_PACK_BANKS
+// Give each index its original stable address. Both staggered voices can
+// still reference different patches, or share one patch and its LFO phase.
+__attribute__((noinline)) fm::Patch* SixOpEngine::GetPatch(int index) {
+  static_assert(kNumPatchesPerBank == 32, "one readiness bit per patch");
+  const uint32_t bit = uint32_t(1) << index;
+  fm::Patch* patch = &patches_[index];
+  if (!(cache_->ready & bit)) {
+    DecodeFactoryPatch(cache_->bank, index, cache_->syx);
+    patch->Unpack(cache_->syx);
+    cache_->ready |= bit;
+  }
+  return patch;
+}
+#endif
 
 static __attribute__((always_inline)) inline void CopyTail(
     float* dest, const float* source) {
@@ -133,7 +166,7 @@ void SixOpEngine::Render(
     voice_[0].mutable_lfo()->Scrub(2.0f * kCorrectedSampleRate * t);
 
     for (int i = 0; i < kNumSixOpVoices; ++i) {
-      voice_[i].LoadPatch(&patches_[patch_index]);
+      voice_[i].LoadPatch(GetPatch(patch_index));
       Voice<6>::Parameters* p = voice_[i].mutable_parameters();
       p->sustain = i == 0 ? true : false;
       p->gate = false;
@@ -146,7 +179,7 @@ void SixOpEngine::Render(
   } else {
     if (parameters.trigger & TRIGGER_RISING_EDGE) {
       active_voice_ = 1 - active_voice_;
-      voice_[active_voice_].LoadPatch(&patches_[patch_index]);
+      voice_[active_voice_].LoadPatch(GetPatch(patch_index));
       voice_[active_voice_].mutable_lfo()->Reset();
     }
     static_assert(kNumSixOpVoices == 2, "staggered pair");

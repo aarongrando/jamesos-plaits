@@ -30,6 +30,9 @@
 #ifndef FM1_SIX_OP_SCALING_REUSE
 #define FM1_SIX_OP_SCALING_REUSE 1   /* six-operator FM: level scaling kept between blocks */
 #endif
+#if !defined(FM1_SIX_OP_PACK_BANKS) && defined(BR_PRODUCT_FM1)
+#define FM1_SIX_OP_PACK_BANKS BR_PRODUCT_FM1   /* expand indexed factory patches on first use */
+#endif
 #ifndef FM1_SIX_OP_SINE_SLOPE_TABLE
 #define FM1_SIX_OP_SINE_SLOPE_TABLE 1   /* six-operator FM: sine with a slope table */
 #endif

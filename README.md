@@ -78,8 +78,7 @@ the drum and modal engines through their C++ headers.
    and `upstream/stmlib/` as C++14. Add the package root and `upstream/` to
    the include path. Define `TEST` and `stmlib=plaits_stmlib`.
 2. Include [the device profile](profiles/fm1_smk37.h) before any package
-   header in every C and C++ translation unit. Both products use the same
-   profile. For compiler flags, run `python3 build/profile.py fm1` or
+   header in every C and C++ translation unit. The shared profile reads `BR_PRODUCT_FM1` from JamesOS. For compiler flags, run `python3 build/profile.py fm1` or
    `python3 build/profile.py smk37`.
 3. The [default port](port/default/plaits_port.h) supplies a 44.1 kHz
    configuration with polyphony. To use your own, provide
@@ -105,6 +104,12 @@ the drum and modal engines through their C++ headers.
    with a `uint32_t crc` before starting audio. A zero return indicates
    failure. Use [the C interface](plaits_c_api.h) to initialise each voice,
    start a note and render audio.
+
+On FM-1, `FM1_SIX_OP_PACK_BANKS=1` stores the 96 six-operator factory
+patches in three indexed banks and expands each patch when first selected.
+SMK-37 Pro and standalone builds default to the original banks. If you edit
+the factory patches in `upstream/plaits/resources.cc`, regenerate the index
+with `python3 tools/pack_fm_banks.py --write`.
 
 The integrated waves are included in packed form. If you edit the wave
 samples in `upstream/plaits/resources.cc`, regenerate the packed data with
