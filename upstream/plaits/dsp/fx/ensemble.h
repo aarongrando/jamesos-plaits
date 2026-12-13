@@ -60,16 +60,34 @@ class Ensemble {
   
   __attribute__((always_inline)) inline void Process(
       float* left, float* right, size_t size, bool with_aux = true) {
+    auto copy = [](float* l, float* r, float* dest, size_t n) {
+      for (size_t i = 0; i < n; ++i) {
+        *dest++ = l[i];
+        *dest++ = r[i];
+      }
+    };
+    ProcessWithInput(left, right, size, with_aux, copy);
+  }
+
+  // Let the upstream filter write each stereo pair to the delay as
+  // it computes the dry mix. A plain Process call uses a copy instead.
+  template<class Writer>
+  __attribute__((always_inline)) inline void ProcessWithInput(
+      float* left, float* right, size_t size, bool with_aux, Writer writer) {
     // Write up to a block at once. The delay never reaches back more
     // than 369 frames, so a 480-frame ring leaves room for the whole
     // block without overwriting any sample needed by a pending tap.
     while (size > 32) {
+      writer(left, right, buffer_ + 2 * pos_, 32);
       ProcessBlock(left, right, 32, with_aux);
       left += 32;
       right += 32;
       size -= 32;
     }
-    if (size) ProcessBlock(left, right, size, with_aux);
+    if (size) {
+      writer(left, right, buffer_ + 2 * pos_, size);
+      ProcessBlock(left, right, size, with_aux);
+    }
   }
 
  private:
@@ -87,14 +105,6 @@ class Ensemble {
     // Mirror the first 32 frames in the tail of the allocated buffer. Each
     // modulation run can then read all three taps as contiguous stereo pairs.
     constexpr uint32_t period = 480;
-    float* dest = buffer + 2 * pos;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(4)
-#endif
-    for (size_t i = 0; i < size; ++i) {
-      *dest++ = left[i];
-      *dest++ = right[i];
-    }
     if (__builtin_expect(pos < 32, 0)) {
       for (size_t i = pos; i < std::min<size_t>(pos + size, 32); ++i) {
         buffer[2 * (period + i)] = buffer[2 * i];

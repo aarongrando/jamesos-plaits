@@ -71,6 +71,7 @@
       "-post-RA-scheduler"
     ],
     "upstream/plaits/dsp/engine2/virtual_analog_vcf_engine.cc": [
+      "-misched-prera-direction=bottomup",
       "-post-RA-scheduler"
     ],
     "upstream/plaits/dsp/engine2/wave_terrain_engine.cc": [

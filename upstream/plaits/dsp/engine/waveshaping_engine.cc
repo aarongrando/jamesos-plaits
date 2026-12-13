@@ -68,10 +68,10 @@ static inline float ShaperPosition(float value) {
 static inline float FoldPosition(float index) {
   static_assert(LUT_FOLD_SIZE == 516 && LUT_FOLD_2_SIZE == 516,
                 "fold table geometry");
-  if (__builtin_expect(index > -1.0f / 512.0f && index < 513.0f / 512.0f, 1)) {
+  if (__builtin_expect(index > -1.0f && index < 513.0f, 1)) {
     return index;
   }
-  return index > 0.0f ? 1.0f : 0.0f;
+  return index > 0.0f ? 512.0f : 0.0f;
 }
 
 static inline __attribute__((always_inline)) float ShapeToFold(
@@ -80,8 +80,16 @@ static inline __attribute__((always_inline)) float ShapeToFold(
   MAKE_INTEGRAL_FRACTIONAL(ws_index);
   const int offset = ws_index_integral & 255;
 
-  const int16_t* a = lookup_table_i16_table[shape_integral] + offset;
-  const int16_t* b = lookup_table_i16_table[shape_integral + 1] + offset;
+  const int16_t* const* rows = lookup_table_i16_table + shape_integral;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Keep each address shared by the adjacent reads.
+  __asm__("" : "+r"(rows));
+#endif
+  const int16_t* a = rows[0] + offset;
+  const int16_t* b = rows[1] + offset;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __asm__("" : "+r"(a), "+r"(b));
+#endif
   const float x = a[0] + (a[1] - a[0]) * ws_index_fractional;
   const float dy = (b[1] - b[0]) * ws_index_fractional;
   float mix;
@@ -94,7 +102,8 @@ static inline __attribute__((always_inline)) float ShapeToFold(
 #else
   mix = x + ((b[0] + dy) - x) * shape_fractional;
 #endif
-  return mix * (gain * (1.0f / 32768.0f)) + 0.5f;
+  // Center the bipolar result in the 512-interval fold table.
+  return mix * gain + 256.0f;
 }
 
 static __attribute__((noinline)) float BoundedFoldPosition(
@@ -106,7 +115,7 @@ float Tame(float f0, float harmonics, float order) {
   f0 *= harmonics;
   float max_f = 0.5f / order;
   float max_amount = 1.0f - (f0 - max_f) / (0.5f - max_f);
-  CONSTRAIN(max_amount, 0.0f, 1.0f);
+  max_amount = FiniteClamp(max_amount, 0.0f, 1.0f);
   return max_amount * max_amount * max_amount;
 }
 
@@ -153,20 +162,22 @@ void WaveshapingEngine::Render(
       &previous_shape_,
       0.5f + (parameters.harmonics - 0.5f) * shape_amount_attenuation,
       size);
+  // Ramp in fold table units. The Q15 normalization and table size
+  // combine to 512 / 32768. Scaling by this power of two preserves the
+  // rounded increments and additions over the gain range.
   ParameterInterpolator wf_gain_modulation(
       &previous_wavefolder_gain_,
-      0.03f + 0.46f * wavefolder_gain * wavefolder_gain_attenuation,
+      (0.03f + 0.46f * wavefolder_gain * wavefolder_gain_attenuation) *
+          (1.0f / 64.0f),
       size);
-  // Keep both table interpolations in raw Q15 units. Differences of
-  // adjacent entries fit in an int and convert exactly to float. Fold the
-  // power-of-two normalization into the common gain.
+  // Differences of adjacent Q15 entries convert exactly to float.
   const auto folder_index = [&](float sample) __attribute__((always_inline)) {
     const float shape = shape_modulation.Next() * 3.9999f;
     const float gain = wf_gain_modulation.Next();
     const float position = 127.0f * sample + 128.0f;
     // A nonnegative shaper address interpolates between signed Q15
-    // entries. With gain at most 0.49 there is headroom on both sides
-    // of the fold table, including float ramp rounding. Test the sign
+    // entries. The original gain has a 0.49 maximum, leaving headroom
+    // at both ends after rounding the ramp. Test the sign
     // and the 2^31 conversion limit together in binary32. Negative
     // addresses extrapolate and need the full stencil check.
     uint32_t bits;
@@ -179,7 +190,7 @@ void WaveshapingEngine::Render(
   if (!render_aux) {
     for (size_t i = 0; i < size; ++i) {
       const float index = folder_index(out[i]);
-      out[i] = InterpolateHermite(lut_fold + 1, index, 512.0f);
+      out[i] = InterpolateHermite(lut_fold + 1, index, 1.0f);
     }
     return;
   }
@@ -192,14 +203,15 @@ void WaveshapingEngine::Render(
   for (size_t i = 0; i < size; ++i) {
     const float index = folder_index(out[i]);
     float fold = InterpolateHermite(
-        lut_fold + 1, index, 512.0f);
+        lut_fold + 1, index, 1.0f);
+    const float triangle = aux[i];
+    out[i] = fold;
     float fold_2 = -InterpolateHermite(
-        lut_fold_2 + 1, index, 512.0f);
+        lut_fold_2 + 1, index, 1.0f);
     
     // The triangle is bipolar. Its quarter-scale phase lies inside
     // the positive sine table range, including the BLEP corrections.
-    float sine = SineNoWrap(aux[i] * 0.25f + 0.5f);
-    out[i] = fold;
+    float sine = SineNoWrap(triangle * 0.25f + 0.5f);
     {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang fp reassociate(off)

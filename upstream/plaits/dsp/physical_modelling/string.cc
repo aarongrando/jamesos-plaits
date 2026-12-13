@@ -53,7 +53,6 @@ PLAITS_COLD_INIT_ATTR void String::Init(BufferAllocator* allocator) {
 void String::Reset() {
   string_.Reset();
   stretch_.Reset();
-  iir_damping_filter_.Init();
   svf_state_1_ = svf_state_2_ = 0.0f;
   dc_pole_ = 1.0f - 20.0f / kSampleRate;
   dc_x_ = 0.0f;
@@ -112,7 +111,7 @@ void String::ProcessInternal(
     float f0, const Parameters& p,
     const float* in, float* out, size_t size) {
   float delay = 1.0f / f0;
-  CONSTRAIN(delay, 4.0f, kDelayLineSize - 4.0f);
+  delay = FiniteClamp(delay, 4.0f, kDelayLineSize - 4.0f);
   
   // If there is not enough delay time in the delay line, we play at the
   // lowest possible note and we upsample on the fly with a shitty linear
@@ -129,13 +128,13 @@ void String::ProcessInternal(
   {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang fp reassociate(off)
-    damping_f = min(f0 * p.pitch_high * p.pitch_low, 0.499f);
+    damping_f = FiniteMin(f0 * p.pitch_high * p.pitch_low, 0.499f);
 #else
     damping_f = min(f0 * (p.pitch_high * p.pitch_low), 0.499f);
 #endif
     damping_f += p.to_infinite * (0.4999f - damping_f);
   }
-  iir_damping_filter_.set_f_q<FREQUENCY_FAST>(damping_f, 0.5f);
+
   const float damping_compensation = p.compensation;
   ParameterInterpolator delay_modulation(
       &delay_, delay * damping_compensation, size);
@@ -145,7 +144,7 @@ void String::ProcessInternal(
   const float ap_gain = p.ap_gain;
   const float bridge_curving = p.bridge_curving;
   float stretch_correction = (160.0f / kSampleRate) * delay;
-  CONSTRAIN(stretch_correction, 1.0f, 2.1f);
+  stretch_correction = FiniteClamp(stretch_correction, 1.0f, 2.1f);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   float stretch_offset = p.stretch_factor * stretch_correction;
   if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
@@ -158,8 +157,15 @@ void String::ProcessInternal(
   // moving its cursor back. Its two newest entries are the SRC history.
   float* const line = string_.line();
   size_t write_ptr = string_.write_ptr();
-  float out_1 = string_.ReadInteger(2);
-  float out_0 = string_.ReadInteger(1);
+  float out_1 = 0.0f, out_0 = 0.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // At full rate the target computes Crossfade(a, b, 1) as b.
+  if (__builtin_expect(src_ratio != 1.0f, 0))
+#endif
+  {
+    out_1 = string_.ReadInteger(2);
+    out_0 = string_.ReadInteger(1);
+  }
 
   // A freshly rotated pitch-history slot can be zero. No resonator step
   // occurs in this block, and the interpolated output is constant.
@@ -183,9 +189,14 @@ void String::ProcessInternal(
   float dc_x = dc_x_;
   float dc_y = dc_y_;
   const float dc_pole = dc_pole_;
-  const float g = iir_damping_filter_.g();
-  const float r = iir_damping_filter_.r();
-  const float h = iir_damping_filter_.h();
+  const float g = OnePole::tan<FREQUENCY_FAST>(damping_f);
+  const float r = 2.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Match LLVM's relaxed-FP grouping of the fixed-Q Svf denominator.
+  const float h = PositiveReciprocal(1.0f + (r + g) * g);
+#else
+  const float h = PositiveReciprocal(1.0f + r * g + g * g);
+#endif
   float* const stretch_line = stretch_.line();
   size_t stretch_write_ptr = stretch_.write_ptr();
   uint32_t rng = 0;
@@ -272,7 +283,11 @@ void String::ProcessInternal(
         out_1 = out_0;
         out_0 = s;
       }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      out[n] += full_rate ? out_0 : Crossfade(out_1, out_0, src_phase);
+#else
       out[n] += Crossfade(out_1, out_0, full_rate ? 1.0f : src_phase);
+#endif
     }
   };
   if (src_ratio == 1.0f) {
@@ -282,13 +297,82 @@ void String::ProcessInternal(
     // correction <= 2.1). Leave 0.1 sample for rounding across the block.
     // Keep advancing the noise filter and RNG for subsequent blocks.
     if (non_linearity == STRING_NON_LINEARITY_DISPERSION &&
-        noise_amount == 0.0f && size <= kMaxBlockSize &&
+        noise_amount == 0.0f && size == kBlockSize &&
         min(delay_, delay * damping_compensation) * stretch_point > 4.1f) {
 #pragma clang loop unroll_count(4)
       for (size_t n = 0; n < size; ++n) {
         step_noise();
       }
-      render(true, true);
+      if (__builtin_expect(delay_modulation.subsample(1.0f) == delay_, 0)) {
+        // A rounded step of zero keeps every tap fixed. The shortest
+        // main delay here exceeds 0.80 * 4.1 / 0.225 > 14 samples.
+        // Read one block before writing the main line, but update the
+        // shorter allpass line on every sample.
+        static_assert(kBlockSize <= 14, "Block exceeds the shortest main delay");
+        float wave[kBlockSize];
+        float ap_delay = delay_ * stretch_point;
+        __asm__("" : "+r"(ap_delay));
+        const float main_delay = delay_ - ap_delay * stretch_offset;
+        const size_t main_offset = static_cast<size_t>(main_delay);
+        const float frac = main_delay - static_cast<float>(main_offset);
+        const size_t ap_offset = static_cast<size_t>(ap_delay);
+        size_t main_read = write_ptr + main_offset;
+        float last = line[(main_read + 1) % kDelayLineSize];
+        // When all three cursors stay inside their lines, use fixed
+        // offsets for this block. Short allpass taps can feed back a
+        // value written earlier in the block, so keep the writes in order.
+        constexpr size_t kStretchSize = kDelayLineSize / 4;
+        const size_t read = main_read % kDelayLineSize;
+        const size_t ap_read = (stretch_write_ptr + ap_offset) % kStretchSize;
+        if (__builtin_expect(read >= kBlockSize - 1 &&
+            ap_read >= kBlockSize - 1 && stretch_write_ptr >= kBlockSize - 1, 1)) {
+          const float* main = line + read;
+          const float* tap = stretch_line + ap_read;
+          float* write = stretch_line + stretch_write_ptr;
+#pragma clang loop unroll(full)
+          for (int i = 0; i < static_cast<int>(kBlockSize); ++i) {
+            const float a = main[-i];
+            float sample = a + (last - a) * frac;
+            last = a;
+            __asm__("" : "+r"(sample));
+            const float feedback = tap[-i];
+            const float value = sample + ap_gain * feedback;
+            write[-i] = value;
+            wave[i] = -value * ap_gain + feedback;
+          }
+          stretch_write_ptr = (stretch_write_ptr - kBlockSize) % kStretchSize;
+        } else {
+#pragma clang loop unroll(disable)
+          for (size_t i = 0; i < kBlockSize; ++i) {
+            float a = line[main_read-- % kDelayLineSize];
+            float sample = a + (last - a) * frac;
+            last = a;
+            __asm__("" : "+r"(sample));
+            wave[i] = StretchLine::AllpassAt(
+                stretch_line, stretch_write_ptr, sample, ap_offset, ap_gain);
+          }
+        }
+#pragma clang loop unroll_count(2)
+        for (size_t i = 0; i < kBlockSize; ++i) {
+          float s = wave[i] + in[i];
+          if (__builtin_expect(__builtin_fabsf(s) > 20.0f, 0)) {
+            s = __builtin_copysignf(20.0f, s);
+          }
+          const float old_x = dc_x;
+          dc_x = s;
+          s = dc_y = dc_y * dc_pole + dc_x - old_x;
+          float hp = (s - r * s1 - g * s1 - s2) * h;
+          float bp = g * hp + s1;
+          s1 = g * hp + bp;
+          float lp = g * bp + s2;
+          s2 = g * bp + lp;
+          line[write_ptr] = lp;
+          write_ptr = StringLine::Previous(write_ptr);
+          out[i] += lp;
+        }
+      } else {
+        render(true, true);
+      }
     } else {
       render(true, false);
     }

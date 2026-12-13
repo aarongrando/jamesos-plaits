@@ -96,7 +96,7 @@ class GrainEnvelope {
       if (__builtin_fabsf(phase) >= 1.0f) {
         target_amplitude = 0.0f;
       } else {
-        float e = ReadWrappedSine<true>(0.5f * phase + 1.25f);
+        float e = ReadOffsetSine<true>(0.5f * phase + 1.25f);
         target_amplitude = 0.5f * (e + 1.0f);
       }
     } else {
@@ -299,8 +299,18 @@ class SwarmVoice {
     const float linear_amount = rank_ * (rank_ + 0.01f) * spread * 0.25f;
     f0 *= 1.0f + linear_amount;
 
-    saw_.Render(f0, amplitude, saw, size);
-    sine_.Render(f0, amplitude, sine, size);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Let both oscillators share the normal-size dispatch. This also
+    // lets the compiler use constant divisors on the wrapping saw path.
+    if (__builtin_expect(size == kBlockSize, 1)) {
+      saw_.Render(f0, amplitude, saw, kBlockSize);
+      sine_.Render(f0, amplitude, sine, kBlockSize);
+    } else
+#endif
+    {
+      saw_.Render(f0, amplitude, saw, size);
+      sine_.Render(f0, amplitude, sine, size);
+    }
   };
   
  private:

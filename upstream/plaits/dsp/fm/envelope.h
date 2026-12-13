@@ -126,6 +126,7 @@ class Envelope {
     return Render(gate, 1.0f, 1.0f, 1.0f);
   }
   
+  template<bool forward = false>
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   __attribute__((always_inline))
 #endif
@@ -148,6 +149,9 @@ class Envelope {
     // update is evaluated exactly as below; anything else takes the full path
     // with untouched state.
     if (steady_ && gate == steady_gate_) {
+      // SixOpEngine advances DX envelopes with nonnegative increments
+      // and bounded controls. Once pinned, phase cannot fall below 1.
+      if (forward) return cached_value_;
       const float p = phase_ + increment_[stage_] * rate * \
           (stage_ == num_stages - 1 ? release_scale : ad_scale);
       if (p >= 1.0f) {

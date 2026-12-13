@@ -164,7 +164,7 @@ class Oscillator {
         const float dw = (pw - width) / 12.0f;
         float phase = phase_;
         float value = next_sample_;
-#pragma clang loop unroll_count(3)
+#pragma clang loop unroll_count(6)
         for (int j = 0; j < 12; ++j) {
           *out++ = 2.0f * value - 1.0f;
           f += df;

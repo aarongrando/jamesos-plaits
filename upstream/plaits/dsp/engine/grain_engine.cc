@@ -84,17 +84,26 @@ void GrainEngine::Render(
     float state = dc_state;
     const auto process = [&](float& sample) __attribute__((always_inline)) {
       const float in = sample;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // R3 rounds the product before adding it to the accumulator.
+      __asm__("%0 += %1 * %2 (f)" : "+r"(state) : "r"(in), "r"(g));
+      state *= gi;
+      sample = in - state;
+      __asm__("%0 += %1 * %2 (f)" : "+r"(state) : "r"(sample), "r"(g));
+#else
       const float lp = (g * in + state) * gi;
       state = g * (in - lp) + lp;
       sample = in - lp;
+#endif
     };
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Full 12-frame groups use the same unrolled kernel.
-    while (size >= kBlockSize) {
+    // Unroll the common block length. Longer or shorter calls use
+    // the same recurrence and preserve its rounding at every frame.
+    if (size == kBlockSize) {
 #pragma clang loop unroll(full)
       for (size_t i = 0; i < kBlockSize; ++i) process(samples[i]);
-      size -= kBlockSize;
-      samples += kBlockSize;
+      dc_state = state;
+      return;
     }
 #pragma clang loop unroll(disable)
 #endif

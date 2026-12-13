@@ -85,13 +85,13 @@ class Voice {
 
     sample_rate_ = sample_rate;
     one_hz_ = 1.0f / sample_rate;
-    a0_ = 55.0f / sample_rate;
+    a0_ = 0.25f * (55.0f / sample_rate);
 
     const float envelope_scale = kLegacySampleRate * one_hz_;
 
     for (int i = 0; i < num_operators; ++i) {
       operator_[i].Reset();
-      operator_envelope_[i].Init(envelope_scale);
+      control_[i].envelope.Init(envelope_scale);
     }
     pitch_envelope_.Init(envelope_scale);
     
@@ -127,28 +127,30 @@ class Voice {
       const Patch::Operator& op = patch_->op[i];
 
       int level = OperatorLevel(op.level);
-      operator_envelope_[i].Set(op.envelope.rate, op.envelope.level, level,
+      control_[i].envelope.Set(op.envelope.rate, op.envelope.level, level,
           kLegacySampleRate * one_hz_);
     
       // The level increase caused by keyboard scaling plus velocity
       // scaling should not exceed this number - otherwise it would be
       // equivalent to have an operator with a level above 99.
-      level_headroom_[i] = float(127 - level);
+      // Store headroom, key offset and brightness in envelope units.
+      // The factor of 1/8 is exact for the DX level and key ranges.
+      control_[i].headroom = float(127 - level) * 0.125f;
 
       // A positive ratio follows pitch. On R3 a negative entry stores
       // the fixed frequency, already normalized to the sample rate.
       const float ratio = FrequencyRatio(op);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      ratios_[i] = op.mode == 0 ? ratio : -one_hz_ * ratio;
+      control_[i].ratio = op.mode == 0 ? ratio : -one_hz_ * ratio;
 #else
-      ratios_[i] = op.mode == 0 ? ratio : -ratio;
+      control_[i].ratio = op.mode == 0 ? ratio : -ratio;
 #endif
 
       // These are invariant for a loaded patch and can be reused for every
       // render until the next SetPatch/Setup.
-      operator_scaling_[i].amp_mod_sensitivity =
+      control_[i].amp_mod_sensitivity =
           AmpModSensitivity(op.amp_mod_sensitivity);
-      operator_scaling_[i].brightness_mask =
+      control_[i].brightness_mask =
           algorithms_->is_modulator(patch_->algorithm, i) ? ~0u : 0u;
     }
     scaling_dirty_ = true;
@@ -157,7 +159,7 @@ class Voice {
   }
   
   inline float op_level(int i) const {
-    return level_[i];
+    return control_[i].level;
   }
   
   inline void Render(
@@ -182,7 +184,7 @@ class Voice {
   /* Only SixOp's own allocator supplies the disjoint scratch contract. */
   inline void RenderSixOp(const Parameters& parameters, float* temp, size_t size) {
     float* buffers[4] = { temp, temp + size, temp + 2 * size, temp + 2 * size };
-    RenderBlock<true>(parameters, buffers, size);
+    RenderBlock<true, true>(parameters, buffers, size);
   }
 #endif
   inline void Render(
@@ -205,7 +207,10 @@ class Voice {
  private:
   // Keep the allocator contract known when compiling the SixOp path.
   // The general entry point still takes the caller's disjointness flag.
-  template<bool internal_six>
+  // Only SixOpEngine supplies bounded keyboard and envelope controls.
+  // A generic caller can have disjoint buffers and still need the full
+  // envelope update for a negative rate.
+  template<bool internal_six, bool forward = false>
   inline void RenderBlock(
       const Parameters& parameters,
       float* buffers[4],
@@ -233,13 +238,13 @@ class Voice {
     // Apply LFO and pitch envelope modulations.
     const float pitch_envelope = sustain
         ? pitch_envelope_.RenderAtSample(envelope_sample, gate_duration)
-        : pitch_envelope_.Render(
+        : pitch_envelope_.Render<forward>(
               parameters.gate,
               envelope_rate,
               ad_scale,
               r_scale);
     const float pitch_mod = pitch_envelope + parameters.pitch_mod;
-    const float f0 = a0_ * 0.25f * stmlib::SemitonesToRatioSafe(
+    const float f0 = a0_ * stmlib::SemitonesToRatioSafe(
         parameters.note - 9.0f + pitch_mod * 12.0f);
     
     // Sample the note and velocity (used for scaling) only when a trigger
@@ -281,17 +286,17 @@ class Voice {
     if (scaling_dirty_) {
       for (int i = 0; i < num_operators; ++i) {
         const Patch::Operator& op = patch_->op[i];
-        operator_scaling_[i].rate = RateScaling(note_, op.rate_scaling);
-        operator_scaling_[i].key_offset =
-            KeyboardScaling(note_, op.keyboard_scaling) + normalized_velocity_ *
-            float(op.velocity_sensitivity);
+        control_[i].rate = RateScaling(note_, op.rate_scaling);
+        control_[i].key_offset =
+            (KeyboardScaling(note_, op.keyboard_scaling) + normalized_velocity_ *
+            float(op.velocity_sensitivity)) * 0.125f;
       }
       scaling_dirty_ = false;
     }
 
     // Only modulators receive brightness. Select the exact float bits
     // with the mask prepared alongside the patch's other constants.
-    const float mod_brightness = (parameters.brightness - 0.5f) * 32.0f;
+    const float mod_brightness = (parameters.brightness - 0.5f) * 4.0f;
     uint32_t brightness_bits;
     __builtin_memcpy(&brightness_bits, &mod_brightness, sizeof brightness_bits);
     // Compute frequencies and amplitudes.
@@ -301,31 +306,33 @@ class Voice {
     float* const a = f + num_operators;
     for (int i = 0; i < num_operators; ++i) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      f[i] = ratios_[i] < 0.0f ? -ratios_[i] : f0 * ratios_[i];
+      // With nonnegative f0 only the intended term can be positive.
+      // A negative ratio encodes a fixed frequency.
+      f[i] = FiniteMax(f0 * control_[i].ratio, -control_[i].ratio);
 #else
-      f[i] = ratios_[i] * (ratios_[i] < 0.0f ? -one_hz_ : f0);
+      f[i] = control_[i].ratio * (control_[i].ratio < 0.0f ? -one_hz_ : f0);
 #endif
 
-      const float rate_scaling = operator_scaling_[i].rate;
+      const float rate_scaling = control_[i].rate;
       float level = sustain
-          ? operator_envelope_[i].RenderAtSample(envelope_sample, gate_duration)
-          : operator_envelope_[i].Render(
+          ? control_[i].envelope.RenderAtSample(envelope_sample, gate_duration)
+          : control_[i].envelope.template Render<forward>(
                 parameters.gate,
                 envelope_rate * rate_scaling,
                 ad_scale,
                 r_scale);
-      const float key_offset = operator_scaling_[i].key_offset;
-      const uint32_t masked = brightness_bits & operator_scaling_[i].brightness_mask;
+      const float key_offset = control_[i].key_offset;
+      const uint32_t masked = brightness_bits & control_[i].brightness_mask;
       float brightness;
       __builtin_memcpy(&brightness, &masked, sizeof brightness);
 
-      level += 0.125f * std::min(
+      level += FiniteMin(
           key_offset + brightness,
-          level_headroom_[i]);
+          control_[i].headroom);
       
-      level_[i] = level;
+      control_[i].level = level;
       
-      const float sensitivity = operator_scaling_[i].amp_mod_sensitivity;
+      const float sensitivity = control_[i].amp_mod_sensitivity;
 #ifdef FAST_OP_LEVEL_MODULATION
       const float level_mod = 1.0f - sensitivity * parameters.amp_mod;
       a[i] = Pow2Fast<2>(-14.0f + level) * level_mod;
@@ -349,56 +356,63 @@ class Voice {
     const RenderFn try_zero_feedback = internal_six && num_operators == 6 &&
         feedback == 0 && size == 24u ? &RenderOperators<1, 0, false> : nullptr;
 #endif
-    for (int i = 0; i < num_operators; ) {
-      const auto& call = calls[i];
+    auto op = operator_;
+    const auto* const end = op + num_operators;
+    auto target = f;
+    do {
+      const auto& call = *calls;
 #if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
-      if (__builtin_expect(call.render_fn == try_zero_feedback, 0) &&
-          TryRenderFeedbackZero(&operator_[i], &f[i], &a[i], feedback_state_,
-                                buffers[call.output_index], size)) {
-        i += call.n;
-        continue;
-      }
+      const bool rendered =
+          __builtin_expect(call.render_fn == try_zero_feedback, 0) &&
+          TryRenderFeedbackZero(op, target, target + num_operators,
+                                feedback_state_, buffers[call.output_index], size);
+      if (!rendered)
 #endif
-      (*call.render_fn)(
-          &operator_[i],
-          &f[i],
-          &a[i],
-          feedback_state_,
-          feedback,
-          buffers[call.input_index],
-          buffers[call.output_index],
-          size);
-      i += call.n;
-    }
+      {
+        (*call.render_fn)(
+            op,
+            target,
+            target + num_operators,
+            feedback_state_,
+            feedback,
+            buffers[call.input_index],
+            buffers[call.output_index],
+            size);
+      }
+      const int span = call.n;
+      op += span;
+      target += span;
+      calls += span;
+    } while (op != end);
   }
   
   const Algorithms<num_operators>* algorithms_;
   float sample_rate_;
   float one_hz_;
-  float a0_;
+  float a0_;  // Includes the quarter-rate factor used in RenderBlock.
   
   bool gate_;
 
   Operator operator_[num_operators];
-  OperatorEnvelope operator_envelope_[num_operators];
   PitchEnvelope pitch_envelope_;
   
   float normalized_velocity_;
   float note_;
 
-  struct OperatorScaling {
+  // Walk the envelope and its block-rate controls with one pointer.
+  struct OperatorControl {
+    OperatorEnvelope envelope;
+    float ratio;
+    float headroom;
+    float level;
     float rate;
     float key_offset;
     float amp_mod_sensitivity;
     uint32_t brightness_mask;
   };
-  OperatorScaling operator_scaling_[num_operators];
+  OperatorControl control_[num_operators];
   bool scaling_dirty_;
-  
-  float ratios_[num_operators];
-  float level_headroom_[num_operators];
-  float level_[num_operators];
-  
+
   float feedback_state_[2];
   
   const Patch* patch_;

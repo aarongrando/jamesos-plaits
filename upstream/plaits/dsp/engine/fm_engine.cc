@@ -50,8 +50,12 @@ static inline __attribute__((always_inline)) float FmSine(
   // Keep the phase word intact for the two table lookups on R3.
   __asm__("" : "+r"(phase));
 #endif
-  return SinePhaseWord(phase);
+  return SinePhaseWord<true>(phase);
 }
+
+// Interpolate frequencies in phase units. The power-of-two scale
+// changes only the exponent for the bounded pitches and their ramps.
+constexpr float kPhaseUnits = 4294967296.0f;
 
 PLAITS_COLD_INIT_ATTR void FMEngine::Init(BufferAllocator* allocator) {
   carrier_phase_ = 0;
@@ -61,8 +65,8 @@ PLAITS_COLD_INIT_ATTR void FMEngine::Init(BufferAllocator* allocator) {
   // has a previous group of oversamples on the first render.
   carrier_fir_ = sub_fir_ = 0.0f;
 
-  previous_carrier_frequency_ = a0;
-  previous_modulator_frequency_ = a0;
+  previous_carrier_frequency_ = a0 * kPhaseUnits;
+  previous_modulator_frequency_ = a0 * kPhaseUnits;
   previous_amount_ = 0.0f;
   previous_feedback_ = 0.0f;
   previous_sample_ = 0.0f;
@@ -97,9 +101,11 @@ void FMEngine::Render(
   hf_taming *= hf_taming;
   
   ParameterInterpolator carrier_frequency(
-      &previous_carrier_frequency_, NoteToFrequency(note), size);
+      &previous_carrier_frequency_, NoteToFrequency(note) * kPhaseUnits, size);
   ParameterInterpolator modulator_frequency(
-      &previous_modulator_frequency_, target_modulator_frequency, size);
+      &previous_modulator_frequency_,
+      target_modulator_frequency * kPhaseUnits,
+      size);
   ParameterInterpolator amount_modulation(
       &previous_amount_,
       2.0f * parameters.timbre * parameters.timbre * hf_taming,
@@ -140,11 +146,9 @@ void FMEngine::Render(
 #endif
       const float amount = amount_modulation.Next();
       const float feedback = feedback_modulation.Next();
-      const float carrier_f = carrier_frequency.Next();
-      const float modulator_f = modulator_frequency.Next();
       const uint32_t carrier_increment = static_cast<uint32_t>(
-          4294967296.0f * carrier_f);
-      const float modulator_step = 4294967296.0f * modulator_f;
+          carrier_frequency.Next());
+      const float modulator_step = modulator_frequency.Next();
       const float amount_pm = amount * 67108864.0f;
       const float sub_pm = amount * 16777216.0f;
       const float phase_feedback = 0.5f * feedback * feedback;

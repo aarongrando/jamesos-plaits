@@ -64,14 +64,9 @@ class SuperSquareOscillator {
         ? (0.51f + 0.98f * shape)
         : 1.0f + 16.0f * (shape - 0.5f) * (shape - 0.5f);
 
-    if (master_frequency >= kMaxFrequency) {
-      master_frequency = kMaxFrequency;
-    }
-    
-    if (frequency >= kMaxFrequency) {
-      frequency = kMaxFrequency;
-    }
-    
+    master_frequency = FiniteMin(master_frequency, kMaxFrequency);
+    frequency = FiniteMin(frequency, kMaxFrequency);
+
     stmlib::ParameterInterpolator master_fm(
         &master_frequency_, master_frequency, size);
     stmlib::ParameterInterpolator fm(&slave_frequency_, frequency, size);
@@ -84,6 +79,28 @@ class SuperSquareOscillator {
     // Until the next half-cycle edge or master reset, emit the pending
     // sample and queue the constant level (2 * boundary - 1, zero or one).
     float boundary = high ? 1.0f : 0.5f;
+    float plateau = high ? 1.0f : 0.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Both ramps are bounded by their endpoints, up to rounding.
+    // With each frequency capped at 0.25, 0.0001 covers the error
+    // in twelve frequency and phase additions. If neither oscillator
+    // reaches an edge, keep the exact additions and fill the plateau.
+    if (__builtin_expect(
+            size == 12 &&
+            master_phase + 12.0f * FiniteMax(master_frequency_, master_frequency)
+                < 0.9999f &&
+            slave_phase + 12.0f * FiniteMax(slave_frequency_, frequency)
+                < boundary - 0.0001f, 0)) {
+#pragma clang fp reassociate(off)
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 12; ++i) {
+        master_phase += master_fm.Next();
+        slave_phase += fm.Next();
+        *out++ = 2.0f * next_sample - 1.0f;
+        next_sample = plateau;
+      }
+    } else
+#endif
     while (size--) {
       bool reset = false;
       bool transition_during_reset = false;
@@ -97,10 +114,10 @@ class SuperSquareOscillator {
 
       master_phase += master_frequency;
       const float advanced = slave_phase + slave_frequency;
-      if (__builtin_expect(master_phase < 1.0f &&
-                           advanced < boundary, 1)) {
+      if (__builtin_expect(advanced < boundary &&
+                           master_phase < 1.0f, 1)) {
         slave_phase = advanced;
-        next_sample = boundary + boundary - 1.0f;
+        next_sample = plateau;
         *out++ = 2.0f * this_sample - 1.0f;
         continue;
       }
@@ -124,21 +141,18 @@ class SuperSquareOscillator {
       }
       
       slave_phase = advanced;
-      while (transition_during_reset || !reset) {
-        if (!high) {
-          if (slave_phase < 0.5f) {
-            break;
-          }
+      // With increments capped at a quarter cycle the advanced phase
+      // stays below 1.5. A wrap therefore leaves it below the rising
+      // edge, so neither edge needs to be visited twice.
+      if (transition_during_reset || !reset) {
+        if (!high && slave_phase >= 0.5f) {
           float t = (slave_phase - 0.5f) / slave_frequency;
           this_sample += stmlib::ThisBlepSample(t);
           next_sample += stmlib::NextBlepSample(t);
           high = true;
         }
       
-        if (high) {
-          if (slave_phase < 1.0f) {
-            break;
-          }
+        if (high && slave_phase >= 1.0f) {
           slave_phase -= 1.0f;
           float t = slave_phase / slave_frequency;
           this_sample -= stmlib::ThisBlepSample(t);
@@ -152,6 +166,7 @@ class SuperSquareOscillator {
         high = false;
       }
     
+      plateau = high ? 1.0f : 0.0f;
       boundary = high ? 1.0f : 0.5f;
       next_sample += slave_phase < 0.5f ? 0.0f : 1.0f;
       *out++ = 2.0f * this_sample - 1.0f;

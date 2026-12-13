@@ -81,51 +81,56 @@ void StringEngine::Render(
   f0_[active_string_] = f0;
   f0_delay_.Write(f0);
 
-  // ExciteLowPass only declares a fixed point after the noise burst.
-  // The summed auxiliary sample then stays constant until a trigger,
-  // even while pitch, damping or dispersion move. Keep the original
-  // voice order, including the silent filter's skipped addition.
-  static_assert(kNumStrings == 3, "check all voices before reusing excitation");
+  // After its noise burst, each excitation filter can settle to a
+  // constant. Sum the leading settled voices once. Stop at the first
+  // changing voice so later additions keep their original rounding
+  // order, including the silent filter's skipped addition.
   // Overlapping outputs require the original interleaved additions.
   const uintptr_t main_addr = reinterpret_cast<uintptr_t>(out);
   const uintptr_t aux_addr = reinterpret_cast<uintptr_t>(aux);
   const uintptr_t gap = main_addr < aux_addr ?
       aux_addr - main_addr : main_addr - aux_addr;
-  const bool held = triggered < 0 && size <= kMaxBlockSize &&
-      gap >= size * sizeof(float) &&
-      voice_[0].excitation_held() && voice_[1].excitation_held() &&
-      voice_[2].excitation_held();
   float excitation = 0.0f;
-  if (held) {
+  int held_count = 0;
+  if (triggered < 0 && size <= kMaxBlockSize && gap >= size * sizeof(float)) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang fp reassociate(off)
 #endif
-    for (int i = 0; i < kNumStrings; ++i) {
-      const float sample = voice_[i].excitation_sample();
-      if (sample != 0.0f) excitation += sample;
+    while (held_count < kNumStrings && voice_[held_count].excitation_held()) {
+      const float value = voice_[held_count].excitation_sample();
+      if (value != 0.0f) excitation += value;
+      ++held_count;
     }
   }
   
+  if (size == kBlockSize) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(full)
+#endif
+    for (size_t i = 0; i < kBlockSize; ++i) {
+      out[i] = 0.0f;
+      aux[i] = excitation;
+    }
+  } else {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang loop unroll_count(4)
 #endif
-  for (size_t i = 0; i < size; ++i) {
-    out[i] = 0.0f;
-    aux[i] = excitation;
+    for (size_t i = 0; i < size; ++i) {
+      out[i] = 0.0f;
+      aux[i] = excitation;
+    }
   }
-  
+
   const StringVoice::Controls controls(
       parameters.accent, parameters.harmonics,
       parameters.timbre * parameters.timbre, parameters.morph);
   const String::Parameters shared(
       controls.non_linearity, controls.brightness, controls.damping);
-  if (held) {
-    for (int i = 0; i < kNumStrings; ++i) {
-      voice_[i].RenderHeld(f0_[i], shared, out, size);
-    }
-    return;
-  }
   for (int i = 0; i < kNumStrings; ++i) {
+    if (i < held_count) {
+      voice_[i].RenderHeld(f0_[i], shared, out, size);
+      continue;
+    }
     voice_[i].RenderPrepared(
         i == triggered,
         f0_[i],

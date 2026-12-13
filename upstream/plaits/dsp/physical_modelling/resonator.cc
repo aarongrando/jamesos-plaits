@@ -274,27 +274,71 @@ void Resonator::Process(
   brightness *= 1.0f - damping * 0.3f;
   float q_loss = brightness * (2.0f - brightness) * 0.85f + 0.15f;
   
-  // A positive multiplier preserves the stiffness sign. Batch four
-  // consecutive modes while keeping the harmonic and Q steps in order.
-  float mode_a[kModeBatchSize];
+  // A positive multiplier preserves the stiffness sign.
   const float stiffness_decay = stiffness < 0.0f ? 0.93f : 0.98f;
-  auto advance_mode = [&](int i, int j) {
+  auto advance_mode = [&](int i) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang fp reassociate(off)
 #endif
     const float frequency = FiniteMin(harmonic * stretch_factor, 0.499f);
     coefficient_mode_f_[i] = frequency;
     coefficient_mode_q_[i] = 1.0f + frequency * q;
-    mode_a[j] = mode_amplitude_[i] * (1.0f - frequency * 2.0f);
     stretch_factor += stiffness;
     stiffness *= stiffness_decay;
     harmonic += f0;
     q *= q_loss;
   };
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_MODAL_DF_KERNEL_RAM
+  // Keep the harmonic and Q steps together. An incomplete final batch
+  // participates in cache checks but contributes no samples.
+  for (int i = 0; i < resolution_; ++i) {
+    advance_mode(i);
+  }
+  const int count = resolution_ / kModeBatchSize;
+  const bool full = size == kMaxBlockSize && disjoint;
+  bool decay = full && zero_block;
+  // The drive check already established a common history. For decay,
+  // require two positive zeros in every batch, since signed zeros
+  // change the state conversion and partial overlap can split histories.
+  if (decay) {
+    uint32_t history = 0;
+    for (int batch = 0; batch < count; ++batch) {
+      history |= FloatBits(mode_filters_[batch].input_x1_);
+      history |= FloatBits(mode_filters_[batch].input_x2_);
+    }
+    decay = history == 0;
+  }
+  if (__builtin_expect(full && (drive || decay), 1)) {
+    const bool zero_history = decay ||
+        (FloatBits(mode_filters_[0].input_x1_) |
+         FloatBits(mode_filters_[0].input_x2_)) == 0;
+    ResonatorSvf<kModeBatchSize>::RenderFreshBatches(
+        mode_filters_, count, coefficient_mode_f_, coefficient_mode_q_,
+        mode_amplitude_, coefficient_cache_, process_input, out, drive,
+        zero_history);
+  } else {
+    for (int batch = 0; batch < count; ++batch) {
+      const int offset = batch * kModeBatchSize;
+      float mode_a[kModeBatchSize];
+      for (int j = 0; j < kModeBatchSize; ++j) {
+        mode_a[j] = mode_amplitude_[offset + j] *
+            (1.0f - coefficient_mode_f_[offset + j] * 2.0f);
+      }
+      mode_filters_[batch].ProcessAndCache<FILTER_MODE_BAND_PASS, true>(
+          &coefficient_mode_f_[offset], &coefficient_mode_q_[offset],
+          mode_a, process_input, out, size, &coefficient_cache_[offset],
+          zero_block, drive);
+    }
+  }
+#else
+  float mode_a[kModeBatchSize];
   int offset = 0;
   for (int batch = 0; batch < resolution_ / kModeBatchSize; ++batch) {
     for (int j = 0; j < kModeBatchSize; ++j) {
-      advance_mode(offset + j, j);
+      advance_mode(offset + j);
+      mode_a[j] = mode_amplitude_[offset + j] *
+          (1.0f - coefficient_mode_f_[offset + j] * 2.0f);
     }
     mode_filters_[batch].ProcessAndCache<FILTER_MODE_BAND_PASS, true>(
         &coefficient_mode_f_[offset], &coefficient_mode_q_[offset],
@@ -304,8 +348,9 @@ void Resonator::Process(
   }
   // An incomplete batch contributes to the cache checks only.
   for (int i = offset; i < resolution_; ++i) {
-    advance_mode(i, i - offset);
+    advance_mode(i);
   }
+#endif
 
   verified_structure_ = key[1];
   coefficient_source_[0] = requested_f0;

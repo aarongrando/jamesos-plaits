@@ -8,8 +8,8 @@ integer controls, resampling and 16-bit audio.
 
 ## Performance on the unit
 
-At **396 MHz** on the FM-1, JamesOS Plaits uses **36.38% less render time**
-than original Plaits 1.2 with the controls moving and **45.69% less** with
+At **396 MHz** on the FM-1, JamesOS Plaits uses **41.00% less render time**
+than original Plaits 1.2 with the controls moving and **51.46% less** with
 them held. Both figures include OUT and AUX across all 24 engines.
 
 ### Render time across all 24 engines
@@ -19,10 +19,10 @@ is the sum of 24 engine times in **µs per output sample**. Lower is better.
 
 | Controls | Outputs used | Original Plaits 1.2 · 396 MHz | JamesOS Plaits · 396 MHz | Time saved |
 | --- | --- | ---: | ---: | ---: |
-| Swept | Both | 46.250 | **29.423** | 36.38% |
-| Swept | Main only | 46.236 | **24.781** | 46.40% |
-| Held | Both | 45.341 | **24.625** | 45.69% |
-| Held | Main only | 45.356 | **20.658** | 54.45% |
+| Swept | Both | 46.250 | **27.287** | 41.00% |
+| Swept | Main only | 46.236 | **22.874** | 50.53% |
+| Held | Both | 45.341 | **22.009** | 51.46% |
+| Held | Main only | 45.356 | **18.346** | 59.55% |
 
 Original Plaits always computes both signals. When a voice uses only OUT,
 JamesOS can skip work specific to AUX. These figures cover synthesis.
@@ -35,30 +35,30 @@ Render time saved by JamesOS compared with original Plaits 1.2 at 396 MHz.
 
 | Engine | Swept · both | Swept · main only | Held · both | Held · main only |
 | --- | ---: | ---: | ---: | ---: |
-| Analog VCF | 34.2% | 34.2% | 46.7% | 46.7% |
-| Phase Distortion | 49.2% | 67.2% | 53.7% | 69.6% |
-| FM Bank 1 | 36.8% | 36.8% | 35.1% | 35.1% |
-| FM Bank 2 | 37.8% | 37.8% | 38.4% | 38.4% |
-| FM Bank 3 | 32.8% | 32.8% | 39.2% | 39.1% |
-| Wave Terrain | 43.6% | 47.7% | 45.4% | 50.1% |
-| String Machine | 35.5% | 39.4% | 57.9% | 57.8% |
-| Chip Chord | 26.4% | 57.1% | 30.4% | 60.8% |
-| Dual Wave | 42.1% | 69.4% | 57.2% | 76.9% |
-| Wavefolder | 22.2% | 45.7% | 24.7% | 47.4% |
-| 2-op FM | 36.3% | 54.1% | 38.6% | 56.1% |
-| Formant | 26.0% | 63.8% | 48.5% | 73.3% |
-| Harmonic | 42.7% | 50.6% | 62.3% | 68.6% |
-| Wavetable | 17.5% | 17.4% | 39.4% | 39.1% |
-| Chords | 20.5% | 20.4% | 38.2% | 38.2% |
-| Speech | 42.9% | 42.9% | 18.1% | 18.0% |
-| Grain Cloud | 28.2% | 33.1% | 30.5% | 35.5% |
-| Filter Noise | 66.2% | 66.2% | 83.8% | 83.8% |
-| Particles | 46.8% | 46.7% | 46.6% | 46.6% |
-| String | 39.1% | 39.0% | 45.1% | 45.2% |
-| Modal | 22.2% | 22.2% | 45.3% | 45.3% |
-| Kick | 21.5% | 61.8% | 21.3% | 61.2% |
-| Snare | 37.9% | 64.5% | 45.0% | 68.5% |
-| Hi-hat | 38.0% | 71.9% | 42.0% | 74.1% |
+| Analog VCF | 38.1% | 38.1% | 54.5% | 54.5% |
+| Phase Distortion | 51.2% | 68.3% | 61.7% | 74.7% |
+| FM Bank 1 | 42.4% | 42.4% | 41.6% | 41.6% |
+| FM Bank 2 | 42.9% | 42.9% | 44.0% | 44.0% |
+| FM Bank 3 | 40.0% | 40.0% | 43.8% | 43.7% |
+| Wave Terrain | 45.3% | 50.1% | 49.8% | 55.0% |
+| String Machine | 41.9% | 45.4% | 66.3% | 66.1% |
+| Chip Chord | 39.9% | 61.9% | 43.5% | 65.6% |
+| Dual Wave | 45.5% | 70.5% | 65.1% | 79.4% |
+| Wavefolder | 27.2% | 50.5% | 29.7% | 52.5% |
+| 2-op FM | 41.4% | 56.3% | 43.8% | 58.2% |
+| Formant | 31.3% | 65.8% | 55.0% | 75.8% |
+| Harmonic | 45.1% | 53.0% | 64.7% | 71.9% |
+| Wavetable | 23.1% | 23.0% | 42.8% | 42.7% |
+| Chords | 29.0% | 28.9% | 54.1% | 54.2% |
+| Speech | 47.0% | 47.0% | 19.2% | 19.2% |
+| Grain Cloud | 35.9% | 43.3% | 37.5% | 44.9% |
+| Filter Noise | 67.6% | 67.7% | 84.3% | 84.3% |
+| Particles | 48.9% | 48.9% | 48.8% | 48.8% |
+| String | 44.0% | 44.0% | 55.3% | 55.3% |
+| Modal | 30.7% | 30.7% | 52.5% | 52.5% |
+| Kick | 23.0% | 62.4% | 23.0% | 62.1% |
+| Snare | 42.5% | 67.3% | 49.4% | 71.2% |
+| Hi-hat | 38.9% | 72.3% | 42.7% | 74.5% |
 
 ## Sound
 
@@ -92,7 +92,16 @@ the drum and modal engines through their C++ headers.
    separately after `-mllvm`. Use the manifest’s `-Os` overrides in place
    of the DSP default `-O3`. Keep the additive engine's unroll threshold
    at 150 on FM-1 and 100 on SMK-37 Pro.
-5. After clearing the audio pool, call `fm1_plaits_waves_init(&crc)` once
+5. For the R3 instruction schedule used by JamesOS, compile each DSP
+   source with `-save-temps=obj -mllvm -verify-machineinstrs`. Keep its
+   assembly file beside the object, using the source stem for the assembly
+   filename. Run the [scheduler](build/r3_schedule.py) before linking.
+   For example, with `additive_engine.s` in the object directory, run
+   `python3 build/r3_schedule.py /path/to/llvm/bin additive_engine.o additive_engine`.
+   The script uses pi32v2 LLVM's Clang and llvm-objdump, checks instruction
+   dependencies and replaces the object in place. Leave Python assertions
+   enabled. Skip this step for other architectures.
+6. After clearing the audio pool, call `fm1_plaits_waves_init(&crc)` once
    with a `uint32_t crc` before starting audio. A zero return indicates
    failure. Use [the C interface](plaits_c_api.h) to initialise each voice,
    start a note and render audio.

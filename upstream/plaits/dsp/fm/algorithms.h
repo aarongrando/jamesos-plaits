@@ -102,8 +102,9 @@ class Algorithms {
   
  private:
   struct RendererSpecs {
-    int n;
-    int modulation_source;
+    // The renderers use one to three operators and a signed source code.
+    uint8_t n;
+    int8_t modulation_source;
     bool additive;
     RenderFn render_fn;
   };

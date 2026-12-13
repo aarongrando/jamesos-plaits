@@ -91,19 +91,20 @@ void SnareDrumEngine::Render(
   if (parameters.resume & ENGINE_SKIP_AUX) synthetic_snare_drum_.Init();
   if (parameters.skip & ENGINE_SKIP_OUT) {
     skip_noise();
-  } else
-  analog_snare_drum_.Render(
-      sustain,
-      parameters.trigger & TRIGGER_RISING_EDGE,
-      parameters.accent,
-      f0,
-      parameters.timbre,
-      parameters.morph,
-      parameters.harmonics,
-      out,
-      size
-      , &local_random_state
-      );
+  } else {
+    // This instance never sustains, so it need not advance the ramp
+    // read only by a subsequent sustained render.
+    analog_snare_drum_.RenderImpl<sustain, true, false>(
+        parameters.trigger & TRIGGER_RISING_EDGE,
+        parameters.accent,
+        f0,
+        parameters.timbre,
+        parameters.morph,
+        parameters.harmonics,
+        out,
+        size,
+        &local_random_state);
+  }
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(main_scope);
   const fm1_drum_profile_scope_t aux_scope =

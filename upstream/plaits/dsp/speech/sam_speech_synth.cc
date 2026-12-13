@@ -145,41 +145,69 @@ void SAMSpeechSynth::Render(
   ParameterInterpolator fm(&frequency_, frequency, size);
   float pulse_next_sample = pulse_next_sample_;
   
+  auto read = [](uint32_t phase) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Keep the nine-bit cell intact for one indexed word load.
+    uint32_t index = phase >> (32 - kSineLUTBits);
+    __asm__("" : "+r"(index));
+    return lut_sine[index];
+#else
+    return SineRaw(phase);
+#endif
+  };
+  // Keep the oscillator and pulse states in registers across output stores.
+  float phase = phase_;
+  float pulse_lp = pulse_lp_;
+  uint32_t p0 = formant_phase_[0];
+  uint32_t p1 = formant_phase_[1];
+  uint32_t p2 = formant_phase_[2];
   while (size--) {
     float pulse_this_sample = pulse_next_sample;
     pulse_next_sample = 0.0f;
     const float frequency = fm.Next();
-    phase_ += frequency;
+    phase += frequency;
   
-    if (phase_ >= 1.0f) {
-      phase_ -= 1.0f;
-      float t = phase_ / frequency;
-      formant_phase_[0] = static_cast<uint32_t>(
+    if (__builtin_expect(phase >= 1.0f, 0)) {
+      phase -= 1.0f;
+      float t = phase / frequency;
+      p0 = static_cast<uint32_t>(
           t * static_cast<float>(formant_frequency[0]));
-      formant_phase_[1] = static_cast<uint32_t>(
+      p1 = static_cast<uint32_t>(
           t * static_cast<float>(formant_frequency[1]));
-      formant_phase_[2] = static_cast<uint32_t>(
+      p2 = static_cast<uint32_t>(
           t * static_cast<float>(formant_frequency[2]));
       pulse_this_sample -= ThisBlepSample(t);
       pulse_next_sample -= NextBlepSample(t);
     } else {
-      formant_phase_[0] += formant_frequency[0];
-      formant_phase_[1] += formant_frequency[1];
-      formant_phase_[2] += formant_frequency[2];
+      p0 += formant_frequency[0];
+      p1 += formant_frequency[1];
+      p2 += formant_frequency[2];
     }
-    pulse_next_sample += phase_;
+    pulse_next_sample += phase;
     
-    float d = pulse_this_sample - 0.5f - pulse_lp_;
-    pulse_lp_ += min(16.0f * frequency, 1.0f) * d;
+    float d;
+    {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Preserve the DC offset subtraction before the feedback subtraction.
+#pragma clang fp reassociate(off)
+#endif
+      d = pulse_this_sample - 0.5f - pulse_lp;
+    }
+    pulse_lp += FiniteMin(16.0f * frequency, 1.0f) * d;
     *excitation++ = d;
   
     float s = 0;
-    s += SineRaw(formant_phase_[0]) * formant_amplitude[0];
-    s += SineRaw(formant_phase_[1]) * formant_amplitude[1];
-    s += SineRaw(formant_phase_[2]) * formant_amplitude[2];
-    s *= (1.0f - phase_);
+    s += read(p0) * formant_amplitude[0];
+    s += read(p1) * formant_amplitude[1];
+    s += read(p2) * formant_amplitude[2];
+    s *= (1.0f - phase);
     *output++ = s;
   }
+  phase_ = phase;
+  pulse_lp_ = pulse_lp;
+  formant_phase_[0] = p0;
+  formant_phase_[1] = p1;
+  formant_phase_[2] = p2;
   pulse_next_sample_ = pulse_next_sample;
 }
 

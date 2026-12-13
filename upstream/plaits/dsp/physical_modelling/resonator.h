@@ -315,6 +315,16 @@ class ResonatorSvf {
       float* out,
       size_t size, bool zero_block,
       const float* drive) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // A zero block has disjoint buffers and contains only +0. If the
+    // two delays already hold +0, no input history needs updating.
+    if (add && batch_size == kModeBatchSize && size == kMaxBlockSize &&
+        zero_block && (Bits(input_x1_) | Bits(input_x2_)) == 0 &&
+        AllDirect()) {
+      RenderCachedDecay(cached, out);
+      return;
+    }
+#endif
     if (batch_size == kModeBatchSize && size <= kMaxBlockSize &&
         TryProcessCachedDirectForm<mode, add>(
             cached, in, out, size, zero_block, drive)) return;
@@ -844,9 +854,8 @@ class ResonatorSvf {
   // For nonnegative IEEE float magnitudes the bit order is numeric.
   // Both operands fit in 31 bits, so the sign of (limit - 1 - abs)
   // produces an all-ones mask exactly at and above the threshold.
-  static inline float FlushSmall(float x) {
+  static inline float FlushSmall(float x, float threshold = 1.0e-20f) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    constexpr float threshold = 1.0e-20f;
     uint32_t word, limit;
     __builtin_memcpy(&word, &x, sizeof(word));
     __builtin_memcpy(&limit, &threshold, sizeof(limit));
@@ -856,7 +865,7 @@ class ResonatorSvf {
     __builtin_memcpy(&x, &word, sizeof(x));
     return x;
 #else
-    return __builtin_fabsf(x) < 1.0e-20f ? 0.0f : x;
+    return __builtin_fabsf(x) < threshold ? 0.0f : x;
 #endif
   }
 
@@ -966,8 +975,11 @@ class ResonatorSvf {
       work->h = h;
     } else {
       if (!transform_is_current) {
+        // Both rendering paths commit the output delays before this mode
+        // is visited again. An unchanged transform already has valid delays.
         direct_transform_[i] = next_transform;
         direct_transform_valid_[i] = true;
+        direct_state_valid_[i] = true;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
         if (!cached) {
 #pragma clang fp reassociate(off)
@@ -1027,7 +1039,6 @@ class ResonatorSvf {
     y2 = FlushSmall(y2);
     direct_y1_[i] = y1;
     direct_y2_[i] = y2;
-    direct_state_valid_[i] = true;
   }
 
   static float CachedModeGain(
@@ -1038,6 +1049,59 @@ class ResonatorSvf {
   static float CachedModeGain(const float* cached_gain, int i) {
     return cached_gain[i];
   }
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  static inline uint32_t Bits(float value) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &value, sizeof(bits));
+    return bits;
+  }
+
+  bool AllDirect() const {
+    // On R3 the four validity flags occupy consecutive bytes.
+    static_assert(kModeBatchSize == 4 && sizeof(bool) == 1, "Modal flags");
+    uint32_t valid;
+    __builtin_memcpy(&valid, direct_state_valid_, sizeof(valid));
+    return valid == 0x01010101u;
+  }
+
+  // Full silent batches can advance directly from the saved recurrence.
+  // Both delayed inputs and the excitation are +0. Keep the paired sum
+  // rounded before adding the earlier modes as in the R3 cached loop.
+  __attribute__((noinline)) void RenderCachedDecay(
+      const ModalCachedCoefficients* cached_gain, float* out) {
+    // Both pairs have fixed state and gain offsets on a full cache hit.
+#pragma clang loop unroll(full)
+    for (int k = 0; k < kModeBatchSize; k += 2) {
+      float a1 = direct_y1_[k], a2 = direct_y2_[k];
+      float b1 = direct_y1_[k + 1], b2 = direct_y2_[k + 1];
+      const uint32_t states = Bits(a1) | Bits(a2) | Bits(b1) | Bits(b2);
+      if ((states & 0x7fffffffu) == 0) continue;
+      const float x1 = direct_recurrence_a1_[k];
+      const float x2 = -direct_recurrence_a2_[k];
+      const float y1 = direct_recurrence_a1_[k + 1];
+      const float y2 = -direct_recurrence_a2_[k + 1];
+      const float ga = CachedModeGain(cached_gain, k);
+      const float gb = CachedModeGain(cached_gain, k + 1);
+#pragma clang loop unroll_count(6)
+      for (size_t j = 0; j < kMaxBlockSize; ++j) {
+#pragma clang fp reassociate(off)
+        const float va = x2 * a2 - x1 * a1;
+        const float vb = y2 * b2 - y1 * b1;
+        out[j] += ga * va + gb * vb;
+        a2 = a1; a1 = va;
+        b2 = b1; b1 = vb;
+      }
+      direct_y1_[k] = FlushSmall(a1, FM1_MODAL_DIRECT_DEAD_STATE);
+      direct_y2_[k] = FlushSmall(a2, FM1_MODAL_DIRECT_DEAD_STATE);
+      direct_y1_[k + 1] = FlushSmall(b1, FM1_MODAL_DIRECT_DEAD_STATE);
+      direct_y2_[k + 1] = FlushSmall(b2, FM1_MODAL_DIRECT_DEAD_STATE);
+    }
+#if defined(TEST) && FM1_MODAL_MULTIRATE_DIAGNOSTICS
+    ++fm1_modal_test_persistent_direct_cache_hits;
+#endif
+  }
+#endif
 
   template<stmlib::FilterMode mode, bool add, typename CachedGain>
   // Keep pair scratch out of the hybrid path when a cached mode is TPT.
@@ -1051,12 +1115,16 @@ class ResonatorSvf {
     if (batch_size != kModeBatchSize || size > kMaxBlockSize) {
       return false;
     }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (!AllDirect()) return false;
+#else
     for (int i = 0; i < kModeBatchSize; ++i) {
       if (!direct_state_valid_[i]) {
         return false;
       }
     }
 
+#endif
     const float* process_input = in;
     /* Resonator::Process routes aliasing input through ProcessInternal's
      * existing copy path. Avoid reserving this buffer in the cache helper. */
@@ -1100,7 +1168,7 @@ class ResonatorSvf {
         float* const po_end = out + (size & ~static_cast<size_t>(1));
         // Two samples per iteration: the delay line rotates without moves.
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(4)
+#pragma clang loop unroll(disable)
 #endif
         for (; po != po_end; po += 2) {
           const float ya0 = na1a * y1a + na2a * y2a;
@@ -1134,8 +1202,17 @@ class ResonatorSvf {
         b.b0 = b0b; b.a1 = a1b; b.a2 = a2b;
         a.y1 = y1a; a.y2 = y2a;
         b.y1 = y1b; b.y2 = y2b;
-        auto volatile kernel = &RenderPairedDirectKernel<add>;
-        kernel(drive, out, size, &a, &b, i, gain_a, gain_b);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        if (add && size == kMaxBlockSize) {
+          a.mode_gain = gain_a;
+          b.mode_gain = gain_b;
+          RenderFullDriven(a, b, drive, out);
+        } else
+#endif
+        {
+          auto volatile kernel = &RenderPairedDirectKernel<add>;
+          kernel(drive, out, size, &a, &b, i, gain_a, gain_b);
+        }
         y1a = a.y1; y2a = a.y2;
         y1b = b.y1; y2b = b.y2;
 #endif
@@ -1159,10 +1236,10 @@ class ResonatorSvf {
           input_history_1 = x;
         }
       }
-      y1a = __builtin_fabsf(y1a) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y1a;
-      y2a = __builtin_fabsf(y2a) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y2a;
-      y1b = __builtin_fabsf(y1b) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y1b;
-      y2b = __builtin_fabsf(y2b) < FM1_MODAL_DIRECT_DEAD_STATE ? 0.0f : y2b;
+      y1a = FlushSmall(y1a, FM1_MODAL_DIRECT_DEAD_STATE);
+      y2a = FlushSmall(y2a, FM1_MODAL_DIRECT_DEAD_STATE);
+      y1b = FlushSmall(y1b, FM1_MODAL_DIRECT_DEAD_STATE);
+      y2b = FlushSmall(y2b, FM1_MODAL_DIRECT_DEAD_STATE);
       direct_y1_[i] = y1a;
       direct_y2_[i] = y2a;
       direct_y1_[i + 1] = y1b;
@@ -1181,17 +1258,27 @@ class ResonatorSvf {
     return true;
   }
 
+  static inline bool AtRest(
+      float a, float b, float c = 0.0f, float d = 0.0f) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // All four magnitudes vanish exactly when their bitwise OR has
+    // no bits left after shifting out the shared sign bit.
+    return ((Bits(a) | Bits(b) | Bits(c) | Bits(d)) << 1) == 0u;
+#else
+    return a == 0.0f && b == 0.0f && c == 0.0f && d == 0.0f;
+#endif
+  }
+
   template<stmlib::FilterMode mode, bool add>
   void RenderHybridScalarMode(
       int i, const float* in, float* out, size_t size,
-      HybridModeWork* __restrict work, bool silent_input) {
+      HybridModeWork* __restrict work, bool silent_input, const float* drive) {
     if (__builtin_expect(!work->use_direct, 1)) {
       float state_1 = work->tpt_state_1;
       float state_2 = work->tpt_state_2;
       // Only skip an additive contribution. A replacing mode must
       // still clear the destination when its contribution is zero.
-      if ((add || i > 0) && silent_input &&
-          state_1 == 0.0f && state_2 == 0.0f) {
+      if ((add || i > 0) && silent_input && AtRest(state_1, state_2)) {
         state_1_[i] = state_2_[i] = 0.0f;
         return;
       }
@@ -1204,8 +1291,17 @@ class ResonatorSvf {
 #endif
         const float x = silent ? 0.0f : in[j];
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        const float hp =
-            (x - (work->r_plus_g * state_1 + state_2)) * work->h;
+        const float feedback = work->r_plus_g * state_1 + state_2;
+        float hp;
+        if (silent) {
+          // On R3 the zero-input subtraction flips the feedback sign.
+          // Move that sign to the fixed multiplier for the whole decay.
+          float negative_h = -work->h;
+          __asm__("" : "+r"(negative_h));
+          hp = negative_h * feedback;
+        } else {
+          hp = (x - feedback) * work->h;
+        }
 #else
         const float hp =
             (x - work->r_plus_g * state_1 - state_2) * work->h;
@@ -1229,16 +1325,19 @@ class ResonatorSvf {
       const uintptr_t src = reinterpret_cast<uintptr_t>(in);
       const uintptr_t dst = reinterpret_cast<uintptr_t>(out);
       const uintptr_t gap = src < dst ? dst - src : src - dst;
-      if (size == kMaxBlockSize && gap >= kMaxBlockSize * sizeof(float) &&
+      if (size == kMaxBlockSize && !silent_input) {
+#pragma clang loop unroll(full)
+        for (size_t j = 0; j < kMaxBlockSize; ++j) step(j, false);
+      } else if (size == kMaxBlockSize && gap >= kMaxBlockSize * sizeof(float) &&
           silent_input && (add || i > 0) &&
           mode == stmlib::FILTER_MODE_BAND_PASS) {
-#pragma clang loop unroll(full)
+#pragma clang loop unroll_count(12)
         for (size_t j = 0; j < kMaxBlockSize; ++j) step(j, true);
       } else
 #endif
       {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(8)
+#pragma clang loop unroll(disable)
 #endif
         for (size_t j = 0; j < size; ++j) step(j, false);
       }
@@ -1249,6 +1348,31 @@ class ResonatorSvf {
 
     float y1 = work->y1;
     float y2 = work->y2;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // A mixed pair has one direct mode. Share the two-sample difference
+    // with the other direct modes, keeping the scalar feedback rounding.
+    if (add && size == kMaxBlockSize && (silent_input || drive)) {
+      const auto sample = [&](size_t j, float input)
+          __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+        const float y = input - (work->a1 * y1 + work->a2 * y2);
+        out[j] += work->mode_gain * y;
+        y2 = y1;
+        y1 = y;
+      };
+      if (silent_input) {
+#pragma clang loop unroll_count(2)
+        for (size_t j = 0; j < kMaxBlockSize; ++j) sample(j, 0.0f);
+      } else {
+#pragma clang loop unroll_count(2)
+        for (size_t j = 0; j < kMaxBlockSize; ++j) {
+          sample(j, work->b0 * drive[j]);
+        }
+      }
+      FinishHybridDirectMode(i, y1, y2);
+      return;
+    }
+#endif
     for (size_t j = 0; j < size; ++j) {
       const float x2 = j >= 2 ? in[j - 2]
           : (j == 1 ? input_x1_ : input_x2_);
@@ -1295,6 +1419,106 @@ class ResonatorSvf {
     b.y1 = y1b; b.y2 = y2b;
   }
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Fixed-size additive pairs can run without the general RAM kernel's
+  // loop and dispatch overhead. Keep its separate feedback and mix order
+  // for driven pairs and free decay. Short blocks still use that kernel.
+  static __attribute__((noinline)) void RenderFullDecay(
+      HybridModeWork& __restrict a, HybridModeWork& __restrict b,
+      float* __restrict out) {
+    const float x1 = -a.a1, x2 = a.a2;
+    const float y1 = -b.a1, y2 = b.a2;
+    float a1 = a.y1, a2 = a.y2;
+    float b1 = b.y1, b2 = b.y2;
+    const float ga = a.mode_gain, gb = b.mode_gain;
+#pragma clang loop unroll_count(12)
+    for (size_t j = 0; j < kMaxBlockSize; ++j) {
+#pragma clang fp reassociate(off)
+      const float u = x1 * a1 - x2 * a2;
+      const float v = y1 * b1 - y2 * b2;
+      out[j] += ga * u;
+      out[j] += gb * v;
+      a2 = a1; a1 = u;
+      b2 = b1; b1 = v;
+    }
+    a.y1 = a1; a.y2 = a2;
+    b.y1 = b1; b.y2 = b2;
+  }
+
+  static __attribute__((noinline)) void RenderFullDriven(
+      HybridModeWork& __restrict a, HybridModeWork& __restrict b,
+      const float* __restrict drive, float* __restrict out) {
+    const float x1 = a.a1, x2 = -a.a2, x0 = a.b0;
+    const float y1 = b.a1, y2 = -b.a2, y0 = b.b0;
+    float a1 = a.y1, a2 = a.y2;
+    float b1 = b.y1, b2 = b.y2;
+    const float ga = a.mode_gain, gb = b.mode_gain;
+#pragma clang loop unroll(full)
+    for (size_t j = 0; j < kMaxBlockSize; ++j) {
+#pragma clang fp reassociate(off)
+      const float u = (x2 * a2 - x1 * a1) + x0 * drive[j];
+      const float v = (y2 * b2 - y1 * b1) + y0 * drive[j];
+      out[j] += ga * u;
+      out[j] += gb * v;
+      a2 = a1; a1 = u;
+      b2 = b1; b1 = v;
+    }
+    a.y1 = a1; a.y2 = a2;
+    b.y1 = b1; b.y2 = b2;
+  }
+
+  // A full block with shared drive or free decay has the same excitation
+  // and input history across all batches. Keep both decisions outside
+  // the per-batch setup, leaving pair order and scalar fallback intact.
+  static __attribute__((always_inline)) inline void RenderFreshBatches(
+      ResonatorSvf* group, int count, const float* f, const float* q,
+      const float* amplitude, ModalCachedCoefficients* dst,
+      const float* in, float* out, const float* drive, bool zero_history) {
+    static_assert(batch_size % 2 == 0, "Full-block modes are processed in pairs");
+    // Keep only the current batch of gains on the stack.
+    float mode_a[batch_size];
+    HybridParameters p = {f, q, mode_a, nullptr, dst};
+    const float last1 = in[kMaxBlockSize - 1];
+    const float last2 = in[kMaxBlockSize - 2];
+    for (int k = 0; k < count; ++k) {
+      ResonatorSvf& filter = group[k];
+      for (int j = 0; j < batch_size; ++j) {
+        mode_a[j] = amplitude[j] * (1.0f - p.frequency[j] * 2.0f);
+      }
+      for (int i = 0; i < batch_size; i += 2) {
+        HybridModeWork a, b;
+        if (__builtin_expect(zero_history, 1)) {
+          filter.PrepareHybridMode<true, false, true>(i, p, &a);
+          filter.PrepareHybridMode<true, false, true>(i + 1, p, &b);
+        } else {
+          filter.PrepareHybridMode<true, false>(i, p, &a);
+          filter.PrepareHybridMode<true, false>(i + 1, p, &b);
+        }
+        if (__builtin_expect(a.use_direct && b.use_direct, 1)) {
+          if (drive) {
+            RenderFullDriven(a, b, drive, out);
+          } else if (!AtRest(a.y1, a.y2, b.y1, b.y2)) {
+            RenderFullDecay(a, b, out);
+          }
+          filter.FinishHybridDirectMode(i, a.y1, a.y2);
+          filter.FinishHybridDirectMode(i + 1, b.y1, b.y2);
+        } else {
+          filter.RenderHybridScalarMode<stmlib::FILTER_MODE_BAND_PASS, true>(
+              i, in, out, kMaxBlockSize, &a, !drive, drive);
+          filter.RenderHybridScalarMode<stmlib::FILTER_MODE_BAND_PASS, true>(
+              i + 1, in, out, kMaxBlockSize, &b, !drive, drive);
+        }
+      }
+      filter.input_x1_ = last1;
+      filter.input_x2_ = last2;
+      p.frequency += batch_size;
+      p.q += batch_size;
+      amplitude += batch_size;
+      p.destination += batch_size;
+    }
+  }
+#endif
+
   // Share the render loop between cache hits and misses. A hit supplies
   // a source, a miss supplies a destination, and uncached calls supply neither.
   template<stmlib::FilterMode mode, bool add, bool use_cache>
@@ -1309,9 +1533,15 @@ class ResonatorSvf {
     const HybridParameters parameters = {f, q, gain, source, destination};
     const float input_prev1 = input_x1_;
     const float input_prev2 = input_x2_;
-    const float input_last1 = size ? in[size - 1] : input_prev1;
-    const float input_last2 = size > 1 ? in[size - 2] : input_prev1;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    float input_last1, input_last2;
+    if (__builtin_expect(size > 1, 1)) {
+      input_last1 = in[size - 1];
+      input_last2 = in[size - 2];
+    } else {
+      input_last1 = size ? in[0] : input_prev1;
+      input_last2 = input_prev1;
+    }
     // Every mode shares the two delayed input samples. A fresh set of
     // coefficients can skip the input terms in both state conversions
     // if these samples are +0, even when the current block is driven.
@@ -1319,9 +1549,12 @@ class ResonatorSvf {
     __builtin_memcpy(&x1, &input_prev1, sizeof(x1));
     __builtin_memcpy(&x2, &input_prev2, sizeof(x2));
     const bool zero_history = (x1 | x2) == 0;
+#else
+    const float input_last1 = size ? in[size - 1] : input_prev1;
+    const float input_last2 = size > 1 ? in[size - 2] : input_prev1;
 #endif
-    const bool silent_input =
-        zero_block && input_prev1 == 0.0f && input_prev2 == 0.0f;
+    // Silence accepts both signs of zero, unlike the conversion above.
+    const bool silent_input = zero_block && AtRest(input_prev1, input_prev2);
     for (int i = 0; i < batch_size; i += 2) {
       HybridModeWork a;
       HybridModeWork b;
@@ -1342,14 +1575,22 @@ class ResonatorSvf {
 #if FM1_MODAL_DF_KERNEL_RAM
         const bool decay = silent_input && (add || i > 0) && !(size & 1);
         if (drive || decay) {
-          auto volatile kernel = &RenderPairedDirectKernel<add>;
           // With zero excitation and both delayed inputs zero, only the
           // feedback terms remain. A pair at rest can also skip the RAM
           // kernel. Finish both states even when the kernel did no work.
-          if (!(decay && a.y1 == 0.0f && a.y2 == 0.0f &&
-                b.y1 == 0.0f && b.y2 == 0.0f)) {
-            kernel(decay ? nullptr : drive, out, size, &a, &b, i,
-                   a.mode_gain, b.mode_gain);
+          if (!decay || !AtRest(a.y1, a.y2, b.y1, b.y2)) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+            if (decay && size == kMaxBlockSize) {
+              RenderFullDecay(a, b, out);
+            } else if (add && size == kMaxBlockSize) {
+              RenderFullDriven(a, b, drive, out);
+            } else
+#endif
+            {
+              auto volatile kernel = &RenderPairedDirectKernel<add>;
+              kernel(decay ? nullptr : drive, out, size, &a, &b, i,
+                     a.mode_gain, b.mode_gain);
+            }
           }
         } else
 #endif
@@ -1360,10 +1601,10 @@ class ResonatorSvf {
         FinishHybridDirectMode(i + 1, b.y1, b.y2);
       } else {
         RenderHybridScalarMode<mode, add>(
-            i, in, out, size, &a, silent_input);
+            i, in, out, size, &a, silent_input, drive);
         if (has_b) {
           RenderHybridScalarMode<mode, add>(
-              i + 1, in, out, size, &b, silent_input);
+              i + 1, in, out, size, &b, silent_input, drive);
         }
       }
     }

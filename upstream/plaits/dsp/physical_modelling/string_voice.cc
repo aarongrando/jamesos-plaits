@@ -76,17 +76,19 @@ void StringVoice::RenderPrepared(
 
   if (excitation_held_) {
     const float sample = constant_excitation_;
-    if (sample == 0.0f) {
-      // The silent filter clears scratch and leaves aux alone.
-      for (size_t n = 0; n < size; ++n) {
-        temp[n] = 0.0f;
-      }
+    // When another string is still being excited, reuse this one's
+    // constant filter output just as RenderHeld does for leading settled
+    // voices. The silent filter still leaves the auxiliary sum untouched.
+    if (size <= kMaxBlockSize) {
+      temp = held_input_;
     } else {
+      std::fill(temp, temp + size, sample);
+    }
+    if (sample != 0.0f) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang loop unroll_count(4)
 #endif
       for (size_t n = 0; n < size; ++n) {
-        temp[n] = sample;
         aux[n] += sample;
       }
     }

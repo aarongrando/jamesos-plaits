@@ -59,8 +59,16 @@ using namespace std;
 using namespace stmlib;
 
 inline float FastAmplitudeSine(float phase) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The phase is nonnegative, so floor and truncation agree. Keep
+  // the integer part in float to avoid a conversion in each direction.
+  float integral;
+  __asm__("%0 = ftof(%1) (floor)" : "=r"(integral) : "r"(phase));
+  const float wrapped = phase - integral;
+#else
   const int32_t integral = static_cast<int32_t>(phase);
   const float wrapped = phase - static_cast<float>(integral);
+#endif
   // Phase starts at 0.25, so every fractional phase is a multiple of
   // 2^-25. Distances up to a half cycle are exact on that grid.
   // Fold once and use the sign of the distance for the final polarity.
@@ -115,20 +123,20 @@ void ComputeCachedTargets(float centroid, float slope, float bumps,
 #endif
   for (size_t i = 0; i < count; ++i) {
     float order = __builtin_fabsf(static_cast<float>(i) - center) * slope;
-    float gain = 1.0f - order;
-    // gain + abs(gain) vanishes outside the bump, for any sine phase.
+    // Inside the bump the original gain + abs(gain) is 2 * (1 - order).
+    // This power-of-two scaling is exact. R3 doubles the slope once.
+    float gain = 2.0f - 2.0f * order;
     if (__builtin_expect(gain <= 0.0f, 0)) {
-      targets[i] = 0.0f;
+      *targets++ = 0.0f;
       continue;
     }
-    gain += gain;
     gain *= gain;
     float b = 0.25f + order * bumps;
     float bump_factor = 1.0f + FastAmplitudeSine(b);
     gain *= bump_factor;
     gain *= gain;
     gain *= gain;
-    targets[i] = gain;
+    *targets++ = gain;
   }
 }
 void ApplyCachedTargets(float* amplitudes, const int* indices, size_t count,

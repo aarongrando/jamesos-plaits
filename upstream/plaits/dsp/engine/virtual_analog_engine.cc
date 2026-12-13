@@ -230,8 +230,18 @@ void VirtualAnalogEngine::Render(
     primary_.RenderDualWave(primary_f, primary_sync_f, pw, shape, out, size);
     auxiliary_.RenderDualWave(
         auxiliary_f, auxiliary_sync_f, pw, shape, aux, size);
-    for (size_t i = 0; i < size; ++i) {
-      aux[i] = (aux[i] - out[i]) * 0.5f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (size == 12) {
+#pragma clang loop unroll(full)
+      for (size_t i = 0; i < 12; ++i) {
+        aux[i] = (aux[i] - out[i]) * 0.5f;
+      }
+    } else
+#endif
+    {
+      for (size_t i = 0; i < size; ++i) {
+        aux[i] = (aux[i] - out[i]) * 0.5f;
+      }
     }
   }
   if (parameters.skip & ENGINE_SKIP_OUT) {

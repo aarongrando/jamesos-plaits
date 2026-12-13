@@ -72,7 +72,7 @@ class ClockedNoise {
     // Leave margin for rounding over the 24 interpolation steps.
     if (__builtin_expect(
             size == 12 &&
-            phase + 12.0f * (frequency > previous ? frequency : previous) <
+            phase + 12.0f * FiniteMax(frequency, previous) <
                 0.9999f, 1)) {
       // No clock edge and no raw component. The margin covers rounding of
       // twelve frequency and phase updates. Keep the additions in order.

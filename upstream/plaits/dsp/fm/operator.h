@@ -31,6 +31,7 @@
 
 #include <algorithm>
 
+#include "plaits/dsp/dsp.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
 
 #include "stmlib/dsp/dsp.h"
@@ -77,22 +78,20 @@ typedef void (*RenderFn)(
     float* out,
     size_t size);
 
-// Keep the ordered-comparison behavior of std::min while ensuring this RAM
-// callback does not need an out-of-range direct call to its XIP template body.
-__attribute__((always_inline)) inline float MinLikeStd(float a, float b) {
-  return b < a ? b : a;
-}
-
 // Per-operator run state as scalar members so the compiler keeps phase and
 // amplitude in registers in the sample loop (the former local arrays stayed in
 // memory on the device). Same operations in the same order as before.
 struct OperatorRun {
   __attribute__((always_inline)) inline void Load(
       Operator* op, float f, float a, float scale, bool divide = false) {
-    frequency = static_cast<uint32_t>(MinLikeStd(f, 0.5f) * 4294967296.0f);
+    // Voice supplies a finite frequency here. R3 can cap it with
+    // one native minimum before converting to the phase increment.
+    frequency = static_cast<uint32_t>(FiniteMin(f, 0.5f) * 4294967296.0f);
     phase = op->phase;
     amplitude = op->amplitude;
-    const float delta = MinLikeStd(a, 4.0f) * kOperatorScale - amplitude;
+    // A finite envelope level compared to a nonzero limit has
+    // the same minimum under both R3 and ordered C++ comparisons.
+    const float delta = FiniteMin(a, 4.0f) * kOperatorScale - amplitude;
     amplitude_increment = divide ? delta / scale : delta * scale;
   }
   __attribute__((always_inline)) inline void Store(Operator* op) const {
@@ -104,7 +103,11 @@ struct OperatorRun {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     uint32_t p = phase + (static_cast<uint32_t>(pm + 32.0f * kOperatorScale) << 6);
     if (keep_phase_word) __asm__("" : "+r"(p));
-    pm = SinePhaseWord(p) * amplitude;
+    // Give the R3 register allocator the interpolated sample before
+    // multiplying by the ramp. This limits spills in the cascades.
+    const float sample = SinePhaseWord(p);
+    __asm__("" : : "r"(sample));
+    pm = sample * amplitude;
 #else
     pm = SinePM(phase, pm, keep_phase_word) * amplitude;
 #endif
@@ -205,7 +208,28 @@ __attribute__((always_inline)) inline void RenderOperatorBlock(
     }
 #endif
   };
-  if (paired && size) {
+  // Group the single operators in audio RAM and the unmodulated
+  // cascade in fours. Keep the externally modulated cascade compact
+  // to limit instruction fetches when a patch first needs it.
+  constexpr bool grouped = paired &&
+      (n == 1 || modulation_source == Operator::MODULATION_SOURCE_NONE);
+  if (grouped && size) {
+    float* const end = out + size;
+    switch (size % 4) {
+      case 1: goto sample_3;
+      case 2: goto sample_2;
+      case 3: goto sample_1;
+    }
+    do {
+      render_sample(true);
+    sample_1:
+      render_sample(true);
+    sample_2:
+      render_sample(true);
+    sample_3:
+      render_sample(false);
+    } while (out != end);
+  } else if (paired && size) {
     // Enter halfway through the first pair for odd lengths. Sharing
     // this body fits the existing renderers in audio RAM and leaves one
     // loop branch per pair, including for in-place modulation.

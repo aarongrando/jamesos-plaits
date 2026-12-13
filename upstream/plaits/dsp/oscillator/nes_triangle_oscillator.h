@@ -55,12 +55,73 @@ class NESTriangleOscillator {
   }
   
   inline void Render(float frequency, float* out, size_t size) {
-    frequency = std::min(frequency, 0.25f);
+    frequency = FiniteMin(frequency, 0.25f);
 
     stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
 
     float phase = phase_;
     float next_sample = next_sample_;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // A positive ramp below half a step per sample stays entirely in
+    // the stepped waveform. Over 24 additions the rounding error of a
+    // 32-step ramp is below 1e-6. Leave a margin at both limits.
+    if (__builtin_expect(kNumSteps == 32 && size <= kMaxBlockSize &&
+        frequency_ > 1.0e-6f && frequency > 1.0e-6f &&
+        FiniteMax(frequency_, frequency) < 0.5f / kNumStepsF - 5.0e-6f, 1)) {
+      int step = step_;
+      float boundary = (step + 1) * (1.0f / kNumStepsF);
+      float level = static_cast<float>(step < kHalf ? step : kTop - step);
+      while (size--) {
+        float sample = next_sample;
+        const float f = fm.Next();
+        phase += f;
+        next_sample = level;
+        if (__builtin_expect(phase >= boundary, 0)) {
+          ++step;
+          if (step == kNumSteps) {
+            step = 0;
+            phase -= 1.0f;
+          }
+          // The two turning points repeat the same level. Elsewhere
+          // the edge is one unit high, with a signed BLEP on each side.
+          if (step & (kHalf - 1)) {
+            const float t = (phase - boundary) / f;
+            const float sign = step < kHalf ? 1.0f : -1.0f;
+            level += sign;
+            next_sample = level;
+            sample += stmlib::ThisBlepSample(t) * sign;
+            next_sample += stmlib::NextBlepSample(t) * sign;
+          }
+          boundary = (step + 1) * (1.0f / kNumStepsF);
+        }
+        *out++ = sample * kScale - 1.0f;
+      }
+      step_ = step;
+      ascending_ = step < kHalf;
+      phase_ = phase;
+      next_sample_ = next_sample;
+      return;
+    }
+    // A ramp can start in the stepped region and cross into the
+    // smooth triangle within one block. Share the step correction
+    // through the fade. Above it, the step gain is exactly zero.
+    while (size--) {
+      const float f = fm.Next();
+      phase += f;
+      phase_ = phase;
+      float this_sample = next_sample;
+      if (__builtin_expect(f >= 1.0f / kNumStepsF, 0)) {
+        next_sample = NextSample<true>(f, 0.0f, 2.0f / kScale, this_sample);
+      } else {
+        const float fade = FiniteMax(
+            (f - 0.5f / kNumStepsF) * (2.0f * kNumStepsF), 0.0f);
+        next_sample = NextSample<true>(
+            f, 1.0f - fade, fade * 2.0f / kScale, this_sample);
+      }
+      phase = phase_;
+      *out++ = this_sample * kScale - 1.0f;
+    }
+#else
     while (size--) {
       const float f = fm.Next();
       phase += f;
@@ -87,6 +148,7 @@ class NESTriangleOscillator {
       phase = phase_;
       *out++ = this_sample * kScale - 1.0f;
     }
+#endif
     phase_ = phase;
     next_sample_ = next_sample;
   }
@@ -105,7 +167,7 @@ class NESTriangleOscillator {
       float frequency, float nes_gain, float tri_gain, float& this_sample) {
     float next_sample = 0.0f;
     // Handle the discontinuity at the top of the naive triangle.
-    if (ascending_ && phase_ >= 0.5f) {
+    if (__builtin_expect(ascending_ && phase_ >= 0.5f, 0)) {
       float discontinuity = 4.0f * frequency * tri_gain;
       if (discontinuity) {
         float t = (phase_ - 0.5f) / frequency;
@@ -143,7 +205,7 @@ class NESTriangleOscillator {
       }
 
       // Handle the discontinuity at the bottom of the naive triangle.
-      if (wrap) {
+      if (__builtin_expect(wrap, 0)) {
         float discontinuity = 4.0f * frequency * tri_gain;
         if (discontinuity) {
           float t = phase_ / frequency;

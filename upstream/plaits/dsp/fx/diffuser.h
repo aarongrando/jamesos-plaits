@@ -67,10 +67,9 @@ class Diffuser {
   // state would otherwise be reloaded every sample because the output buffer
   // may alias it.
   void Process(float amount, float rt, float* in_out, size_t size) {
-    typedef DataType<FORMAT_12_BIT> D12;
     // Carry the first four allpasses in the delay memory's Q12 units.
-    // Convert back before the feedback path so very small filter tails
-    // keep their original rounding.
+    // Convert back before updating the feedback pole to retain its
+    // rounding even for very small tails.
     struct RawTap {
       static inline float Decompress(uint16_t v) {
         return static_cast<float>(static_cast<int16_t>(v));
@@ -173,9 +172,34 @@ class Diffuser {
                 + acc * (-kap / 4096.0f);
             const float delayed = RawTap::Interpolate(
                 buf, wp + del_base, del_fractional);
-            lp += klp * (delta + delayed * (1.0f / 4096.0f) * rt);
+            // Particle sets rt in [0.25, 0.75], so this scale is exact.
+            lp += klp * (delta + delayed * (rt * (1.0f / 4096.0f)));
+          }
+          // Work in the delay cells' Q12 units. Keep the R3 addition order.
+          // The first two reads use the oldest cells of adjacent delays.
+          float wet;
+          {
+#pragma clang fp reassociate(off)
+            const float ra = RawTap::Decompress(buf[(wp + kDapbBase) & mask]);
+            const float rb = RawTap::Decompress(buf[(wp + kDelBase) & mask]);
+            const float dapa = lp * 4096.0f - ra * kap;
+            buf[(wp + kDapaBase) & tap_mask] = RawTap::Compress(dapa);
+            const float dapb = (rb * kap + ra) + dapa * kap;
+            buf[(wp + kDapbBase) & mask] = RawTap::Compress(dapb);
+            const float del = rb - dapb * kap;
+            buf[(wp + kDelBase) & mask] = RawTap::Compress(del);
+            wet = del * (2.0f / 4096.0f);
+            // A nonzero tap is at least one unit. Only two zero taps
+            // can carry a subnormal tail through the final products.
+            // Recover their original scale before they could underflow.
+            if (__builtin_expect(__builtin_fabsf(lp) < 1.0e-35f, 0)) {
+              if (lp != 0.0f && ra == 0.0f && rb == 0.0f) {
+                wet = ((lp * kap) * -kap) * 2.0f;
+              }
+            }
           }
 #else
+          typedef DataType<FORMAT_12_BIT> D12;
           acc *= 1.0f / 4096.0f;
           prev *= 1.0f / 4096.0f;
           acc *= -kap;
@@ -190,7 +214,6 @@ class Diffuser {
             acc += x * rt;
           }
           lp += klp * (acc - lp);
-#endif
           acc = lp;
           // dapa
           r = D12::Decompress(buf[(wp + kDapaBase + kDapaLen - 1) & mask]);
@@ -210,15 +233,16 @@ class Diffuser {
           buf[(wp + kDelBase) & mask] = RawTap::Compress(acc * 4096.0f);
           acc *= 2.0f;
           const float wet = acc;
+#endif
           *in_out += amount * (wet - *in_out);
           ++in_out;
           wp = (wp - 1) & mask;
         } while (--count);
       };
       // At a nonzero write position the slice length never exceeds wp.
-      // The upper interpolation cell is the last input allpass address.
-      // Feedback taps lie beyond it and always retain their own mask.
-      if (wp != 0 && wp + ap_base + 1 <= mask) {
+      // Extend direct addressing through the first feedback write.
+      // The remaining feedback taps keep the wrap mask.
+      if (wp != 0 && wp + kDapaBase <= mask && ap_base + 1 <= kDapaBase) {
         run(~0u);
       } else {
         run(mask);

@@ -77,19 +77,15 @@ class ZOscillator {
     mode_ = 0.0f;
   }
   
-  void Render(
+  __attribute__((always_inline)) inline void Render(
       float carrier_frequency,
       float formant_frequency,
       float carrier_shape,
       float mode,
       float* out,
       size_t size) {
-    if (carrier_frequency >= kMaxFrequency * 0.5f) {
-      carrier_frequency = kMaxFrequency * 0.5f;
-    }
-    if (formant_frequency >= kMaxFrequency) {
-      formant_frequency = kMaxFrequency;
-    }
+    carrier_frequency = FiniteMin(carrier_frequency, kMaxFrequency * 0.5f);
+    formant_frequency = FiniteMin(formant_frequency, kMaxFrequency);
     
     // Phases and the pending sample live in locals for the whole block.
     float carrier_phase = carrier_phase_;
@@ -246,7 +242,7 @@ class ZOscillator {
       };
       // The reset phase advances at twice the carrier frequency. Leave a
       // 0.0001 cycle margin for the rounded pitch ramp and phase additions.
-      const float max_f0 = std::max(carrier_frequency_, carrier_frequency);
+      const float max_f0 = FiniteMax(carrier_frequency_, carrier_frequency);
       if (size <= kMaxBlockSize &&
           discontinuity_phase + 2.0f * size * max_f0 < 0.9999f) {
         render(false);
@@ -269,20 +265,12 @@ class ZOscillator {
   }
 
  private:
-  // Keep two table bases for R3 scaled loads of adjacent samples.
-  // This avoids rebuilding the address of the second tap per lookup.
+  // All lookups include an offset of about a quarter cycle or more,
+  // including the discontinuity and shape ramps.
   template<bool wrap>
   __attribute__((always_inline)) static inline float SamplePhase(float phase) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    const float cell = phase * kSineLUTSize;
-    MAKE_INTEGRAL_FRACTIONAL(cell);
-    const int index = wrap
-        ? cell_integral & ((1 << kSineLUTBits) - 1)
-        : cell_integral;
-    const float a = lut_sine[index];
-    const float* second = lut_sine + 1;
-    __asm__("" : "+r"(second));
-    return a + (second[index] - a) * cell_fractional;
+    return ReadOffsetSine<true>(phase);
 #else
     return wrap ? SineWrappedCell(phase) : SineNoWrap(phase);
 #endif
@@ -307,7 +295,7 @@ class ZOscillator {
     
     float discontinuity = SamplePhase<true>(f + phase_shift);
     float contour;
-    if (shape < 0.5f) {
+    if (__builtin_expect(shape < 0.5f, 1)) {
       shape *= 2.0f;
       if (c >= 0.5f) {
         ramp_down *= shape;

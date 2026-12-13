@@ -103,7 +103,7 @@ float LPCSpeechSynth::GenerateSample(float f, float* excitation) {
     s_[i + 1] = s_[i] + k_[i] * error;
   }
   error -= k_[0] * s_[0];
-  CONSTRAIN(error, -2.0f, 2.0f);
+  error = FiniteClamp(error, -2.0f, 2.0f);
   s_[1] = s_[0] + k_[0] * error;
   s_[0] = error;
 

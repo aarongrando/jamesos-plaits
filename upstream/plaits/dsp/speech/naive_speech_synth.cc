@@ -116,19 +116,31 @@ void NaiveSpeechSynth::Render(
   // Generate excitation signal (glottal pulse).
   pulse_.Render<OSCILLATOR_SHAPE_IMPULSE_TRAIN>(
       frequency, 0.5f, excitation, size);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Keep the R3 filter state local for the block. Scale each pulse
+  // and clear its output slot before the five formants accumulate.
+  Svf::BandPass pulse(pulse_coloration_);
+#pragma clang loop unroll_count(4)
+  for (size_t i = 0; i < size; ++i) {
+    excitation[i] = pulse.Next(excitation[i]) * 4.0f;
+    output[i] = 0.0f;
+  }
+  pulse.Save(pulse_coloration_);
+#else
   pulse_coloration_.Process<FILTER_MODE_BAND_PASS>(
       excitation, excitation, size);
   for (size_t i = 0; i < size; ++i) {
     excitation[i] *= 4.0f;
   }
-  
+  fill(&output[0], &output[size], 0.0f);
+#endif
+
   float p = phoneme * (kNaiveSpeechNumPhonemes - 1.001f);
   float r = vocal_register * (kNaiveSpeechNumRegisters - 1.001f);
   
   MAKE_INTEGRAL_FRACTIONAL(p);
   MAKE_INTEGRAL_FRACTIONAL(r);
-  
-  fill(&output[0], &output[size], 0.0f);
+
   for (int i = 0; i < kNaiveSpeechNumFormants; ++i) {
     const Formant& p0r0 = phonemes_[p_integral][r_integral].formant[i];
     const Formant& p0r1 = phonemes_[p_integral][r_integral + 1].formant[i];
@@ -147,15 +159,22 @@ void NaiveSpeechSynth::Render(
         (p1r1.amplitude - p1r0.amplitude) * r_fractional;
     float a = (p0r_a + (p1r_a - p0r_a) * p_fractional) / 256.0f;
     
-    if (f >= 160.0f) {
-      f = 160.0f;
-    }
+    f = FiniteMin(f, 160.0f);
     f = a0 * stmlib::SemitonesToRatio(f - 33.0f);
     if (click_duration && i == 0) {
       f *= 0.5f;
     }
     filter_[i].set_f_q<FREQUENCY_DIRTY>(f, 20.0f);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    Svf::BandPass formant(filter_[i]);
+#pragma clang loop unroll_count(4)
+    for (size_t j = 0; j < size; ++j) {
+      output[j] += a * formant.Next(excitation[j]);
+    }
+    formant.Save(filter_[i]);
+#else
     filter_[i].ProcessAdd<FILTER_MODE_BAND_PASS>(excitation, output, size, a);
+#endif
   }
 }
 

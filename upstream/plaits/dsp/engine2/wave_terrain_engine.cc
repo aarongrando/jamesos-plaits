@@ -184,7 +184,7 @@ inline __attribute__((always_inline)) float TerrainLookupWT(
 
 // With positive phase and a power-of-two table size, scaling before
 // wrapping preserves the fractional cell position exactly.
-inline float TerrainSine(float phase) {
+inline float TerrainSine(float phase, float* delta = nullptr) {
   const float cell = phase * kSineLUTSize;
   MAKE_INTEGRAL_FRACTIONAL(cell);
   const int index = cell_integral & ((1 << kSineLUTBits) - 1);
@@ -197,6 +197,10 @@ inline float TerrainSine(float phase) {
 #else
   const float b = lut_sine[index + 1];
 #endif
+  if (delta) {
+    *delta = (b - a) * cell_fractional;
+    return a;
+  }
   return a + (b - a) * cell_fractional;
 }
 
@@ -213,6 +217,34 @@ inline float TerrainAuxSine(float phase) {
   return TerrainSine(phase);
 }
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_SIX_OP_SINE_SLOPE_TABLE && FM1_PLAITS_SCALE_SINE_SLOPES && \
+    !FM1_SIX_OP_SINE_SLOPE_TEST
+#define PLAITS_TERRAIN_SLOPES 1
+#else
+#define PLAITS_TERRAIN_SLOPES 0
+#endif
+
+// The outer sine on surfaces 1 and 2 has an offset of 4, with a
+// displacement bounded by 0.159 / 0.2 times the inner sine. Even a
+// one-cell extrapolation on the inner lookup keeps phase in [2, 8).
+// Its binary32 fractional part therefore fits exactly in 22 bits.
+inline float TerrainOuterSine(float* delta, float phase) {
+#if PLAITS_TERRAIN_SLOPES
+  const uint32_t word = static_cast<uint32_t>(phase * 4194304.0f);
+  int index = (word >> 13) & 511;
+  __asm__("" : "+r"(index));
+  const float term = fm1_sine_slopes[index] * static_cast<float>(word << 19);
+  if (delta) {
+    *delta = term;
+    return lut_sine[index];
+  }
+  return lut_sine[index] + term;
+#else
+  return TerrainSine(phase, delta);
+#endif
+}
+
 inline float Squash(float x, float a) {
   x *= a;
   return x / (1.0f + __builtin_fabsf(x));
@@ -221,7 +253,8 @@ inline float Squash(float x, float a) {
 namespace {
 
 template<int terrain_index>
-inline float Terrain(float x, float y, const int8_t* user_terrain) {
+inline float Terrain(float x, float y, const int8_t* user_terrain,
+                     float* delta = nullptr) {
   // The Sine function only works for a positive argument.
   // Thus, all calls to Sine include a positive offset of the argument!
   const float k = 4.0f;
@@ -235,23 +268,29 @@ inline float Terrain(float x, float y, const int8_t* user_terrain) {
     case 1:
       {
         const float xy = x * y;
-        return TerrainSine(k + TerrainSine(k + (x + y) * 0.637f) /
+        return TerrainOuterSine(delta, k + TerrainSine(k + (x + y) * 0.637f) /
             (0.2f + xy * xy) * 0.159f);
       }
       break;
     case 2:
       {
         const float xy = x * y;
-        return TerrainSine(k + TerrainSine(k + 2.387f * xy) /
+        return TerrainOuterSine(delta, k + TerrainSine(k + 2.387f * xy) /
             (0.350f + xy * xy) * 0.159f);
       }
       break;
     case 3:
       {
         // Preserve the rounded x*y before the relaxed compiler moves the scale.
+#if PLAITS_TERRAIN_SLOPES
+        float xy = x * y;
+        __asm__("" : "+r"(xy));
+#else
         const volatile float xy = x * y;
+#endif
         const float xys = (x - 0.25f) * (y + 0.25f);
-        return TerrainSine(k + xy / (2.0f + __builtin_fabsf(5.0f * xys)) * 6.366f);
+        return TerrainSine(
+            k + xy / (2.0f + __builtin_fabsf(5.0f * xys)) * 6.366f, delta);
       }
       break;
     case 4:
@@ -266,7 +305,22 @@ inline float Terrain(float x, float y, const int8_t* user_terrain) {
           phase = (k + 0.159f / (0.170f + __builtin_fabsf(y - 0.25f))) +
               0.477f / (0.350f + __builtin_fabsf((x + 0.5f) * (y + 1.5f)));
         }
+#if PLAITS_TERRAIN_SLOPES
+        // The positive quotients keep phase in [4, 8), where a
+        // single-precision mantissa has 21 bits per cycle.
+        uint32_t word;
+        __builtin_memcpy(&word, &phase, sizeof(word));
+        int index = (word >> 12) & 511;
+        __asm__("" : "+r"(index));
+        const float term = fm1_sine_slopes[index] * static_cast<float>(word << 20);
+        if (delta) {
+          *delta = term;
+          return lut_sine[index];
+        }
+        return lut_sine[index] + term;
+#else
         return TerrainSine(phase);
+#endif
 #else
         return Sine(
           0.159f / (0.170f + __builtin_fabsf(y - 0.25f)) + \
@@ -297,7 +351,6 @@ struct BlockState {
   float offset_increment;
   float terrain_value;
   float terrain_increment;
-  size_t ij;
 };
 
 // Renders samples while the integral part of the terrain coordinate stays at
@@ -324,8 +377,7 @@ size_t RenderPair(
   const float offset_increment = st->offset_increment;
   float terrain_value = st->terrain_value;
   const float terrain_increment = st->terrain_increment;
-  path_x += st->ij;
-  path_y += st->ij;
+
   size_t i = 0;
   for (; i < size; ++i) {
     const float z = terrain_value + terrain_increment;
@@ -349,15 +401,34 @@ size_t RenderPair(
     // Keep the two wavetable banks of one position together so both
     // lookups can share the coordinate conversion and sample fractions.
     float low1, high0;
+    // R3 mixes the upper surface's base and its interpolation term at
+    // different points. Keep those roundings with the shorter lookups.
+    constexpr bool separate = PLAITS_TERRAIN_SLOPES && lo >= 1 && lo <= 3;
+    float term0, term1;
     if (lo >= 5) {
       high0 = Terrain<lo + 1>(x0, y0, user_terrain);
       low1 = Terrain<lo>(x1, y1, user_terrain);
     } else {
       low1 = Terrain<lo>(x1, y1, user_terrain);
-      high0 = Terrain<lo + 1>(x0, y0, user_terrain);
+      high0 = Terrain<lo + 1>(x0, y0, user_terrain, separate ? &term0 : nullptr);
     }
-    const float high1 = Terrain<lo + 1>(x1, y1, user_terrain);
+    const float high1 = Terrain<lo + 1>(
+        x1, y1, user_terrain, separate ? &term1 : nullptr);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (separate) {
+#pragma clang fp reassociate(off)
+      const float low = low0 + low1;
+      const float delta = lo == 1
+          ? ((high0 + high1 - low) + term0) + term1
+          : lo == 2 ? (((high0 - low) + term0) + high1) + term1
+                    : ((((high0 - low0) + high1) + term0) - low1) + term1;
+      const float sum = low + delta * z_fractional;
+      out[i] = kScale * sum;
+      if (with_aux) {
+        aux[i] = TerrainAuxSine(1.0f + 0.25f * ((y0 + y1) + sum));
+      }
+      continue;
+    }
     if (lo >= 4) {
 #pragma clang fp reassociate(off)
       // Preserve the compiler's two-sample blend from the out-of-line
@@ -381,13 +452,12 @@ size_t RenderPair(
     out_s += z1;
     aux_s += y1 + z1;
     out[i] = kScale * out_s;
-    if (__builtin_expect(with_aux, 1)) {
+    if (with_aux) {
       aux[i] = TerrainAuxSine(1.0f + 0.5f * kScale * aux_s);
     }
   }
   st->offset_value = offset_value;
   st->terrain_value = terrain_value;
-  st->ij += i * 2;
   return i;
 }
 
@@ -424,11 +494,11 @@ void WaveTerrainEngine::Render(
   st.offset_increment = (offset_target - offset_) / static_cast<float>(size);
   st.terrain_value = terrain_;
   st.terrain_increment = (terrain_target - terrain_) / static_cast<float>(size);
-  st.ij = 0;
 
 #define PAIR(n) \
-  case n: done = RenderPair<n>(&st, path_x, path_y, user_terrain_, \
-                               out + i, aux + i, size - i, render_aux); break;
+  case n: done = RenderPair<n>( \
+      &st, path_x + kOversampling * i, path_y + kOversampling * i, \
+      user_terrain_, out + i, aux + i, size - i, render_aux); break;
   const bool render_aux = !(parameters.skip & ENGINE_SKIP_AUX);
   size_t i = 0;
   while (i < size) {
@@ -448,11 +518,11 @@ void WaveTerrainEngine::Render(
     MAKE_INTEGRAL_FRACTIONAL(z);
 
     const float x_scale = 1.0f - __builtin_fabsf(x_offset);
-    const float x0 = path_x[st.ij] * x_scale + x_offset;
-    const float x1 = path_x[st.ij + 1] * x_scale + x_offset;
-    const float y0 = path_y[st.ij];
-    const float y1 = path_y[st.ij + 1];
-    st.ij += kOversampling;
+    const size_t ij = kOversampling * i;
+    const float x0 = path_x[ij] * x_scale + x_offset;
+    const float x1 = path_x[ij + 1] * x_scale + x_offset;
+    const float y0 = path_y[ij];
+    const float y1 = path_y[ij + 1];
 
     // Only the two end surfaces can contribute outside the eight
     // neighboring pairs. Every further surface is silent.
@@ -482,5 +552,7 @@ void WaveTerrainEngine::Render(
   terrain_ = st.terrain_value;
 }
 
+
+#undef PLAITS_TERRAIN_SLOPES
 
 }  // namespace plaits

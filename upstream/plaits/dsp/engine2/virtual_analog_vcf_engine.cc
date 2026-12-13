@@ -175,53 +175,88 @@ void VirtualAnalogVCFEngine::Render(
   ParameterInterpolator gain_modulation(&previous_gain_, gain, size);
   
   // A ramp whose first rounded addition stays at its stored value will
-  // produce that value throughout the block. Both filters then retain
-  // the coefficients prepared on its first frame.
+  // produce that value throughout the block. Use each first update
+  // even for a stationary ramp so a zero keeps the sign of that update.
   const bool held_filter =
       cutoff_modulation.subsample(1.0f) == previous_cutoff_ &&
-      q_modulation.subsample(1.0f) == previous_q_;
-  const size_t coefficient_frames = held_filter ? 1 : size;
+      q_modulation.subsample(1.0f) == previous_q_ &&
+      gain_modulation.subsample(1.0f) == previous_gain_ &&
+      sub_gain_modulation.subsample(1.0f) == previous_sub_gain_ &&
+      stage2_gain_modulation.subsample(1.0f) == previous_stage2_gain_;
 
-  // Both stages use the same cutoff. Compute all coefficients on the
-  // first frame, keeping only the integrator states between blocks.
+  // Both stages use the same cutoff. Only integrator states persist.
   float g0 = 0.0f, r0 = 0.0f, h0 = 0.0f;
   float r1 = 0.0f, h1 = 0.0f;
   float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
   float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
 
-  for (size_t i = 0; i < size; ++i) {
-    if (i < coefficient_frames) {
-      const float cutoff = FiniteMin(cutoff_modulation.Next(), 0.25f);
-      const float q = q_modulation.Next();
-      g0 = OnePole::tan<FREQUENCY_FAST>(cutoff);
-      r0 = VcfReciprocal(0.5f + q);
-      h0 = VcfReciprocal(1.0f + r0 * g0 + g0 * g0);
-      r1 = VcfReciprocal(0.5f + 0.025f * q);
-      h1 = VcfReciprocal(1.0f + r1 * g0 + g0 * g0);
-    }
-    const float gain = gain_modulation.Next();
-    const float input = VcfSoftClip(
-        (out[i] + aux[i] * sub_gain_modulation.Next()) * gain);
+  const auto prepare = [&]() __attribute__((always_inline)) {
+    const float cutoff = FiniteMin(cutoff_modulation.Next(), 0.25f);
+    const float q = q_modulation.Next();
+    g0 = OnePole::tan<FREQUENCY_FAST>(cutoff);
+    r0 = VcfReciprocal(0.5f + q);
+    h0 = VcfReciprocal(1.0f + r0 * g0 + g0 * g0);
+    r1 = VcfReciprocal(0.5f + 0.025f * q);
+    h1 = VcfReciprocal(1.0f + r1 * g0 + g0 * g0);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Finish both stages' coefficients before mixing the sample.
+    __asm__("" : "+r"(h0), "+r"(h1), "+r"(r0), "+r"(r1), "+r"(g0));
+#endif
+  };
+  const auto process = [&](size_t i, float gain, float sub_gain,
+                           float stage2_gain) __attribute__((always_inline)) {
+    const float input = VcfSoftClip((out[i] + aux[i] * sub_gain) * gain);
 
     float lp, hp, bp;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Freeze the R3 grouping of both feedback sums and the second stage's
+    // combined integrator gain across the two loop specializations.
+    {
+#pragma clang fp reassociate(off)
+      hp = (input + (-(r0 + g0) * s0_1 - s0_2)) * h0;
+    }
+#else
     hp = (input - r0 * s0_1 - g0 * s0_1 - s0_2) * h0;
+#endif
     bp = g0 * hp + s0_1;
     s0_1 = g0 * hp + bp;
     lp = g0 * bp + s0_2;
     s0_2 = g0 * bp + lp;
 
     lp = VcfSoftClip(lp * gain);
-    float hp1, bp1, lp1;
+    float bp1, lp1;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    {
+#pragma clang fp reassociate(off)
+      const float step = (lp + (-(r1 + g0) * s1_1 - s1_2)) * (g0 * h1);
+      bp1 = step + s1_1;
+      s1_1 = step + bp1;
+    }
+#else
+    float hp1;
     hp1 = (lp - r1 * s1_1 - g0 * s1_1 - s1_2) * h1;
     bp1 = g0 * hp1 + s1_1;
     s1_1 = g0 * hp1 + bp1;
+#endif
     lp1 = g0 * bp1 + s1_2;
     s1_2 = g0 * bp1 + lp1;
-    const float stage2_gain = stage2_gain_modulation.Next();
     lp += stage2_gain * (VcfSoftClip(lp1) - lp);
 
     out[i] = lp;
     aux[i] = VcfSoftClip(hp * gain);
+  };
+  if (held_filter && size) {
+    prepare();
+    const float gain = gain_modulation.Next();
+    const float sub_gain = sub_gain_modulation.Next();
+    const float stage2_gain = stage2_gain_modulation.Next();
+    for (size_t i = 0; i < size; ++i) process(i, gain, sub_gain, stage2_gain);
+  } else {
+    for (size_t i = 0; i < size; ++i) {
+      prepare();
+      process(i, gain_modulation.Next(), sub_gain_modulation.Next(),
+              stage2_gain_modulation.Next());
+    }
   }
 
   stage_[0].state_1 = s0_1; stage_[0].state_2 = s0_2;

@@ -135,55 +135,29 @@ static inline float Quantize(float x, float amount) {
 // The four int16 samples yield exactly representable doubled coefficients.
 // Carry that factor of two through Horner's first two rounded stages, then
 // remove it in the third product. This also holds for full-range user waves.
+#if !defined(FM1_TOOLCHAIN_PI32V2_LLVM) || !FM1_TOOLCHAIN_PI32V2_LLVM
 static inline float ReadCubic(
     const int16_t* wave, int p, float f, float bias = 0.0f) {
   wave += p;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Use a single base register for the four signed halfword loads.
-  __asm__("" : "+r"(wave));
-#endif
   const int xm1 = wave[0];
   const int x0 = wave[1];
   const int x1 = wave[2];
   const int x2 = wave[3];
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Group the four reads before using their results.
-  __asm__ volatile("" : : "r"(xm1), "r"(x0), "r"(x1), "r"(x2));
-#endif
   const int v = x0 - x1;
   const int c2 = x1 - xm1;
-  int twice_v = 2 * v;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Share the shift between a2 and b2 instead of multiplying by three.
-  __asm__("" : "+r"(twice_v));
-#endif
+  const int twice_v = 2 * v;
   const int a2 = (x2 - xm1) + twice_v + v;
   const int b2 = c2 + twice_v + a2;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // R3 multiply-add/subtract rounds the product separately. Keep the
-  // first Horner stage negated so both stages can use multiply-subtract.
-  float t = b2;
-  __asm__("%0 -= %1 * %2 (f)" : "+r"(t) : "r"(float(a2)), "r"(f));
-  float h = c2;
-  __asm__("%0 -= %1 * %2 (f)" : "+r"(h) : "r"(t), "r"(f));
-  // With relaxed FP, R3 subtracts the preceding wave before adding the
-  // last product. The memory clobber limits overlapping wave loads.
-  float result = x0 - bias;
-  __asm__ volatile("%0 += %1 * %2 (f)"
-                   : "+r"(result) : "r"(h), "r"(f * 0.5f) : "memory");
-  return result;
-#else
   const float result = ((a2 * f - b2) * f + c2) * (f * 0.5f);
   return (result + x0) - bias;
-#endif
 }
+#endif
 
 static inline float Mac(float x, float y, float z, float bias = 0.0f) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // The same rounding order applies across rows and across banks.
-  x -= bias;
-  __asm__("%0 += %1 * %2 (f)" : "+r"(x) : "r"(y), "r"(z));
-  return x;
+  // Always round the bias subtraction before adding the product.
+#pragma clang fp reassociate(off) contract(off)
+  return (x - bias) + y * z;
 #else
   return (x + y * z) - bias;
 #endif
@@ -196,10 +170,69 @@ static inline __attribute__((always_inline)) float ReadRow(
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   // Fetch adjacent wave addresses together before reading their samples.
   __asm__("" : "+r"(left), "+r"(right));
-#endif
+  // A pre-indexed first load advances each pointer by 2 * p bytes.
+  // Begin the right-hand loads as left-hand Horner products complete.
+  // Both cubics keep full-width integer differences for custom waves.
+  // On the left, %0..%3 hold the four taps. %4 becomes v, %3 becomes a2,
+  // %0 becomes b2, %2 becomes c2 and %1 returns the left sample.
+  // On the right, %4, %3, %0, %5 hold the taps. Reuse the spent pointer
+  // registers for b2 and a2. Schedule the right Horner steps separately.
+  int a2, b2, c2, x0, scratch;
+  float left_sample;
+  __asm__ volatile(
+      "%0 = h[++%4=%8] (s)\n"
+      "%1 = h[%4+2] (s)\n"
+      "%2 = h[%4+4] (s)\n"
+      "%3 = h[%4+6] (s)\n"
+      "%4 = %1 - %2\n"
+      "%2 -= %0\n"
+      "%3 -= %0\n"
+      "%0 = %4 << 1\n"
+      "%3 += %4\n"
+      "%3 += %0\n"
+      "%0 += %2\n"
+      "%0 += %3\n"
+      "%3 = itof(%3)\n"
+      "%0 = itof(%0)\n"
+      "%2 = itof(%2)\n"
+      "%3 = %3 * %6 (f)\n"
+      "%1 = itof(%1)\n"
+      "%4 = h[++%5=%8] (s)\n"
+      "%0 = %0 - %3 (f)\n"
+      "%3 = h[%5+2] (s)\n"
+      "%0 = %0 * %6 (f)\n"
+      "%2 = %2 - %0 (f)\n"
+      "%0 = h[%5+4] (s)\n"
+      "%2 = %2 * %7 (f)\n"
+      "%5 = h[%5+6] (s)\n"
+      "%1 = %1 + %2 (f)\n"
+      "%2 = %3 - %0\n"
+      "%0 -= %4\n"
+      "%5 -= %4\n"
+      "%4 = %2 << 1\n"
+      "%5 += %2\n"
+      "%5 += %4\n"
+      "%4 += %0\n"
+      "%4 += %5"
+      : "=&r"(c2), "=&r"(left_sample), "=&r"(scratch), "=&r"(x0),
+        "=&r"(b2), "=&r"(a2)
+      : "r"(f), "r"(f * 0.5f), "r"(p * 2), "4"(left), "5"(right)
+      : "memory", "cc");
+  float product, t, h, result;
+  __asm__("%0 = %1 * %2 (f)" : "=r"(product) : "r"(float(a2)), "r"(f));
+  __asm__("%0 = %1 - %2 (f)" : "=r"(t) : "r"(float(b2)), "r"(product));
+  __asm__("%0 = %1 * %2 (f)" : "=r"(product) : "r"(t), "r"(f));
+  __asm__("%0 = %1 - %2 (f)" : "=r"(h) : "r"(float(c2)), "r"(product));
+  // Subtract the preceding wave before adding the last product.
+  __asm__("%0 = %1 * %2 (f)" : "=r"(product) : "r"(h), "r"(f * 0.5f));
+  __asm__("%0 = %1 + %2 (f)" : "=r"(result)
+          : "r"(x0 - left_sample), "r"(product));
+  return Mac(left_sample, result, x, bias);
+#else
   float a = ReadCubic(left, p, f);
   float b = ReadCubic(right, p, f, a);
   return Mac(a, b, x, bias);
+#endif
 }
 
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM

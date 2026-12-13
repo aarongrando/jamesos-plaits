@@ -212,15 +212,22 @@ void SixOpEngine::Render(
     *aux++ = *out++ = __builtin_expect(__builtin_fabsf(x) > 3.0f, 0)
         ? (x < 0.0f ? -1.0f : 1.0f) : SoftLimit(x);
   };
-  // For odd lengths, enter halfway through the first pair.
   if (size) {
-    size_t pairs = (size + 1) / 2;
-    if (size & 1) goto last;
+    size_t groups = (size + 3) / 4;
+    switch (size & 3) {
+      case 1: goto sample_4;
+      case 2: goto sample_3;
+      case 3: goto sample_2;
+    }
     do {
       output_sample();
-    last:
+    sample_2:
       output_sample();
-    } while (--pairs);
+    sample_3:
+      output_sample();
+    sample_4:
+      output_sample();
+    } while (--groups);
   }
 }
 

@@ -67,12 +67,26 @@ class Overdrive {
       const float n = static_cast<float>(size);
       if (pre + (0.375f - pre) / n == pre &&
           post + (nominal - post) / n == post) {
-        while (size--) {
-          const float x = pre * *in_out;
-          const float sq = x * x;
-          const float sample = __builtin_expect(__builtin_fabsf(x) > 3.0f, 0)
-              ? __builtin_copysignf(1.0f, x) : (x * (sq + 27.0f)) / (9.0f * sq + 27.0f);
-          *in_out++ = sample * post;
+        // With both gains fixed, adjacent clips are independent.
+        // Expose four at a time to the R3 scheduler.
+        const auto apply = [&](size_t frames) __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+          while (frames--) {
+            const float x = pre * *in_out;
+            const float sq = x * x;
+            const float sample = __builtin_expect(__builtin_fabsf(x) > 3.0f, 0)
+                ? __builtin_copysignf(1.0f, x)
+                : (x * (sq + 27.0f)) / (9.0f * sq + 27.0f);
+            *in_out++ = sample * post;
+          }
+        };
+        if (size % 4 == 0) {
+          do {
+            apply(4);
+            size -= 4;
+          } while (size);
+        } else {
+          apply(size);
         }
         return;
       }

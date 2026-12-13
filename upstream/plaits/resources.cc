@@ -31,7 +31,6 @@
 
 
 #include "plaits/resources.h"
-#include "plaits/wave_inflate_probe.h"
 #include "plaits_host.h"
 /* (the fast-constant and Braids wavetable hooks come from the port header) */
 #if FM1_PLAITS_PACK_SINE
@@ -10750,8 +10749,7 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
   scratch_consumed = 1;
 #endif
   using fm1_plaits_wavepack::crc32_sample;
-  using fm1_plaits_wavepack::decode_delta_block;
-  using fm1_plaits_wavepack::lz4_decompress_block;
+  using fm1_plaits_wavepack::decode_wave_block;
 
 #if FM1_PLAITS_WAVES_STACK_SCRATCH
   static_assert(FM1_PLAITS_WAVES_MAX_DELTA_BYTES <= 8192u,
@@ -10777,29 +10775,20 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
   for (uint32_t block = 0; block < FM1_PLAITS_WAVE_BLOCK_COUNT; ++block) {
     const uint32_t compressed_size = plaits::fm1_waves_block_sizes[block];
     const uint32_t sample_count =
-        (FM1_PLAITS_WAVE_SAMPLE_COUNT - sample_offset < FM1_PLAITS_WAVE_BLOCK_SAMPLES)
-            ? FM1_PLAITS_WAVE_SAMPLE_COUNT - sample_offset
+        (FM1_PLAITS_WAVES_STORED_SAMPLES - sample_offset < FM1_PLAITS_WAVE_BLOCK_SAMPLES)
+            ? FM1_PLAITS_WAVES_STORED_SAMPLES - sample_offset
             : FM1_PLAITS_WAVE_BLOCK_SAMPLES;
-    uint32_t delta_size = 0;
     if (compressed_size > FM1_PLAITS_WAVES_PACKED_SIZE - packed_offset ||
-        !wave_inflate_probe(
+        !decode_wave_block(
             plaits::fm1_waves_packed + packed_offset, compressed_size,
-            delta_scratch,
-            FM1_PLAITS_WAVES_MAX_DELTA_BYTES, &delta_size) ||
-        !decode_delta_block(
-            delta_scratch, delta_size,
+            delta_scratch, FM1_PLAITS_WAVES_MAX_DELTA_BYTES,
             plaits::wav_integrated_waves + sample_offset, sample_count)) {
       valid = false;
       break;
     }
-    for (uint32_t i = 0; i < sample_count; ++i) {
-      crc = crc32_sample(crc, plaits::wav_integrated_waves[sample_offset + i]);
-    }
     packed_offset += compressed_size;
     sample_offset += sample_count;
   }
-  crc ^= 0xffffffffu;
-  if (crc32_out) *crc32_out = crc;
 #if FM1_PLAITS_WAVES_STACK_SCRATCH
   if (wave_scratch.before != 0x46a8d15bu ||
       wave_scratch.after != 0xb9572ea4u) {
@@ -10807,10 +10796,45 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
   }
 #endif
   if (!valid || packed_offset != FM1_PLAITS_WAVES_PACKED_SIZE ||
-      sample_offset != FM1_PLAITS_WAVE_SAMPLE_COUNT ||
-      crc != FM1_PLAITS_WAVES_PACKED_CRC32) {
+      sample_offset != FM1_PLAITS_WAVES_STORED_SAMPLES) {
     return 0;
   }
+
+  // Expand in place from the last wave. Every earlier row has at most 128
+  // stored samples and occupies 132 samples after restoring its guards.
+  // The signed offset selects a reflected (+) or inverted reflected (-)
+  // half-wave. A zero offset carries a full period.
+  static_assert(sizeof(plaits::fm1_waves_reflections) * 132u ==
+                FM1_PLAITS_WAVE_SAMPLE_COUNT, "wave reflection table");
+  static_assert(FM1_PLAITS_WAVES_STORED_SAMPLES <= FM1_PLAITS_WAVE_SAMPLE_COUNT,
+                "encoded waves exceed destination");
+  int16_t* const waves = plaits::wav_integrated_waves;
+  for (uint32_t row = sizeof(plaits::fm1_waves_reflections); row-- > 0;) {
+    const int key = plaits::fm1_waves_reflections[row];
+    const uint32_t start = key < 0 ? -key : key;
+    const uint32_t count = start ? 64u : 128u;
+    if (start > 64u || sample_offset < count) return 0;
+    sample_offset -= count;
+    if (sample_offset > row * 132u) return 0;
+    int16_t* const dst = waves + row * 132u;
+    for (uint32_t k = count; k-- > 0;) {
+      dst[start + k] = waves[sample_offset + k];
+    }
+    if (start) {
+      for (uint32_t k = 0; k < 64u; ++k) {
+        const int value = dst[start + k];
+        dst[(start - 1u - k) & 127u] = key < 0 ? -value : value;
+      }
+    }
+    for (uint32_t k = 0; k < 4u; ++k) dst[128 + k] = dst[k];
+  }
+  if (sample_offset) return 0;
+  for (uint32_t i = 0; i < FM1_PLAITS_WAVE_SAMPLE_COUNT; ++i) {
+    crc = crc32_sample(crc, waves[i]);
+  }
+  crc ^= 0xffffffffu;
+  if (crc32_out) *crc32_out = crc;
+  if (crc != FM1_PLAITS_WAVES_PACKED_CRC32) return 0;
 #if FM1_PLAITS_PACK_SYX
   if (!plaits::fm1_plaits_syx_init()) return 0;
 #endif

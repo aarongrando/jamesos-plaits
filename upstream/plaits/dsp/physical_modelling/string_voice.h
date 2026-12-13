@@ -92,7 +92,7 @@ class StringVoice {
  private:
   friend class StringEngine;
 
-  // The engine has checked all three filters and ruled out a trigger.
+  // RenderHeld is used after checking this filter and ruling out a trigger.
   // Only the excitation is held. Run the string and its RNG as usual.
   inline bool excitation_held() const { return excitation_held_; }
   inline float excitation_sample() const { return constant_excitation_; }

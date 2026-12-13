@@ -89,7 +89,7 @@ class AnalogSnareDrum {
     else RenderImpl<false, true>(trigger, accent, f0, tone, decay, snappy, out, size, local_random_state);
   }
 
-  template <bool sustain, bool local_random>
+  template <bool sustain, bool local_random, bool keep_sustain = true>
   void RenderImpl(
       bool trigger,
       float accent,
@@ -243,7 +243,16 @@ class AnalogSnareDrum {
     const auto next_noise = [&](float& envelope, float sustain_gain_value) {
       // C56 / R194 / Q48 / C54 / R188 / D54
       float noise = 2.0f * KitRandomFloat<local_random>(local_random_state) - 1.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // The random sample is finite. Its sign bit selects the silent
+      // half of the rectifier without another floating-point comparison.
+      int32_t bits;
+      __builtin_memcpy(&bits, &noise, sizeof(bits));
+      if (bits < 0) bits = 0;
+      __builtin_memcpy(&noise, &bits, sizeof(bits));
+#else
       if (noise < 0.0f) noise = 0.0f;
+#endif
       envelope *= noise_envelope_decay;
       noise *= (sustain ? sustain_gain_value : envelope) * snappy * 2.0f;
       return noise;
@@ -274,14 +283,18 @@ class AnalogSnareDrum {
             0.026f * pulse_ == 0.0f;
         stmlib::Svf::BandPass fundamental(resonator_[0]);
         if (settled) {
-          for (size_t j = 0; j < n; ++j) {
-            sustain_gain.Next();
-            out[j] = gain[0] * fundamental.Next(0.0f);
-          }
+          const auto ring = [&](size_t frames) __attribute__((always_inline)) {
+            for (size_t j = 0; j < frames; ++j) {
+              if (keep_sustain) sustain_gain.Next();
+              out[j] = gain[0] * fundamental.Ring();
+            }
+          };
+          if (__builtin_expect(n == 12, 1)) ring(12);
+          else ring(n);
         } else {
           for (size_t j = 0; j < n; ++j) {
             const float pulse = next_pulse();
-            sustain_gain.Next();
+            if (keep_sustain) sustain_gain.Next();
             const float x = (pulse - pulse_lp_) + 0.006f * pulse;
             out[j] = gain[0] * (fundamental.Next(x) + x * exciter_leak);
             excitation[j] = 0.026f * pulse;
@@ -292,8 +305,12 @@ class AnalogSnareDrum {
           resonator_[i].AccumulateBandPass(
               settled ? nullptr : excitation, out, n, gain[i], exciter_leak);
         }
-        stmlib::Svf::BandPass noise(noise_filter_);
+        stmlib::Svf::BandPass band(noise_filter_);
         float env = noise_envelope_;
+        uint32_t rng = local_random ? *local_random_state : 0;
+        // Keep the R3 product of decay and doubled gain separate from
+        // the envelope update, which still occurs on every draw.
+        const float scale = noise_envelope_decay * (snappy + snappy);
         for (size_t j = 0; j < n; ++j) {
           // Both rails have the same threshold. Keep the in-range
           // path straight through the original soft-limit curve.
@@ -301,10 +318,25 @@ class AnalogSnareDrum {
           const float shell = __builtin_expect(__builtin_fabsf(value) > 3.0f, 0)
               ? __builtin_copysignf(1.0f, value)
               : stmlib::SoftLimit(value);
-          const float x = next_noise(env, 0.0f);
-          *out++ = noise.Next(x) + shell * (1.0f - snappy);
+          float x;
+          if (local_random) {
+#pragma clang fp reassociate(off)
+            const uint32_t word = KitRandomWord(&rng);
+            // A draw from the lower half becomes nonpositive after
+            // conversion and scaling, so only the filter tail is heard.
+            const float noise =
+                static_cast<float>(word) * (1.0f / 2147483648.0f) - 1.0f;
+            x = word < 0x80000000u
+                ? band.Ring()
+                : band.Next((env * scale) * noise);
+            env *= noise_envelope_decay;
+          } else {
+            x = band.Next(next_noise(env, 0.0f));
+          }
+          *out++ = x + shell * (1.0f - snappy);
         }
-        noise.Save(noise_filter_);
+        if (local_random) *local_random_state = rng;
+        band.Save(noise_filter_);
         noise_envelope_ = env;
         size -= n;
       }

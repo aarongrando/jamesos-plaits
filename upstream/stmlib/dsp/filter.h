@@ -349,7 +349,16 @@ class Svf {
           s1(f.state_1_), s2(f.state_2_) { }
     inline float Next(float x) {
 #pragma clang fp reassociate(off)
-      const float d = gh * (x - (s2 + rg * s1));
+      return Integrate(gh * (x - (s2 + rg * s1)));
+    }
+    // With no input, the R3 path already negates the feedback sum.
+    // Negate the invariant gain once and retain both integration roundings.
+    inline float Ring() {
+#pragma clang fp reassociate(off)
+      return Integrate(-gh * (s2 + rg * s1));
+    }
+    inline float Integrate(float d) {
+#pragma clang fp reassociate(off)
       const float bp = d + s1;
       s1 = bp + d;
       s2 += g2 * bp;
@@ -404,9 +413,9 @@ class Svf {
       const auto ring = [&](size_t frames) __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
         if (gain == 0.0f) {
-          while (frames--) bp.Next(0.0f);
+          while (frames--) bp.Ring();
         } else {
-          while (frames--) *out++ += gain * bp.Next(0.0f);
+          while (frames--) *out++ += gain * bp.Ring();
         }
       };
       if (size == 12 || size == 24) {

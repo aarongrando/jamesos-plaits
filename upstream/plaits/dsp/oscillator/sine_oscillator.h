@@ -36,6 +36,7 @@
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/rsqrt.h"
 
+#include "plaits/dsp/dsp.h"
 #include "plaits/resources.h"
 
 namespace plaits {
@@ -94,13 +95,25 @@ inline float SineNoWrap(float phase) {
 }
 
 // Linear interpolation from a modulo-2^32 phase accumulator.
+template<bool native_fraction = false>
 inline __attribute__((always_inline)) float SinePhaseWord(uint32_t phase) {
   uint32_t integral = phase >> (32 - kSineLUTBits);
 #if defined(FM1_DEVICE) && FM1_SIX_OP_SINE_SLOPE_TABLE
   // Keep the 9-bit index for R3 scaled loads from both tables.
   __asm__("" : "+r"(integral));
 #endif
-  const float fraction_bits = static_cast<float>(phase << kSineLUTBits);
+  float fraction_bits;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Pin the unsigned conversion for the oversampled two-operator loop.
+  // The six-operator callbacks prefer the compiler's usual scheduling.
+  if (native_fraction) {
+    __asm__("%0 = utof(%1)" : "=r"(fraction_bits)
+        : "r"(phase << kSineLUTBits));
+  } else
+#endif
+  {
+    fraction_bits = static_cast<float>(phase << kSineLUTBits);
+  }
   float a = lut_sine[integral];
 #if FM1_SIX_OP_SINE_SLOPE_TABLE
 #if FM1_SIX_OP_SINE_SLOPE_TEST
@@ -118,6 +131,22 @@ inline __attribute__((always_inline)) float SinePhaseWord(uint32_t phase) {
 #else
   float b = lut_sine[integral + 1];
   return a + (b - a) * (fraction_bits / 4294967296.0f);
+#endif
+}
+
+// The grain and Swarm phases here already carry a positive offset.
+// A binary32 phase in [1/32, 8) has at most 28 fractional bits, and
+// scaling by 2^28 fits a signed word. Drop whole cycles in the unsigned
+// shift and reuse the same sine slope and interpolation as FM.
+template<bool separate_taps>
+inline float ReadOffsetSine(float phase) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_SIX_OP_SINE_SLOPE_TABLE && FM1_PLAITS_SCALE_SINE_SLOPES && \
+    !FM1_SIX_OP_SINE_SLOPE_TEST
+  const uint32_t word = static_cast<int32_t>(phase * 268435456.0f);
+  return SinePhaseWord(word << 4);
+#else
+  return ReadWrappedSine<separate_taps>(phase);
 #endif
 }
 
@@ -263,6 +292,9 @@ class FastSineOscillator {
   
   // On twelve-frame R3 calls a null mix still advances both ramps.
   // Swarm can then resume AUX on any block without a discontinuity.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((always_inline))
+#endif
   void Render(float frequency, float amplitude, float* out, size_t size) {
     RenderInternal<ADDITIVE>(frequency, amplitude, out, NULL, size);
   }
@@ -274,15 +306,25 @@ class FastSineOscillator {
   
  private:
   template<Mode mode>
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((always_inline))
+#endif
   void RenderInternal(
       float frequency, float amplitude, float* out, float* out_2, size_t size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Multiplying the capped frequency by four gives exactly one at
+    // the cutoff. This also mutes the ramp target above the cutoff.
+    frequency = FiniteMin(frequency, 0.25f);
+    amplitude *= 1.0f - frequency * 4.0f;
+#else
     if (frequency >= 0.25f) {
       frequency = 0.25f;
       amplitude = 0.0f;
     } else {
       amplitude *= 1.0f - frequency * 4.0f;
     }
-    
+#endif
+
     float x = x_;
     float y = y_;
     

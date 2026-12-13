@@ -91,10 +91,10 @@ class GrainletOscillator {
     {
       const float max_carrier_frequency = kMaxFrequency * 0.5f;
       const float carrier_target =
-          std::min(carrier_frequency, max_carrier_frequency);
-      const float formant_target = std::min(formant_frequency, kMaxFrequency);
+          FiniteMin(carrier_frequency, max_carrier_frequency);
+      const float formant_target = FiniteMin(formant_frequency, kMaxFrequency);
       const float other_target =
-          std::min(other_formant_frequency, kMaxFrequency);
+          FiniteMin(other_formant_frequency, kMaxFrequency);
       // A ramp that ends a few ulp short of its target counts as steady.
       if (Near(carrier_target, carrier_frequency_) &&
           Near(formant_target, formant_frequency_) &&
@@ -164,10 +164,8 @@ class GrainletOscillator {
           const float bleed = bleed_modulation.Next();
           // Both formants are back in [0, 1). Keep the BLEP tails and
           // advance every ramp even when the carrier is silent.
-          if (carrier != 0.0f && bleed == 0.0f) {
-            next += carrier * ReadFormant(formant);
-            other_next += carrier * ReadFormant(other_formant);
-          } else if (carrier != 0.0f) {
+          // With zero bleed, the denominator is exactly one.
+          if (__builtin_expect(carrier != 0.0f, 1)) {
             next += carrier * (ReadFormant(formant) + bleed) / (1.0f + bleed);
             other_next += carrier * (ReadFormant(other_formant) + bleed) / (1.0f + bleed);
           }
@@ -175,7 +173,7 @@ class GrainletOscillator {
       };
       // Bound the monotone pitch ramp by its larger endpoint. The 0.0001
       // cycle margin covers rounding of the ramp and phase over 24 samples.
-      const float max_f0 = std::max(carrier_frequency_, carrier_target);
+      const float max_f0 = FiniteMax(carrier_frequency_, carrier_target);
       if (size <= kMaxBlockSize && phase + size * max_f0 < 0.9999f) {
         render(false);
       } else {
@@ -253,14 +251,14 @@ class GrainletOscillator {
     float other_formant = other.formant_phase_;
     float next = next_sample_;
     float other_next = other.next_sample_;
-    const auto render = [&](bool same) __attribute__((always_inline)) {
+    const auto render = [&](bool quiet_unison) __attribute__((always_inline)) {
       while (size--) {
         float sample = next;
         float other_sample = other_next;
         next = 0.0f;
         other_next = 0.0f;
         phase += f0;
-        if (__builtin_expect(phase >= 1.0f, 0)) {
+        if (!quiet_unison && __builtin_expect(phase >= 1.0f, 0)) {
           phase -= 1.0f;
           const float tt = phase / f0;
           const float step = ResetStep(shape, bleed);
@@ -271,23 +269,20 @@ class GrainletOscillator {
           next += tail;
           other_next += tail;
           formant = tt * f1;
-          if (!same) other_formant = tt * f2;
+          if (!quiet_unison) other_formant = tt * f2;
         } else {
           formant += f1;
           if (__builtin_expect(formant >= 1.0f, 0)) formant -= 1.0f;
-          if (!same) {
+          if (!quiet_unison) {
             other_formant += f2;
             if (__builtin_expect(other_formant >= 1.0f, 0)) other_formant -= 1.0f;
           }
         }
         float p;
-        if (mode == 0) {
-          p = phase * k0;
-          if (p >= 1.0f) {
-            p = 1.0f;
-          }
+        if (!quiet_unison && mode == 0) {
+          p = FiniteMin(phase * k0, 1.0f);
           p += 0.75f;
-        } else if (mode == 1) {
+        } else if (quiet_unison || mode == 1) {
           if (phase < bp) {
             p = phase * k1a;
           } else {
@@ -296,24 +291,25 @@ class GrainletOscillator {
           p += 0.75f;
         } else {
           p = 0.25f + phase * k2;
-          if (p >= 0.75f) p = 0.75f;
+          p = FiniteMin(p, 0.75f);
         }
         const float carrier = (ReadWrappedSine<true>(p) + 1.0f) * 0.25f;
         // At unison both formants often visit the very same table position.
         // Keep their BLEP tails separate even when this sample is shared.
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // R3 previously rounded the normalized carrier once for both
-        // formants. Keep that division in both specializations.
-        float gain = carrier / (1.0f + bleed);
+        // R3 rounds the normalized carrier once for both formants.
+        // At zero bleed the divisor is exactly one.
+        float gain = quiet_unison ? carrier : carrier / (1.0f + bleed);
         __asm__("" : "+r"(gain));
-        const float value = gain * (ReadFormant(formant) + bleed);
+        const float value = gain *
+            (ReadFormant(formant) + (quiet_unison ? 0.0f : bleed));
         next += value;
-        other_next += (same || formant == other_formant)
+        other_next += (quiet_unison || formant == other_formant)
             ? value : gain * (ReadFormant(other_formant) + bleed);
 #else
         const float value = carrier * (ReadFormant(formant) + bleed) * inv_norm;
         next += value;
-        other_next += (same || formant == other_formant)
+        other_next += (quiet_unison || formant == other_formant)
             ? value : carrier * (ReadFormant(other_formant) + bleed) * inv_norm;
 #endif
         if (sum) {
@@ -324,10 +320,12 @@ class GrainletOscillator {
         }
       }
     };
-    // Equal phase and increment keep both formants synchronized
-    // through wraps and resets. The two pending samples can still
-    // differ at block entry, so the loop adds them independently.
-    if (sum && formant == other_formant && f1 == f2) {
+    // With equal phases and frequencies the two formants stay in unison.
+    // Specialize the two-slope carrier with no bleed and no phase reset.
+    // The margin covers rounding of up to 24 carrier phase additions.
+    // Pending samples can differ at entry, so still add them independently.
+    if (sum && formant == other_formant && f1 == f2 && mode == 1 &&
+        bleed == 0.0f && size <= 24 && phase + float(size) * f0 < 0.9999f) {
       render(true);
       other_formant = formant;
     } else {
@@ -344,16 +342,17 @@ class GrainletOscillator {
   // lut_sine[384] = -1. Their shifted and scaled carrier is zero.
   inline float Carrier(float phase, float shape) {
     shape *= 3.0f;
-    MAKE_INTEGRAL_FRACTIONAL(shape);
-    float t = 1.0f - shape_fractional;
-    
-    if (shape_integral == 0) {
+    // The first two shape ranges use 1 minus the fractional part.
+    // Only the third needs the integer part, including the 3.0 endpoint.
+    if (__builtin_expect(shape < 1.0f, 1)) {
+      const float t = 1.0f - shape;
       phase = phase * (1.0f + t * t * t * 15.0f);
-      if (phase >= 1.0f) {
+      if (__builtin_expect(phase >= 1.0f, 0)) {
         return 0.0f;
       }
       phase += 0.75f;
-    } else if (shape_integral == 1) {
+    } else if (shape < 2.0f) {
+      const float t = 2.0f - shape;
       float breakpoint = 0.001f + 0.499f * t * t * t;
       if (phase < breakpoint) {
         phase *= (0.5f / breakpoint);
@@ -362,11 +361,11 @@ class GrainletOscillator {
       }
       phase += 0.75f;
     } else {
-      t = 1.0f - t;
+      const float t = shape - static_cast<int32_t>(shape);
       phase = 0.25f + phase * (0.5f + t * t * t * 14.5f);
       if (phase >= 0.75f) return 0.0f;
     }
-    return (SineWrappedCell(phase) + 1.0f) * 0.25f;
+    return (ReadOffsetSine<false>(phase) + 1.0f) * 0.25f;
   }
 
   // At the carrier wrap the grainlet ends at zero in all three modes.

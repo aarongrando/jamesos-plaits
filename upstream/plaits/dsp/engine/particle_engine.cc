@@ -61,7 +61,7 @@ void ParticleEngine::Render(
   /* Convert the normalized-frequency-squared event probability back to the
    * 44.1 kHz event rate per second. */
   density *= kSampleRate * (1.0f / 44100.0f);
-  const float gain = 1.0f / density;
+
   const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
 #if FM1_PARTICLE_FAST_RANDOM_GATE && 1
   const ParticleRandomGate random_gate = PrepareParticleRandomGate(density, sync);
@@ -78,7 +78,12 @@ void ParticleEngine::Render(
   }
   if (parameters.skip & ENGINE_SKIP_OUT) {
     fill(&aux[0], &aux[size], 0.0f);
+    const float gain = 1.0f / density;
     uint32_t state = Random::state();
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Keep one copy of the AUX gate and its RNG state in the loop.
+#pragma clang loop unroll(disable)
+#endif
     for (int i = 0; i < kNumParticles; ++i) {
       particle_[i].RenderAuxOnly(random_gate, gain, aux, size, &state);
     }
@@ -107,6 +112,7 @@ void ParticleEngine::Render(
   }
 #endif
   if (i < kNumParticles) {
+    const float gain = 1.0f / density;
     float density_sqrt_for_gain = 0.0f;
     bool density_sqrt_ready = false;
     const float q_sqrt = SemitonesToRatio(parameters.morph >= 0.5f
@@ -144,7 +150,7 @@ void ParticleEngine::Render(
 
   // With a fixed resonance and a cubic tangent approximation, compute
   // the coefficients directly and avoid maintaining a cache key.
-  post_filter_.set_f_q_uncached<FREQUENCY_DIRTY>(min(f0, 0.49f), 0.5f);
+  post_filter_.set_f_q_uncached<FREQUENCY_DIRTY>(FiniteMin(f0, 0.49f), 0.5f);
   {
     // Low-pass Svf on block-local coefficients and states: the members would
     // be reloaded every sample because the output buffer may alias them.

@@ -32,6 +32,7 @@
 #include "stmlib/stmlib.h"
 #include "stmlib/utils/random.h"
 
+#include "plaits/dsp/dsp.h"
 #include "plaits/dsp/fm/dx_units.h"
 #include "plaits/dsp/fm/patch.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
@@ -105,9 +106,7 @@ class Lfo {
       random_value_ = stmlib::Random::GetFloat();
     }
     delay_phase_ += scale * delay_increment_[(delay_phase_ < 0.5f) ? 0 : 1];
-    if (delay_phase_ >= 1.0f) {
-      delay_phase_ = 1.0f;
-    }
+    delay_phase_ = FiniteMin(delay_phase_, 1.0f);
   }
 
   inline void Evaluate() {
@@ -148,7 +147,7 @@ class Lfo {
   inline float value() const {
     switch (waveform_) {
       case WAVEFORM_TRIANGLE:
-        return 2.0f * (phase_ < 0.5f ? 0.5f - phase_ : phase_ - 0.5f);
+        return 2.0f * __builtin_fabsf(phase_ - 0.5f);
 
       case WAVEFORM_RAMP_DOWN:
         return 1.0f - phase_;
@@ -171,7 +170,7 @@ class Lfo {
   }
   
   inline float delay_ramp() const {
-    return delay_phase_ < 0.5f ? 0.0f : (delay_phase_ - 0.5f) * 2.0f;
+    return FiniteMax(0.0f, (delay_phase_ - 0.5f) * 2.0f);
   }
   
   inline float pitch_mod() const {
