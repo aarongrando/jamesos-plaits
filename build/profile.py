@@ -34,8 +34,7 @@ def header(profile):
 def defines(profile):
     text = (ROOT / header(profile)).read_text(encoding="utf-8")
     guard = re.search(r"^#ifndef\s+(\w+_H_)\s*$", text, re.M).group(1)
-    products = {"BR_PRODUCT_FM1": int(profile == "fm1")}
-    return ["%s=%s" % (name, products.get(value, value))
+    return ["%s=%s" % (name, value)
             for name, value in re.findall(r"^#define\s+(\w+)\s+(\S+)", text, re.M) if name != guard]
 
 

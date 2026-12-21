@@ -33,11 +33,21 @@ def run(name, flags, packed, tmp):
 
 
 if __name__ == '__main__':
-    for target, value in [('fm1', '1'), ('smk37', '0')]:
+    for target in ('fm1', 'smk37'):
         flags = subprocess.check_output([sys.executable, 'build/profile.py', target], cwd=ROOT, text=True)
         packed = [f for f in flags.split() if f.startswith('-DFM1_SIX_OP_PACK_BANKS=')]
-        if packed != ['-DFM1_SIX_OP_PACK_BANKS=' + value]:
+        if packed != ['-DFM1_SIX_OP_PACK_BANKS=1']:
             raise SystemExit(f'{target} bank profile mismatch: {packed}')
+    for macros, expected in [
+        ([], 0),
+        (['-DBR_PRODUCT_FM1=1', '-DBR_PRODUCT_SMK37=0'], 1),
+        (['-DBR_PRODUCT_FM1=0', '-DBR_PRODUCT_SMK37=1'], 1),
+        (['-DBR_PRODUCT_SMK37=1', '-DFM1_SIX_OP_PACK_BANKS=0'], 0),
+    ]:
+        source = ('#include "plaits/wavetable_pack.h"\n'
+                  f'static_assert(FM1_SIX_OP_PACK_BANKS == {expected}, "bank profile mismatch");\n')
+        subprocess.run([*FLAGS, *macros, '-fsyntax-only', '-x', 'c++', '-'],
+                       cwd=ROOT, text=True, input=source, check=True)
     subprocess.run([sys.executable, 'tools/pack_fm_banks.py'], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         for name, flags in PROFILES.items():
