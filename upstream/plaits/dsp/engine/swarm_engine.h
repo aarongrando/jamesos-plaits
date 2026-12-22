@@ -133,6 +133,15 @@ class GrainEnvelope {
   DISALLOW_COPY_AND_ASSIGN(GrainEnvelope);
 };
 
+// The sum of the saws which neither move in pitch nor wrap within a block:
+// a first frame, then the first two differences of a parabola.
+struct SwarmCurve {
+  float first;
+  float value;
+  float slope;
+  float bend;
+};
+
 class SwarmVoice {
  public:
   SwarmVoice() { }
@@ -167,7 +176,8 @@ class SwarmVoice {
       float size_ratio,
       float* saw,
       float* sine,
-      size_t size) {
+      size_t size,
+      SwarmCurve* curve) {
     // Burst mode is the only reachable mode (plaits_config.h).
     const bool new_grain = envelope_.Step(density, true, start_burst);
     float expo_amount;
@@ -197,22 +207,12 @@ class SwarmVoice {
         // The product of two straight lines, by its first two differences.
         const float gain_step = (amplitude - saw_gain_) * step;
         const float g = saw_gain_ + gain_step;
-        saw[0] += (next - 1.0f) * g;
         const float bend = 2.0f * f * gain_step;
         const float x = (phase - 1.0f) + f;
-        float value = x * (g + gain_step);
-        float slope = f * g + x * gain_step + bend;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-        for (size_t i = 1; i < kBlockSize; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-          saw[i] += value;
-          value += slope;
-          slope += bend;
-        }
+        curve->first += (next - 1.0f) * g;
+        curve->value += x * (g + gain_step);
+        curve->slope += f * g + x * gain_step + bend;
+        curve->bend += bend;
       }
       saw_gain_ = amplitude;
     } else {

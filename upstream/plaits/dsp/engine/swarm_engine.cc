@@ -98,6 +98,7 @@ void SwarmEngine::Render(
   previous_f0_ = f0;
   previous_spread_ = spread;
   SwarmVoice* voice = swarm_voice_;
+  SwarmCurve curve = { 0.0f, 0.0f, 0.0f, 0.0f };
   for (int i = 0; i < kNumSwarmVoices; ++i) {
     voice[i].Render(
         f0,
@@ -108,8 +109,26 @@ void SwarmEngine::Render(
         size_ratio,
         out,
         aux,
-        size);
+        size,
+        &curve);
     size_ratio *= 0.97f;
+  }
+  // Only blocks of kBlockSize frames contribute to the curve.
+  if (size == kBlockSize) {
+    out[0] += curve.first;
+    float value = curve.value;
+    float slope = curve.slope;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (size_t i = 1; i < kBlockSize; ++i) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+      out[i] += value;
+      value += slope;
+      slope += curve.bend;
+    }
   }
 }
 
