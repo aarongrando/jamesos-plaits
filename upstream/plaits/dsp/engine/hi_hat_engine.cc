@@ -122,12 +122,12 @@ void HiHatEngine::Render(
   if (read[0]) {
     hi_hat_1_.RenderMetal(
         sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
-        temp_buffer_, temp_buffer_ + kMaxRunSize, out, size);
+        temp_buffer_, temp_buffer_ + size, out, size);
   }
   if (read[1]) {
     hi_hat_2_.RenderMetal(
         sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
-        temp_buffer_, temp_buffer_ + kMaxRunSize, aux, size);
+        temp_buffer_, temp_buffer_ + size, aux, size);
   }
   // The hats take turns drawing from the random sequence.
   const size_t block = parameters.in_blocks ? kBlockSize : size;
