@@ -192,6 +192,13 @@ class LPCSpeechSynthController {
   
   void Init(LPCSpeechSynthWordBank* word_bank);
   
+  // Whether the next kMaxRunSize frames play the current frame, or scan to
+  // the same position in every block. A new frame starts with a block.
+  bool keeps_frame() const {
+    return remaining_frame_samples_ > kMaxRunSize - kBlockSize ||
+        (playback_frame_ == -1 && !remaining_frame_samples_);
+  }
+
   void Render(
       bool free_running,
       bool trigger,

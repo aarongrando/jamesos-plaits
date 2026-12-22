@@ -749,8 +749,9 @@ uint32_t Voice::RenderDirect(
 
     // Render what is still wanted, as far as the frames share one gate
     // setting and the raw buffers hold them. Only the speech engine can
-    // switch between its own envelope and the gate from chunk to chunk.
-    const bool together = !outputs_change && request.engine != 15;
+    // switch between its own envelope and the gate, in the first chunk that
+    // has new controls.
+    const bool together = !outputs_change && (request.engine != 15 || chunks);
     const uint32_t trigger_window = (2u << lag) - 1u;
     Engine* const e = active_engine_;
     uint32_t history = trigger_history_;

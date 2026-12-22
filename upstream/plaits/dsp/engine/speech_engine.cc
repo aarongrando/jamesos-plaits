@@ -138,6 +138,7 @@ void SpeechEngine::Render(
         out,
         size);
   }
+  steady = group <= 1.0f || lpc_speech_synth_controller_.keeps_frame();
 }
 
 }  // namespace plaits
