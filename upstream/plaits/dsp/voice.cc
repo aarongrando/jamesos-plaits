@@ -652,6 +652,12 @@ inline __attribute__((always_inline)) void Voice::WriteDirect(
   }
 }
 
+/* The most frames an engine takes in one call once nothing about the note
+ * changes. 0: its state advances once per call, so it keeps short calls. */
+static const uint8_t kRunFrames[] = {
+  48, 48, 0, 0, 0, 48, 0, 0, 48, 48, 48, 48,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
 uint32_t Voice::RenderDirect(
     const DirectRequest& request,
     int16_t* out,
@@ -751,6 +757,8 @@ uint32_t Voice::RenderDirect(
     // setting and the raw buffers hold them. Only the speech engine can
     // switch between its own envelope and the gate from chunk to chunk.
     const bool together = !outputs_change && request.engine != 15;
+    const uint32_t trigger_window = (2u << lag) - 1u;
+    const bool long_runs = !outputs_change && kRunFrames[request.engine] > size;
     Engine* const e = active_engine_;
     uint32_t history = trigger_history_;
     bool high = trigger_state_;
@@ -765,9 +773,21 @@ uint32_t Voice::RenderDirect(
           : was_high ? TRIGGER_HIGH : TRIGGER_RISING_EDGE | TRIGGER_HIGH;
 
       bool enveloped = e->post_processing_settings.already_enveloped;
-      e->Render(p, &out_buffer_[end], &aux_buffer_[end], size, &enveloped);
+      size_t run = size;
+      if (long_runs && chunks > 1 && was_high == high &&
+          direct_state_ != DIRECT_CHANGED &&
+          ((history & trigger_window) == 0 ||
+           (history & trigger_window) == trigger_window)) {
+        const size_t wanted = n - end;
+        const size_t space = kRunFrames[request.engine] < kRawFrames - end
+            ? kRunFrames[request.engine] : kRawFrames - end;
+        // The last short call would render the frames up to a full chunk.
+        run = (wanted + kBlockSize - 1) / kBlockSize * kBlockSize;
+        if (run > space) run = space;
+      }
+      e->Render(p, &out_buffer_[end], &aux_buffer_[end], run, &enveloped);
       ++chunks;
-      end += size;
+      end += run;
       again = together && end < n && end + size <= kRawFrames;
       if (__builtin_expect(
               direct_state_ != (enveloped ? DIRECT_ENVELOPED : DIRECT_GATED),

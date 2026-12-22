@@ -46,7 +46,7 @@ static const size_t kF0DelaySamples =
 #endif
 
 PLAITS_COLD_INIT_ATTR void StringEngine::Init(BufferAllocator* allocator) {
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize);
+  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize);
   for (int i = 0; i < kNumStrings; ++i) {
     voice_[i].Init(allocator);
     f0_[i] = 0.01f;

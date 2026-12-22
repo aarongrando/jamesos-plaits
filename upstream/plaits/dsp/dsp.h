@@ -123,6 +123,7 @@ __attribute__((always_inline)) inline float FiniteClamp(
 }
 
 const size_t kMaxBlockSize = 24;
+const size_t kMaxRunSize = 48;
 const size_t kBlockSize = 12;
 
 }  // namespace plaits

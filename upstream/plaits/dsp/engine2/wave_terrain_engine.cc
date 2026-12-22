@@ -42,7 +42,7 @@ PLAITS_COLD_INIT_ATTR void WaveTerrainEngine::Init(BufferAllocator* allocator) {
   path_.Init();
   offset_ = 0.0f;
   terrain_ = 0.0f;
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize * 4);
+  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize * 4);
   user_terrain_ = NULL;
 }
 

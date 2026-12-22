@@ -33,6 +33,8 @@
 
 namespace plaits {
   
+struct FMControls;
+
 class FMEngine : public Engine {
  public:
   FMEngine() { }
@@ -48,6 +50,9 @@ class FMEngine : public Engine {
       bool* already_enveloped);
   
  private:
+  template<bool frequency_feedback, bool with_sub>
+  void RenderRun(const FMControls& c, float* out, float* aux, size_t size);
+
   uint32_t carrier_phase_;
   uint32_t modulator_phase_;
   uint32_t sub_phase_;

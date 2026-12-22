@@ -48,7 +48,7 @@ PLAITS_COLD_INIT_ATTR void NoiseEngine::Init(BufferAllocator* allocator) {
   previous_q_ = 0.0f;
   previous_mode_ = 0.0f;
 
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize);
+  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize);
 }
 
 PLAITS_COLD_INIT_ATTR void NoiseEngine::Reset() {

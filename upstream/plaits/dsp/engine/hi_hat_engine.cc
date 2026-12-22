@@ -37,7 +37,7 @@ using namespace stmlib;
 PLAITS_COLD_INIT_ATTR void HiHatEngine::Init(BufferAllocator* allocator) {
   hi_hat_1_.Init();
   hi_hat_2_.Init();
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize * 2);
+  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize * 2);
   // Both hat models consume normalized Plaits controls. -1 is outside that
   // domain, so the first render always computes the coefficients.
   cached_tone_ = -1.0f;

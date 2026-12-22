@@ -45,8 +45,8 @@ PLAITS_COLD_INIT_ATTR void SpeechEngine::Init(BufferAllocator* allocator) {
   lpc_speech_synth_controller_.Init(&lpc_speech_synth_word_bank_);
   word_bank_quantizer_.Init(LPC_SPEECH_SYNTH_NUM_WORD_BANKS + 1, 0.1f, false);
   
-  temp_buffer_[0] = allocator->Allocate<float>(kMaxBlockSize);
-  temp_buffer_[1] = allocator->Allocate<float>(kMaxBlockSize);
+  temp_buffer_[0] = allocator->Allocate<float>(kMaxRunSize);
+  temp_buffer_[1] = allocator->Allocate<float>(kMaxRunSize);
   
   prosody_amount_ = 0.0f;
   speed_ = 0.0f;
