@@ -64,6 +64,7 @@
 #include "stmlib/dsp/polyblep.h"
 
 #include "plaits/dsp/oscillator/oscillator.h"
+#include "plaits/dsp/oscillator/sine_oscillator.h"
 
 #include <algorithm>
 
@@ -222,30 +223,20 @@ class VariableShapeOscillator {
       const float ds = (frequency - sf) / 24.0f;
       const float dw = (pw - width) / 24.0f;
       const float da = (phase_modulation_amount - mod) / 24.0f;
-      // In a block without an edge, all four ramps are constant when
-      // their first rounded updates reproduce their current bits.
-      auto same = [](float x, float step) __attribute__((always_inline)) {
-        return __builtin_bit_cast(uint32_t, x + step) ==
-            __builtin_bit_cast(uint32_t, x);
-      };
       // The edge check above keeps the slope direction fixed for all
-      // 24 samples. Choose it once for both moving and settled ramps.
-      auto run = [&](bool settled, bool descending)
+      // 24 samples.
+      auto run = [&](bool descending)
           __attribute__((always_inline)) {
 #pragma clang loop unroll_count(3)
         for (size_t i = 0; i < 24; ++i) {
           {
 #pragma clang fp reassociate(off)
-            if (!settled) {
-              mf += dm;
-              sf += ds;
-            }
+            mf += dm;
+            sf += ds;
             mp += mf;
             sp += sf;
-            if (!settled) {
-              width += dw;
-              mod += da;
-            }
+            width += dw;
+            mod += da;
           }
           if (enable_sync) {
 #pragma clang fp reassociate(off) contract(off)
@@ -265,19 +256,10 @@ class VariableShapeOscillator {
               : sp * PdOpaque(1.0f / width);
         }
       };
-      if (same(mf, dm) && same(sf, ds) &&
-          same(width, dw) && same(mod, da)) {
-        if (falling) {
-          run(true, true);
-        } else {
-          run(true, false);
-        }
+      if (falling) {
+        run(true);
       } else {
-        if (falling) {
-          run(false, true);
-        } else {
-          run(false, false);
-        }
+        run(false);
       }
       master_phase_ = mp;
       slave_phase_ = sp;
@@ -289,23 +271,6 @@ class VariableShapeOscillator {
       return;
     }
 #endif
-    // A control holds its stored bits for the whole call when the first
-    // interpolated step rounds back to the stored value.
-    uint32_t previous_pw_bits, pw_bits;
-    __builtin_memcpy(&previous_pw_bits, &previous_pw_, sizeof(uint32_t));
-    __builtin_memcpy(&pw_bits, &pw_, sizeof(uint32_t));
-    if (__builtin_expect(size && previous_pw_bits == pw_bits &&
-        Holds(master_frequency_, master_frequency, size) &&
-        Holds(slave_frequency_, frequency, size) && Holds(pw_, pw, size), 0)) {
-      // The phase modulation amount may still move: it is interpolated.
-      stmlib::ParameterInterpolator phase_modulation(
-          &phase_modulation_, phase_modulation_amount, size);
-      RenderPhaseDistortionLoop<enable_sync, true>(
-          nullptr, nullptr, nullptr, &phase_modulation, 1.0f / pw_,
-          1.0f / (1.0f - pw_), out, size);
-      return;
-    }
-
     stmlib::ParameterInterpolator master_fm(
         &master_frequency_, master_frequency, size);
     stmlib::ParameterInterpolator fm(&slave_frequency_, frequency, size);
@@ -317,6 +282,107 @@ class VariableShapeOscillator {
     // the current width instead of testing for a second kind of hold.
     RenderPhaseDistortionLoop<enable_sync, false>(
         &master_fm, &fm, &pwm, &phase_modulation, 0.0f, 0.0f, out, size);
+  }
+
+  // Render frames of the modulated sine itself, two phases per frame, while
+  // every control holds its stored value. Returns false if one moves.
+  // Between edges both phases and the slope are straight lines.
+  template<bool enable_sync>
+  __attribute__((noinline)) bool TryPhaseDistortionHeld(
+      float master_frequency, float frequency, float pw, float amount,
+      float* out, size_t frames) {
+    const size_t size = 2 * frames;
+    master_frequency = FiniteMin(master_frequency, kMaxFrequency);
+    pw = FiniteClamp(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
+    if (!size || previous_pw_ != pw_ ||
+        !Holds(master_frequency_, master_frequency, size) ||
+        !Holds(slave_frequency_, frequency, size) || !Holds(pw_, pw, size) ||
+        !Holds(phase_modulation_, amount, size)) {
+      return false;
+    }
+    master_frequency = master_frequency_;
+    frequency = slave_frequency_;
+    pw = pw_;
+    amount = phase_modulation_;
+    const float slope_up = 1.0f / pw;
+    const float slope_down = 1.0f / (1.0f - pw);
+    const float per_master = 1.0f / master_frequency;
+    const float per_slave = 1.0f / frequency;
+    // Phases in units of 2^-27 cycles leave room for 16 cycles.
+    const float kUnits = 134217728.0f;
+    const auto word = [](float units) __attribute__((always_inline)) {
+      return (static_cast<uint32_t>(static_cast<int32_t>(units)) << 5) +
+          0x40000000u;
+    };
+    do {
+      const float mp = master_phase_;
+      const float sp = slave_phase_;
+      float master_limit = 1.0f;
+      float slave_limit = high_ ? 1.0f : pw;
+      if (!enable_sync) {
+        // Inside one binade every rounded phase addition is the same.
+        master_limit = BinadeEnd(mp);
+        slave_limit = FiniteMin(slave_limit, BinadeEnd(sp));
+      }
+      // The margin covers the rounding of 96 additions and of this bound.
+      const float steps = FiniteMin(
+          FiniteMin((master_limit - 0.00001f - mp) * per_master,
+                    (slave_limit - 0.00001f - sp) * per_slave),
+          static_cast<float>(size));
+      size_t n = steps < 4.0f || (high_ && sp < pw)
+          ? 0 : static_cast<size_t>(static_cast<int32_t>(steps)) >> 1;
+      if (n > frames) n = frames;
+      if (!n) {
+        float phase[4];
+        n = frames < 2 ? frames : 2;
+        stmlib::ParameterInterpolator phase_modulation(
+            &phase_modulation_, amount, size);
+        RenderPhaseDistortionLoop<enable_sync, true>(
+            nullptr, nullptr, nullptr, &phase_modulation, slope_up,
+            slope_down, phase, 2 * n);
+        for (size_t i = 0; i < n; ++i) {
+          out[i] = 0.5f * (SinePhaseWord<true>(word(phase[2 * i] * kUnits)) +
+              SinePhaseWord<true>(word(phase[2 * i + 1] * kUnits)));
+        }
+      } else {
+        const float gain = high_ ? -slope_down : slope_up;
+        const float offset = high_ ? 1.0f + pw * slope_down : 0.0f;
+        if (enable_sync) {
+          RenderSyncedRun(gain, offset, out, n);
+        } else {
+          // Step two phase words. Only the first one reads the sample
+          // pending from the previous run, which can hold an edge correction.
+          const float first_mp = RoundedSum(mp, master_frequency);
+          const float first_sp = RoundedSum(sp, frequency);
+          const float dm = RoundedSum(first_mp, master_frequency) - first_mp;
+          const float ds = RoundedSum(first_sp, frequency) - first_sp;
+          const float scale = amount * kUnits;
+          uint32_t a = word(first_mp * kUnits + next_sample_ * scale);
+          uint32_t b = word((first_mp + dm) * kUnits +
+                            (first_sp * gain + offset) * scale);
+          const uint32_t step = static_cast<uint32_t>(static_cast<int32_t>(
+              dm * kUnits + ds * gain * scale)) << 5;
+          const float last = static_cast<float>(static_cast<int32_t>(2 * n - 1));
+          master_phase_ = first_mp + dm * last;
+          slave_phase_ = first_sp + ds * last;
+          next_sample_ = slave_phase_ * gain + offset;
+          size_t i = 0;
+          do {
+            const float x = SinePhaseWord<true>(a);
+            const float y = SinePhaseWord<true>(b);
+            a = b + step;
+            b = a + step;
+#if defined(__clang__)
+            __asm__("" : "+r"(a), "+r"(b));
+#endif
+            out[i] = 0.5f * (x + y);
+          } while (++i != n);
+        }
+      }
+      out += n;
+      frames -= n;
+    } while (frames);
+    return true;
   }
 
   // Dual Wave runs three synced oscillators. A ramp whose next rounded
@@ -367,6 +433,66 @@ class VariableShapeOscillator {
     __builtin_memcpy(&a, &current, sizeof(a));
     __builtin_memcpy(&b, &first, sizeof(b));
     return a == b;
+  }
+
+  // The end of the power-of-two interval that holds a positive phase.
+  static __attribute__((always_inline)) inline float BinadeEnd(float phase) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &phase, sizeof(bits));
+    bits = (bits & 0x7f800000u) + 0x00800000u;
+    __builtin_memcpy(&phase, &bits, sizeof(bits));
+    return phase;
+  }
+  static __attribute__((always_inline)) inline float RoundedSum(
+      float a, float b) {
+    a += b;
+#if defined(__clang__)
+    __asm__("" : "+r"(a));
+#endif
+    return a;
+  }
+
+  // Phase distortion between edges: the master phasor bent by the pulse
+  // width, plus the slave's slope under a window that closes at each reset.
+  __attribute__((always_inline)) inline void RenderSyncedRun(
+      float gain, float offset, float* out, size_t frames) {
+    const float kUnits = 134217728.0f;
+    const float skew = __builtin_fabsf(pw_ - 0.5f) * 2.0f;
+    const float straight = (1.0f - skew) * kUnits;
+    const float bent = skew * kUnits;
+    // The window w * (2 - w) with w = 4 * u is 16 * u * (0.5 - u).
+    const float scale = 16.0f * kUnits * phase_modulation_;
+    const float modulation_gain = gain * scale;
+    const float modulation_offset = offset * scale;
+    const float mf = master_frequency_;
+    const float sf = slave_frequency_;
+    float mp = master_phase_;
+    float sp = slave_phase_;
+    float modulation = next_sample_ * scale;
+    float* const end = out + frames;
+    const auto next = [&]() __attribute__((always_inline)) {
+      {
+#pragma clang fp reassociate(off)
+        mp += mf;
+        sp += sf;
+      }
+      const float p2 = mp * mp;
+      const float u = mp - p2;
+      const float phase = mp * straight + p2 * p2 * bent +
+          u * (0.5f - u) * modulation;
+      modulation = sp * modulation_gain + modulation_offset;
+      return SinePhaseWord<true>(
+          (static_cast<uint32_t>(static_cast<int32_t>(phase)) << 5) +
+              0x40000000u);
+    };
+    do {
+      const float x = next();
+      const float y = next();
+      *out++ = 0.5f * (x + y);
+    } while (out != end);
+    master_phase_ = mp;
+    slave_phase_ = sp;
+    next_sample_ = sp * gain + offset;
   }
 
   enum SyncControlMode { kInterpolated, kDetectHeld, kHeld, kQuietRun };
