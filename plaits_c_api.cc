@@ -258,9 +258,9 @@ void AppendFrames(PlaitsState* s, const plaits::Patch& patch,
 }
 #endif  // !FM1_PLAITS_DIRECT_OUTPUT
 
-void UpdateControls(PlaitsState* s, uint32_t model, int32_t pitch_q7,
-                    uint16_t timbre_q15, uint16_t morph_q15,
-                    uint16_t harmonics_q15) {
+__attribute__((always_inline)) inline void UpdateControls(
+    PlaitsState* s, uint32_t model, int32_t pitch_q7, uint16_t timbre_q15,
+    uint16_t morph_q15, uint16_t harmonics_q15) {
   if (model >= PLAITS_MODEL_COUNT) model = PLAITS_MODEL_COUNT - 1u;
   if (timbre_q15 > 32767u) timbre_q15 = 32767u;
   if (morph_q15 > 32767u) morph_q15 = 32767u;

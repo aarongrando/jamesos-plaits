@@ -366,7 +366,9 @@ class ResonatorSvf {
   };
 
 
-  bool ComputeDirectStateTransform(
+  // Runs for each mode of the block. Compilers that weigh calls by their
+  // size leave this out of line.
+  __attribute__((always_inline)) inline bool ComputeDirectStateTransform(
       float g,
       float r_plus_g,
       float h,
