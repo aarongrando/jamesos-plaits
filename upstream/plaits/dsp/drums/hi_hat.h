@@ -184,7 +184,7 @@ class RingModNoise {
   RingModNoise() { }
   ~RingModNoise() { }
 
-  void Init() {
+  PLAITS_COLD_INIT_ATTR void Init() {
     for (int i = 0; i < 6; ++i) {
       oscillator_[i].Init();
     }

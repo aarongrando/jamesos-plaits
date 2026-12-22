@@ -68,7 +68,7 @@ void FMVoice::Render(float* buffer, size_t size) {
 #endif
 }
 
-void FMVoice::LoadPatch(const fm::Patch* patch) {
+PLAITS_COLD_INIT_ATTR void FMVoice::LoadPatch(const fm::Patch* patch) {
   if (patch == patch_) {
     return;
   }
@@ -108,7 +108,7 @@ PLAITS_COLD_INIT_ATTR void SixOpEngine::Reset() {
   
 }
 
-void SixOpEngine::LoadUserData(const uint8_t* user_data) {
+PLAITS_COLD_INIT_ATTR void SixOpEngine::LoadUserData(const uint8_t* user_data) {
 #if FM1_SIX_OP_PACK_BANKS
   // External SysEx may expire immediately after this call. Only keep a
   // pointer for factory banks, which live in flash for the whole session.

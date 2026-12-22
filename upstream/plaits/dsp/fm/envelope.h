@@ -43,6 +43,7 @@
 #ifndef PLAITS_DSP_FM_ENVELOPE_H_
 #define PLAITS_DSP_FM_ENVELOPE_H_
 
+#include "plaits_config.h"
 #include "stmlib/stmlib.h"
 
 #include <algorithm>
@@ -236,7 +237,7 @@ class Envelope {
 
 class OperatorEnvelope : public Envelope<4, true> {
  public:
-  void Set(const uint8_t rate[NUM_STAGES], const uint8_t level[NUM_STAGES],
+  PLAITS_COLD_INIT_ATTR void Set(const uint8_t rate[NUM_STAGES], const uint8_t level[NUM_STAGES],
            uint8_t global_level, float scale) {
     // Configure levels.
     for (int i = 0; i < NUM_STAGES; ++i) {
@@ -281,7 +282,7 @@ class OperatorEnvelope : public Envelope<4, true> {
 
 class PitchEnvelope : public Envelope<4, false> {
  public:
-  void Set(const uint8_t rate[NUM_STAGES], const uint8_t level[NUM_STAGES],
+  PLAITS_COLD_INIT_ATTR void Set(const uint8_t rate[NUM_STAGES], const uint8_t level[NUM_STAGES],
            float scale) {
     // Configure levels.
     for (int i = 0; i < NUM_STAGES; ++i) {

@@ -29,6 +29,7 @@
 #ifndef PLAITS_DSP_FM_ALGORITHMS_H_
 #define PLAITS_DSP_FM_ALGORITHMS_H_
 
+#include "plaits_config.h"
 #include "stmlib/dsp/dsp.h"
 
 #include "plaits/dsp/fm/operator.h"
@@ -86,7 +87,7 @@ class Algorithms {
     uint8_t output_index;
   };
   
-  inline void Init() {
+  PLAITS_COLD_INIT_ATTR inline void Init() {
     for (int i = 0; i < NUM_ALGORITHMS; ++i) {
       Compile(i);
     }
@@ -120,7 +121,7 @@ class Algorithms {
     return NULL;
   }
   
-  inline void Compile(int algorithm) {
+  PLAITS_COLD_INIT_ATTR inline void Compile(int algorithm) {
     const uint8_t* opcodes = opcodes_[algorithm];
     for (int i = 0; i < num_operators; ) {
       uint8_t opcode = opcodes[i];

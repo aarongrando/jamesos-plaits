@@ -29,6 +29,7 @@
 #ifndef PLAITS_DSP_FM_PATCH_H_
 #define PLAITS_DSP_FM_PATCH_H_
 
+#include "plaits_config.h"
 #include "stmlib/stmlib.h"
 
 namespace plaits {
@@ -95,7 +96,7 @@ struct Patch {
     return static_cast<uint8_t*>(static_cast<void*>(this));
   }
   
-  inline void Unpack(const uint8_t* data) {
+  PLAITS_COLD_INIT_ATTR inline void Unpack(const uint8_t* data) {
     for (int i = 0; i < 6; ++i) {
       Operator* o = &op[i];
       const uint8_t* op_data = &data[i * 17];

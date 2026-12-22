@@ -78,7 +78,7 @@ class Voice {
     float amp_mod;
   };
   
-  inline void Init(
+  PLAITS_COLD_INIT_ATTR inline void Init(
       const Algorithms<num_operators>* algorithms,
       float sample_rate) {
     algorithms_ = algorithms;
@@ -114,7 +114,7 @@ class Voice {
   // Pre-compute everything that can be pre-computed once a patch is loaded:
   // - envelope constants
   // - frequency ratios
-  inline bool Setup() {
+  PLAITS_COLD_INIT_ATTR inline bool Setup() {
     if (!dirty_) {
       return false;
     }

@@ -28,6 +28,7 @@
 
 #include "plaits/dsp/chords/chord_bank.h"
 
+#include "plaits_config.h"
 #include "stmlib/dsp/units.h"
 
 namespace plaits {
@@ -81,7 +82,7 @@ const float ChordBank::chords_[kChordNumChords][kChordNumNotes] = {
 
 #endif  // JON_CHORDS
 
-void ChordBank::Init(BufferAllocator* allocator) {
+PLAITS_COLD_INIT_ATTR void ChordBank::Init(BufferAllocator* allocator) {
   ratios_ = allocator->Allocate<float>(kChordNumChords * kChordNumNotes);
   note_count_ = allocator->Allocate<int>(kChordNumChords);
   sorted_ratios_ = allocator->Allocate<float>(kChordNumNotes);
@@ -89,7 +90,7 @@ void ChordBank::Init(BufferAllocator* allocator) {
   chord_index_quantizer_.Init(kChordNumChords, 0.075f, false);
 }
 
-void ChordBank::Reset() {
+PLAITS_COLD_INIT_ATTR void ChordBank::Reset() {
   for (int i = 0; i < kChordNumChords; ++i) {
     int count = 0;
     for (int j = 0; j < kChordNumNotes; ++j) {

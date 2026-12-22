@@ -79,7 +79,7 @@ PLAITS_COLD_INIT_ATTR void WavetableEngine::Reset() {
   
 }
 
-void WavetableEngine::LoadUserData(const uint8_t* user_data) {
+PLAITS_COLD_INIT_ATTR void WavetableEngine::LoadUserData(const uint8_t* user_data) {
   blend_waves_ = NULL;
   for (int bank = 0; bank < kNumBanks; ++bank) {
     for (int wave = 0; wave < kNumWavesPerBank; ++wave) {
