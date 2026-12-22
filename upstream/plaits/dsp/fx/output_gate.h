@@ -22,6 +22,10 @@
 
 namespace plaits {
 
+/* Raw frames of one output that the voice keeps: up to four engine chunks go
+ * through the output stage together. AUX is stored right after OUT. */
+const size_t kRawFrames = 2 * kMaxBlockSize;
+
 inline __attribute__((always_inline)) int32_t VoiceSample(float x) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   int32_t sample = 1 + static_cast<int32_t>(x);
@@ -119,7 +123,7 @@ class OutputGate {
     c.q = q;
   }
 
-  /* Both outputs, gains at rest. AUX is kMaxBlockSize frames after OUT. */
+  /* Both outputs, gains at rest. AUX is kRawFrames after OUT. */
   __attribute__((noinline)) void Two(const float* in, int16_t* out,
                                      size_t size, int32_t aux_mix) {
     const float a = a_;
@@ -133,7 +137,7 @@ class OutputGate {
     float q2 = channel_[1].q;
     auto next = [&]() __attribute__((always_inline)) {
       int32_t x = VoiceSample(Filter(*in * gain, a, b, &w, &q)) * out_mix;
-      x += VoiceSample(Filter(in[kMaxBlockSize] * gain2, a, b, &w2, &q2)) *
+      x += VoiceSample(Filter(in[kRawFrames] * gain2, a, b, &w2, &q2)) *
           aux_mix;
       ++in;
       *out++ = static_cast<int16_t>(x >> 15);

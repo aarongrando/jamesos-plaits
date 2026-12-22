@@ -235,7 +235,7 @@ class Voice {
    * Returns the number of engine chunks rendered; frames of the last one
    * that were not needed stay queued for the next request. */
   uint32_t RenderDirect(const DirectRequest& request, int16_t* out, size_t n);
-  uint32_t queued_frames() const { return chunk_size_ - chunk_position_; }
+  uint32_t queued_frames() const { return raw_end_ - raw_position_; }
 #endif
   /* Activate one integer-selected engine without advancing envelopes, trigger
    * delay, output samples, or model DSP state. */
@@ -339,10 +339,10 @@ class Voice {
   ChannelPostProcessor out_post_processor_;
   ChannelPostProcessor aux_post_processor_;
   
-  float out_buffer_[kMaxBlockSize];
-  float aux_buffer_[kMaxBlockSize];
-
 #if FM1_PLAITS_DIRECT_OUTPUT
+  float out_buffer_[kRawFrames];
+  float aux_buffer_[kRawFrames];
+
   /* What RenderDirect has prepared for the chunks of this engine. */
   enum DirectState {
     DIRECT_CHANGED = 0,   // prepare again
@@ -351,10 +351,9 @@ class Voice {
   };
   void PrepareDirect(const PostProcessingSettings& settings, bool enveloped,
                      size_t size, uint8_t skip);
-  void WriteDirect(int16_t* out, size_t position, size_t size, uint8_t unread,
-                   int32_t aux_mix);
-  void LimitDirect(const PostProcessingSettings& settings, uint8_t outputs,
-                   size_t size);
+  void WriteDirect(int16_t* out, size_t position, size_t size, size_t end,
+                   uint8_t unread, int32_t aux_mix);
+  void LimitDirect(uint8_t outputs, size_t size);
   OutputGate output_gate_;
   float direct_gain_[2];      // raw OUT / AUX to 16-bit steps, before the gate
   float compressed_level_;
@@ -363,11 +362,14 @@ class Voice {
   uint8_t limited_outputs_;   // ENGINE_SKIP_* bits of outputs with a limiter
   uint8_t silenced_outputs_;  // back in the mix, not yet rendered
   uint8_t trigger_history_;   // bit k: the trigger k chunks ago
-  uint8_t chunk_size_;
-  uint8_t chunk_position_;    // first queued frame of the raw buffers
+  uint8_t raw_position_;      // the queued frames of the raw buffers
+  uint8_t raw_end_;
   bool chunk_enveloped_;
   bool chunk_moving_;         // a gate gain moves during the chunk
   bool chunk_twin_;           // the engine wrote the same signal to both
+#else
+  float out_buffer_[kMaxBlockSize];
+  float aux_buffer_[kMaxBlockSize];
 #endif
   
   DISALLOW_COPY_AND_ASSIGN(Voice);
