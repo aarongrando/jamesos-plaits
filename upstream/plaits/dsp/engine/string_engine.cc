@@ -28,6 +28,10 @@
 
 #include "plaits/dsp/engine/string_engine.h"
 
+#include "stmlib/utils/random.h"
+
+#include "plaits/dsp/noise/random_blocks.h"
+
 #include <algorithm>
 
 namespace plaits {
@@ -79,7 +83,7 @@ void StringEngine::Render(
   
   const float f0 = NoteToFrequency(parameters.note);
   f0_[active_string_] = f0;
-  f0_delay_.Write(f0);
+  for (size_t i = 0; i < size; i += kBlockSize) f0_delay_.Write(f0);
 
   // After its noise burst, each excitation filter can settle to a
   // constant. Sum the leading settled voices once. Stop at the first
@@ -92,7 +96,7 @@ void StringEngine::Render(
       aux_addr - main_addr : main_addr - aux_addr;
   float excitation = 0.0f;
   int held_count = 0;
-  if (triggered < 0 && size <= kMaxBlockSize && gap >= size * sizeof(float)) {
+  if (triggered < 0 && size <= kMaxRunSize && gap >= size * sizeof(float)) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang fp reassociate(off)
 #endif
@@ -126,7 +130,11 @@ void StringEngine::Render(
       parameters.timbre * parameters.timbre, parameters.morph);
   const String::Parameters shared(
       controls.non_linearity, controls.brightness, controls.damping);
+  // Strings that hear their noise take turns drawing it in blocks of 12.
+  const bool dispersion = shared.non_linearity > 0.0f;
+  steady = !dispersion || shared.noise_amount == 0.0f;
   for (int i = 0; i < kNumStrings; ++i) {
+    steady = steady && String::FullRate(f0_[i]);
     if (i < held_count) {
       voice_[i].RenderHeld(f0_[i], shared, out, size);
       continue;
@@ -139,6 +147,15 @@ void StringEngine::Render(
         out,
         aux,
         size);
+    steady = steady && !voice_[i].bursting();
+  }
+  if (dispersion && size > kBlockSize) {
+    static_assert(kNumStrings == 3, "each string draws every third block");
+    uint32_t rng = Random::state();
+    for (size_t i = kBlockSize; i < size; i += kBlockSize) {
+      rng = SkipThreeRandomBlocks(rng);
+    }
+    Random::Seed(rng);
   }
 }
 
