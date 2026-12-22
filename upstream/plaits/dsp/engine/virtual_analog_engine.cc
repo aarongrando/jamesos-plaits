@@ -75,6 +75,41 @@ float VirtualAnalogEngine::ComputeDetuning(float detune) const {
   return (a + (b - a) * Squash(Squash(detune_fractional))) * sign;
 }
 
+// Write or add a buffer under a gain ramp. Returns the last gain.
+static __attribute__((noinline)) float Mix(
+    const float* in, RunMode mode, float gain, float step, float* out,
+    size_t size) {
+  for (size_t i = 0; i < size; ++i) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+    gain += step;
+    const float x = in[i] * gain;
+    out[i] = mode == RUN_ADD ? out[i] + x : x;
+  }
+  return gain;
+}
+
+// One synced oscillator into the mix. A held one renders in place.
+static __attribute__((noinline)) float MixDualWave(
+    VariableShapeOscillator* oscillator, float master_frequency,
+    float frequency, float pw, float waveshape, RunMode mode, float gain,
+    float step, float* temp, float* out, size_t size) {
+  if (RoundedSum(gain, step) == gain &&
+      VariableShapeOscillator::TryHeld<true>(
+          oscillator, master_frequency, frequency, pw, waveshape, mode, gain,
+          out, size)) {
+    return gain;
+  }
+  if (!VariableShapeOscillator::TryHeld<true>(
+          oscillator, master_frequency, frequency, pw, waveshape, RUN_WRITE,
+          1.0f, temp, size)) {
+    oscillator->RenderDualWave(
+        master_frequency, frequency, pw, waveshape, temp, size);
+  }
+  return Mix(temp, mode, gain, step, out, size);
+}
+
 void VirtualAnalogEngine::Render(
     const EngineParameters& parameters,
     float* out,
@@ -227,22 +262,10 @@ void VirtualAnalogEngine::Render(
     float pw = 0.5f + (parameters.morph - 0.66f) * 1.46f;
     pw = FiniteClamp(pw, 0.5f, 0.995f);
 
-    primary_.RenderDualWave(primary_f, primary_sync_f, pw, shape, out, size);
-    auxiliary_.RenderDualWave(
-        auxiliary_f, auxiliary_sync_f, pw, shape, aux, size);
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    if (size == 12) {
-#pragma clang loop unroll(full)
-      for (size_t i = 0; i < 12; ++i) {
-        aux[i] = (aux[i] - out[i]) * 0.5f;
-      }
-    } else
-#endif
-    {
-      for (size_t i = 0; i < size; ++i) {
-        aux[i] = (aux[i] - out[i]) * 0.5f;
-      }
-    }
+    MixDualWave(&primary_, primary_f, primary_sync_f, pw, shape,
+                RUN_WRITE, -0.5f, 0.0f, temp_buffer_, aux, size);
+    MixDualWave(&auxiliary_, auxiliary_f, auxiliary_sync_f, pw, shape,
+                RUN_ADD, 0.5f, 0.0f, temp_buffer_, aux, size);
   }
   if (parameters.skip & ENGINE_SKIP_OUT) {
     return;
@@ -280,49 +303,25 @@ void VirtualAnalogEngine::Render(
       : NoteToFrequency(parameters.note + square_sync_ratio);
 #endif
   
-  sync_.RenderDualWave(
-      primary_f, square_sync_f, square_pw, 1.0f, temp_buffer_, size);
-  variable_saw_.Render(auxiliary_f, saw_pw, saw_shape, out, size);
-  
-  float norm = 1.0f / FiniteMax(square_gain, saw_gain);
-  
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Unroll the twelve-frame mix while retaining one rounded gain
-  // update per frame. Combining increments changes the carried gains.
-  float square = auxiliary_amount_;
-  float saw = xmod_amount_;
-  const float ds = (square_gain * 0.3f * norm - square) / static_cast<float>(size);
-  const float dw = (saw_gain * 0.5f * norm - saw) / static_cast<float>(size);
-  auto mix = [&](size_t i) __attribute__((always_inline)) {
-#pragma clang fp reassociate(off)
-    square += ds;
-    saw += dw;
-    out[i] = out[i] * saw + temp_buffer_[i] * square;
-  };
-  if (size == 12) {
-#pragma clang loop unroll_count(12)
-    for (size_t i = 0; i < 12; ++i) mix(i);
-  } else {
-    for (size_t i = 0; i < size; ++i) mix(i);
+  const float norm = 1.0f / FiniteMax(square_gain, saw_gain);
+  const float per_frame = 1.0f / static_cast<float>(size);
+  const float square_step =
+      (square_gain * 0.3f * norm - auxiliary_amount_) * per_frame;
+  const float saw_step = (saw_gain * 0.5f * norm - xmod_amount_) * per_frame;
+  auxiliary_amount_ = MixDualWave(
+      &sync_, primary_f, square_sync_f, square_pw, 1.0f, RUN_WRITE,
+      auxiliary_amount_, square_step, temp_buffer_, out, size);
+  if (RoundedSum(xmod_amount_, saw_step) != xmod_amount_ ||
+      !variable_saw_.TryHeld(auxiliary_f, saw_pw, saw_shape, RUN_ADD,
+                             xmod_amount_, out, size)) {
+    if (!variable_saw_.TryHeld(auxiliary_f, saw_pw, saw_shape, RUN_WRITE,
+                               1.0f, temp_buffer_, size)) {
+      variable_saw_.Render(
+          auxiliary_f, saw_pw, saw_shape, temp_buffer_, size);
+    }
+    xmod_amount_ = Mix(
+        temp_buffer_, RUN_ADD, xmod_amount_, saw_step, out, size);
   }
-  auxiliary_amount_ = square;
-  xmod_amount_ = saw;
-#else
-  ParameterInterpolator square_gain_modulation(
-      &auxiliary_amount_,
-      square_gain * 0.3f * norm,
-      size);
-
-  ParameterInterpolator saw_gain_modulation(
-      &xmod_amount_,
-      saw_gain * 0.5f * norm,
-      size);
-  
-  for (size_t i = 0; i < size; ++i) {
-    out[i] = out[i] * saw_gain_modulation.Next() + \
-        square_gain_modulation.Next() * temp_buffer_[i];
-  }
-#endif
 
 #endif  // VA_VARIANT values
 
