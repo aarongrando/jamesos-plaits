@@ -84,6 +84,18 @@ PLAITS_COLD_INIT_ATTR void Voice::Init(BufferAllocator* allocator) {
 #endif
   
   trigger_delay_.Init(trigger_delay_line_);
+#if FM1_PLAITS_DIRECT_OUTPUT
+  output_gate_.Init();
+  direct_gain_[0] = direct_gain_[1] = 0.0f;
+  compressed_level_ = 0.0f;
+  level_velocity_ = 0;
+  direct_state_ = DIRECT_CHANGED;
+  limited_outputs_ = 0;
+  silenced_outputs_ = 0;
+  trigger_history_ = 0;
+  raw_position_ = raw_end_ = 0;
+  chunk_enveloped_ = chunk_twin_ = chunk_moving_ = false;
+#endif
 }
 
 PLAITS_COLD_INIT_ATTR void Voice::DestroyActiveEngine() {
@@ -149,6 +161,15 @@ PLAITS_COLD_INIT_ATTR Engine* Voice::ActivateEngine(int index) {
   active_engine_->LoadUserData(data);
   active_engine_->Reset();
   active_engine_->post_processing_settings = model_post_processing_[index];
+#if FM1_PLAITS_DIRECT_OUTPUT
+  // The trigger is patched and TIMBRE has no modulation: the chiptune engine
+  // runs its own envelope with shape 0 for as long as it is selected.
+  if (index == 7) engine_storage_.chiptune.set_envelope_shape(0.0f);
+  direct_state_ = DIRECT_CHANGED;
+  limited_outputs_ =
+      (model_post_processing_[index].out_gain < 0.0f ? ENGINE_SKIP_OUT : 0) |
+      (model_post_processing_[index].aux_gain < 0.0f ? ENGINE_SKIP_AUX : 0);
+#endif
   return active_engine_;
 }
 
@@ -495,5 +516,292 @@ void Voice::Render(
       , lpg_filter_prepared
       );
 }
-  
+
+#if FM1_PLAITS_DIRECT_OUTPUT
+
+/* The parts of the voice that only move when a control does. Once the gate
+ * envelope repeats its own value, no chunk of this engine and level needs
+ * them again. */
+__attribute__((noinline)) void Voice::PrepareDirect(
+    const PostProcessingSettings& settings,
+    bool enveloped,
+    size_t size,
+    uint8_t skip) {
+  // A negative gain asks for the limiter, which leaves its own gain to us.
+  const float out_gain = settings.out_gain < 0.0f
+      ? -32767.0f : settings.out_gain * -32767.0f;
+  const float aux_gain = settings.aux_gain < 0.0f
+      ? -32767.0f : settings.aux_gain * -32767.0f;
+  const float out_scale =
+      settings.out_gain < 0.0f ? settings.out_gain * -0.8f : 1.0f;
+  const float aux_scale =
+      settings.aux_gain < 0.0f ? settings.aux_gain * -0.8f : 1.0f;
+  chunk_enveloped_ = enveloped;
+  chunk_moving_ = false;
+  // The six-operator engine writes one signal to both outputs.
+  chunk_twin_ = enveloped && previous_engine_index_ >= 2 &&
+      previous_engine_index_ <= 4;
+  if (enveloped) {
+    lpg_envelope_.Init();
+    direct_gain_[0] = out_gain * out_scale;
+    direct_gain_[1] = aux_gain * aux_scale;
+    direct_state_ = DIRECT_ENVELOPED;
+    return;
+  }
+  // DECAY 0.5 and gate colour 0, the adapter's fixed patch.
+  const float step = static_cast<float>(size) / kSampleRate;
+  const float short_decay = 200.0f * step * SemitonesToRatio(-48.0f);
+  const float decay_tail = 20.0f * step * SemitonesToRatio(-36.0f) -
+      short_decay;
+  const float previous = lpg_envelope_.gain();
+  lpg_envelope_.ProcessLP(compressed_level_, short_decay, decay_tail, 0.0f);
+  const float gain = lpg_envelope_.gain();
+  output_gate_.set_frequency(lpg_envelope_.frequency());
+  // An output that is not rendered keeps the gain it had.
+  if (!(skip & ENGINE_SKIP_OUT)) {
+    chunk_moving_ |= output_gate_.set_gain(0, out_gain * gain, out_scale);
+  }
+  if (!(skip & ENGINE_SKIP_AUX)) {
+    chunk_moving_ |= output_gate_.set_gain(1, aux_gain * gain, aux_scale);
+  }
+  direct_state_ = gain != previous || chunk_moving_
+      ? DIRECT_CHANGED : DIRECT_GATED;
+}
+
+__attribute__((noinline)) void Voice::LimitDirect(
+    uint8_t outputs, size_t size) {
+  const PostProcessingSettings& settings =
+      active_engine_->post_processing_settings;
+  if (outputs & ENGINE_SKIP_OUT) {
+    out_post_processor_.Limit(-settings.out_gain, out_buffer_, size);
+  }
+  if (outputs & ENGINE_SKIP_AUX) {
+    aux_post_processor_.Limit(-settings.aux_gain, aux_buffer_, size);
+  }
+}
+
+namespace {
+
+/* Raw frames of an engine with its own envelope, one output. `share` applies
+ * the 32767/32768 of a mix that reads this signal at full weight. */
+template<bool share>
+__attribute__((noinline)) void WriteOne(const float* in, float gain,
+                                        int16_t* out, size_t size) {
+  auto next = [&]() __attribute__((always_inline)) {
+    int32_t x = VoiceSample(*in++ * gain);
+    if (share) x = (x * 32767) >> 15;
+    *out++ = static_cast<int16_t>(x);
+  };
+  for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
+  for (size &= 3; size; --size) next();
+}
+
+/* Both outputs. AUX is kRawFrames after OUT. */
+__attribute__((noinline)) void WriteTwo(const float* in, const float* gains,
+                                        int16_t* out, size_t size,
+                                        int32_t aux_mix) {
+  const float gain = gains[0];
+  const float gain2 = gains[1];
+  const int32_t out_mix = 32767 - aux_mix;
+  auto next = [&]() __attribute__((always_inline)) {
+    int32_t x = VoiceSample(*in * gain) * out_mix;
+    x += VoiceSample(in[kRawFrames] * gain2) * aux_mix;
+    ++in;
+    *out++ = static_cast<int16_t>(x >> 15);
+  };
+  for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
+  for (size &= 3; size; --size) next();
+}
+
+}  // namespace
+
+/* `size` of the raw frames from `position` to `end`, gated and mixed. */
+inline __attribute__((always_inline)) void Voice::WriteDirect(
+    int16_t* out,
+    size_t position,
+    size_t size,
+    size_t end,
+    uint8_t unread,
+    int32_t aux_mix) {
+  static_assert(sizeof(out_buffer_) == kRawFrames * sizeof(float),
+                "AUX follows OUT");
+  const float* const in = &out_buffer_[position];
+  const int only = unread & ENGINE_SKIP_OUT ? 1 : 0;
+  if (!chunk_enveloped_) {
+    if (__builtin_expect(chunk_moving_, 0)) {
+      const size_t left = end - position;
+      if (!only) output_gate_.Moving(0, in, out, size, left, false, 0);
+      if (!(unread & ENGINE_SKIP_AUX)) {
+        output_gate_.Moving(1, in + kRawFrames, out, size, left, !only,
+                            aux_mix);
+      }
+    } else if (!unread) {
+      output_gate_.Two(in, out, size, aux_mix);
+      return;
+    } else {
+      output_gate_.One(only, in + (only ? kRawFrames : 0), out, size);
+    }
+    if (only) {
+      for (size_t i = 0; i < size; ++i) out[i] = (out[i] * 32767) >> 15;
+    }
+  } else if (unread & ENGINE_SKIP_AUX) {
+    WriteOne<false>(in, direct_gain_[0], out, size);
+  } else if (only | chunk_twin_) {
+    WriteOne<true>(in + (only ? kRawFrames : 0), direct_gain_[only], out,
+                   size);
+  } else {
+    WriteTwo(in, direct_gain_, out, size, aux_mix);
+  }
+}
+
+uint32_t Voice::RenderDirect(
+    const DirectRequest& request,
+    int16_t* out,
+    size_t n) {
+  const uint8_t unread = !request.aux_mix ? ENGINE_SKIP_AUX
+      : request.aux_mix >= 32767u ? ENGINE_SKIP_OUT : 0;
+  const int32_t aux_mix = request.aux_mix < 32767u ? request.aux_mix : 32767;
+
+  // An output that comes back into the mix. The queued frames hold nothing
+  // for it, so they are given silence there, and its gate starts at rest.
+  const uint8_t returning =
+      rendered_output_skip_ & ~(unread | silenced_outputs_);
+  if (__builtin_expect(returning, 0)) {
+    float* const buffer =
+        returning & ENGINE_SKIP_OUT ? out_buffer_ : aux_buffer_;
+    for (size_t i = raw_position_; i < raw_end_; ++i) buffer[i] = 0.0f;
+    output_gate_.Rest(returning & ENGINE_SKIP_OUT ? 0 : 1);
+    silenced_outputs_ |= returning;
+    chunk_twin_ = false;
+    direct_state_ = DIRECT_CHANGED;
+  }
+
+  EngineParameters p;
+  const size_t size = request.chunk;
+  // The reference lag of kTriggerDelay - 1 chunks of kBlockSize frames.
+  const uint32_t lag = size == kBlockSize
+      ? kTriggerDelay - 1 : (kTriggerDelay - 1) * kBlockSize / size;
+  const uint32_t gate = request.gate ? 1 : 0;
+  uint32_t trigger = request.low_first ? 0 : gate;
+  uint32_t chunks = 0;
+  // The first pass writes the frames left from the last request.
+  size_t position = raw_position_;
+  size_t end = raw_end_;
+  for (;;) {
+    if (end != position) {
+      const size_t count = end - position < n ? end - position : n;
+      WriteDirect(out, position, count, end, unread, aux_mix);
+      out += count;
+      n -= count;
+      position += count;
+    }
+    if (!n) {
+      raw_position_ = position;
+      raw_end_ = end;
+      return chunks;
+    }
+
+    // Whether the outputs the engine renders change after this chunk.
+    bool outputs_change = false;
+    if (!chunks) {
+      if (__builtin_expect(request.velocity != level_velocity_, 0)) {
+        const float level =
+            static_cast<float>(request.velocity) * (1.0f / 127.0f);
+        level_velocity_ = request.velocity;
+        compressed_level_ = 1.3f * level / (0.3f + level);
+        CONSTRAIN(compressed_level_, 0.0f, 1.0f);
+        direct_state_ = DIRECT_CHANGED;
+      }
+      p.note = request.note;
+      CONSTRAIN(p.note, -119.0f, 120.0f);
+      p.harmonics = request.harmonics;
+      CONSTRAIN(p.harmonics, 0.0f, 1.0f);
+      p.timbre = request.timbre;
+      CONSTRAIN(p.timbre, 0.0f, 1.0f);
+      p.morph = request.morph;
+      CONSTRAIN(p.morph, 0.0f, 1.0f);
+      p.accent = compressed_level_;
+      p.note_frequency = 0.0f;
+      p.note_frequency_cached = false;
+      if (__builtin_expect(request.engine != previous_engine_index_ ||
+                           reload_user_data_, 0)) {
+        ActivateEngine(request.engine);
+        out_post_processor_.Reset();
+        previous_engine_index_ = request.engine;
+        reload_user_data_ = false;
+        // A new engine renders both outputs in its first block, whatever the
+        // caller reads (see Render).
+        rendered_output_skip_ = 0;
+        p.skip = p.resume = p.suspend = 0;
+        outputs_change = unread != 0;
+      } else {
+        p.skip = unread;
+        p.resume = rendered_output_skip_ & ~unread;
+        p.suspend = unread & ~rendered_output_skip_;
+        rendered_output_skip_ = unread;
+        outputs_change = (p.resume | p.suspend) != 0;
+      }
+      silenced_outputs_ = 0;
+    } else if (rendered_output_skip_ != unread) {
+      p.skip = p.suspend = rendered_output_skip_ = unread;
+      outputs_change = true;
+    } else {
+      p.resume = p.suspend = 0;
+    }
+
+    // Render what is still wanted, as far as the frames share one gate
+    // setting and the raw buffers hold them. Only the speech engine can
+    // switch between its own envelope and the gate, in the first chunk that
+    // has new controls.
+    const bool together = !outputs_change && (request.engine != 15 || chunks);
+    const uint32_t trigger_window = (2u << lag) - 1u;
+    Engine* const e = active_engine_;
+    uint32_t history = trigger_history_;
+    bool high = trigger_state_;
+    bool again;
+    position = end = 0;
+    do {
+      history = (history << 1) | trigger;
+      trigger = gate;
+      const bool was_high = high;
+      high = (history >> lag) & 1u;
+      p.trigger = !high ? TRIGGER_LOW
+          : was_high ? TRIGGER_HIGH : TRIGGER_RISING_EDGE | TRIGGER_HIGH;
+
+      bool enveloped = e->post_processing_settings.already_enveloped;
+      size_t run = size;
+      if (e->steady && !outputs_change && chunks > 1 && was_high == high &&
+          direct_state_ != DIRECT_CHANGED &&
+          ((history & trigger_window) == 0 ||
+           (history & trigger_window) == trigger_window)) {
+        const size_t wanted = n - end;
+        const size_t space =
+            kMaxRunSize < kRawFrames - end ? kMaxRunSize : kRawFrames - end;
+        // The last short call would render the frames up to a full chunk.
+        run = (wanted + kBlockSize - 1) / kBlockSize * kBlockSize;
+        if (run > space) run = space;
+      }
+      p.in_blocks = run != size;
+      e->Render(p, &out_buffer_[end], &aux_buffer_[end], run, &enveloped);
+      ++chunks;
+      end += run;
+      again = together && end < n && end + size <= kRawFrames;
+      if (__builtin_expect(
+              direct_state_ != (enveloped ? DIRECT_ENVELOPED : DIRECT_GATED),
+              0)) {
+        PrepareDirect(e->post_processing_settings, enveloped, size, p.skip);
+        if (unread && !p.skip) {
+          output_gate_.Settle(unread & ENGINE_SKIP_OUT ? 0 : 1);
+        }
+        again = again && direct_state_ != DIRECT_CHANGED;
+      }
+    } while (again);
+    const uint8_t limited = limited_outputs_ & ~p.skip;
+    if (limited) LimitDirect(limited, end);
+    trigger_history_ = history;
+    trigger_state_ = high;
+  }
+}
+#endif  // FM1_PLAITS_DIRECT_OUTPUT
+
 }  // namespace plaits

@@ -37,6 +37,8 @@ using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void SwarmEngine::Init(BufferAllocator* allocator) {
   swarm_voice_ = allocator->Allocate<SwarmVoice>(kNumSwarmVoices);
+  previous_f0_ = 0.0f;
+  previous_spread_ = 0.0f;
 }
 
 PLAITS_COLD_INIT_ATTR void SwarmEngine::Reset() {
@@ -53,7 +55,6 @@ void SwarmEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
-  const bool trigger_unpatched = false;  // Unreachable here; see plaits_config.h.
   float f0 = NoteToFrequency(parameters.note);
   const float control_rate = static_cast<float>(size);
   float density = NoteToFrequency(parameters.timbre * 120.0f) * \
@@ -69,7 +70,6 @@ void SwarmEngine::Render(
   __asm__("" : "+r"(f0), "+r"(density));
 #endif
 
-  const bool burst_mode = !trigger_unpatched;
   const bool start_burst = parameters.trigger & TRIGGER_RISING_EDGE;
 
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
@@ -87,22 +87,48 @@ void SwarmEngine::Render(
 #endif
   {
     fill(&out[0], &out[size], 0.0f);
-    fill(&aux[0], &aux[size], 0.0f);
+    if (parameters.skip & ENGINE_SKIP_AUX) {
+      aux = nullptr;
+    } else {
+      fill(&aux[0], &aux[size], 0.0f);
+    }
   }
   
+  const bool same_controls = f0 == previous_f0_ && spread == previous_spread_;
+  previous_f0_ = f0;
+  previous_spread_ = spread;
   SwarmVoice* voice = swarm_voice_;
+  SwarmCurve curve = { 0.0f, 0.0f, 0.0f, 0.0f };
   for (int i = 0; i < kNumSwarmVoices; ++i) {
     voice[i].Render(
         f0,
         density,
-        burst_mode,
         start_burst,
+        same_controls,
         spread,
         size_ratio,
         out,
         aux,
-        size);
+        size,
+        &curve);
     size_ratio *= 0.97f;
+  }
+  // Only blocks of kBlockSize frames contribute to the curve.
+  if (size == kBlockSize) {
+    out[0] += curve.first;
+    float value = curve.value;
+    float slope = curve.slope;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (size_t i = 1; i < kBlockSize; ++i) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+      out[i] += value;
+      value += slope;
+      slope += curve.bend;
+    }
   }
 }
 

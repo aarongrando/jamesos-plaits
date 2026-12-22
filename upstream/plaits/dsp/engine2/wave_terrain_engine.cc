@@ -39,10 +39,11 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void WaveTerrainEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   path_.Init();
   offset_ = 0.0f;
   terrain_ = 0.0f;
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize * 4);
+  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize * 4);
   user_terrain_ = NULL;
 }
 
@@ -344,27 +345,23 @@ inline float Terrain(float x, float y, const int8_t* user_terrain,
   }
 }
 
-// State of one block's render loop. The interpolators are kept as plain
-// values (same arithmetic as stmlib::ParameterInterpolator).
-struct BlockState {
-  float offset_value;
-  float offset_increment;
-  float terrain_value;
-  float terrain_increment;
+// The place on the terrains, fixed for a run of samples.
+struct Place {
+  float x_offset;
+  float x_scale;
+  float z_fractional;
 };
 
-// Renders samples while the integral part of the terrain coordinate stays at
-// lo, evaluating the pair of surfaces lo and lo + 1 inline (no calls, no
-// struct returns, and the compiler can share x * y style terms between the
-// two surfaces). Returns the number of samples rendered; the sample that
-// crosses into the next pair is left for the next dispatch.
+// Renders samples at one place between the surfaces lo and lo + 1, both
+// evaluated inline (no calls, no struct returns, and the compiler can share
+// x * y style terms between the two surfaces).
 // with_aux = false leaves AUX (a sine of the path and terrain sum, which feeds
 // nothing else) unwritten, for when the caller does not read it. It is a
 // run-time argument: a second copy of each of the eight pair renderers would
 // cost about 5 KB of flash.
 template<int lo>
-size_t RenderPair(
-    BlockState* st,
+__attribute__((noinline)) void RenderPair(
+    const Place& place,
     const float* path_x,
     const float* path_y,
     const int8_t* user_terrain,
@@ -373,21 +370,11 @@ size_t RenderPair(
     size_t size,
     bool with_aux) {
   const float kScale = 0.5f;
-  float offset_value = st->offset_value;
-  const float offset_increment = st->offset_increment;
-  float terrain_value = st->terrain_value;
-  const float terrain_increment = st->terrain_increment;
+  const float x_offset = place.x_offset;
+  const float x_scale = place.x_scale;
+  const float z_fractional = place.z_fractional;
 
-  size_t i = 0;
-  for (; i < size; ++i) {
-    const float z = terrain_value + terrain_increment;
-    if (static_cast<int32_t>(z) != lo) break;
-    terrain_value = z;
-    offset_value += offset_increment;
-    const float x_offset = offset_value;
-    const float z_fractional = z - static_cast<float>(lo);
-
-    const float x_scale = 1.0f - __builtin_fabsf(x_offset);
+  for (size_t i = 0; i < size; ++i) {
     const float x0 = path_x[2 * i] * x_scale + x_offset;
     const float x1 = path_x[2 * i + 1] * x_scale + x_offset;
     const float y0 = path_y[2 * i];
@@ -456,12 +443,25 @@ size_t RenderPair(
       aux[i] = TerrainAuxSine(1.0f + 0.5f * kScale * aux_s);
     }
   }
-  st->offset_value = offset_value;
-  st->terrain_value = terrain_value;
-  return i;
 }
 
 }  // namespace
+
+// A table instead of a switch, which would put its jump table in the code.
+static void (* const kPairs[8])(
+    const Place&, const float*, const float*, const int8_t*, float*, float*,
+    size_t, bool) = {
+  &RenderPair<0>, &RenderPair<1>, &RenderPair<2>, &RenderPair<3>,
+  &RenderPair<4>, &RenderPair<5>, &RenderPair<6>, &RenderPair<7>
+};
+
+static inline bool Holds(float value, float increment) {
+  float next = value + increment;
+#if defined(__clang__)
+  __asm__("" : "+r"(next));
+#endif
+  return next == value;
+}
 
 void WaveTerrainEngine::Render(
     const EngineParameters& parameters,
@@ -489,36 +489,32 @@ void WaveTerrainEngine::Render(
   int num_terrains = user_terrain_ ? 9 : 8;
   const float terrain_target =
       min(parameters.harmonics * 1.05f, 1.0f) * float(num_terrains - 1.0001f);
-  BlockState st;
-  st.offset_value = offset_;
-  st.offset_increment = (offset_target - offset_) / static_cast<float>(size);
-  st.terrain_value = terrain_;
-  st.terrain_increment = (terrain_target - terrain_) / static_cast<float>(size);
+  const float per_frame = 1.0f / static_cast<float>(size);
+  const float offset_increment = (offset_target - offset_) * per_frame;
+  const float terrain_increment = (terrain_target - terrain_) * per_frame;
+  // Both ramps hold when their first rounded steps return the stored values.
+  // Moving ones change the place, and possibly the pair, on every sample.
+  const size_t run = Holds(offset_, offset_increment) &&
+      Holds(terrain_, terrain_increment) ? size : 1;
 
-#define PAIR(n) \
-  case n: done = RenderPair<n>( \
-      &st, path_x + kOversampling * i, path_y + kOversampling * i, \
-      user_terrain_, out + i, aux + i, size - i, render_aux); break;
   const bool render_aux = !(parameters.skip & ENGINE_SKIP_AUX);
-  size_t i = 0;
-  while (i < size) {
-    const int lo = static_cast<int32_t>(st.terrain_value + st.terrain_increment);
-    size_t done = 0;
-    switch (lo) {
-      PAIR(0) PAIR(1) PAIR(2) PAIR(3) PAIR(4) PAIR(5) PAIR(6) PAIR(7)
-      default: break;
-    }
-    i += done;
-    if (done) continue;
-    // One sample through the generic path (out-of-range pair).
-    st.offset_value += st.offset_increment;
-    const float x_offset = st.offset_value;
-    st.terrain_value += st.terrain_increment;
-    const float z = st.terrain_value;
+  for (size_t i = 0; i < size; i += run) {
+    offset_ += offset_increment;
+    terrain_ += terrain_increment;
+    const float x_offset = offset_;
+    const float z = terrain_;
     MAKE_INTEGRAL_FRACTIONAL(z);
-
     const float x_scale = 1.0f - __builtin_fabsf(x_offset);
-    const size_t ij = kOversampling * i;
+    const Place place = { x_offset, x_scale, z_fractional };
+    if (static_cast<uint32_t>(z_integral) < 8) {
+      kPairs[z_integral](
+          place, path_x + kOversampling * i, path_y + kOversampling * i,
+          user_terrain_, out + i, aux + i, run, render_aux);
+      continue;
+    }
+    // The generic path (out-of-range pair), for a run as well.
+    for (size_t n = 0; n < run; ++n) {
+    const size_t ij = kOversampling * (i + n);
     const float x0 = path_x[ij] * x_scale + x_offset;
     const float x1 = path_x[ij + 1] * x_scale + x_offset;
     const float y0 = path_y[ij];
@@ -543,13 +539,10 @@ void WaveTerrainEngine::Render(
       out_s += zz;
       aux_s += ys[j] + zz;
     }
-    out[i] = kScale * out_s;
-    aux[i] = TerrainAuxSine(1.0f + 0.5f * kScale * aux_s);
-    ++i;
+    out[i + n] = kScale * out_s;
+    aux[i + n] = TerrainAuxSine(1.0f + 0.5f * kScale * aux_s);
+    }
   }
-#undef PAIR
-  offset_ = st.offset_value;
-  terrain_ = st.terrain_value;
 }
 
 

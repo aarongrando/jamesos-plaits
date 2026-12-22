@@ -63,6 +63,9 @@
 #include "plaits/dsp/envelope.h"
 
 #include "plaits/dsp/fx/low_pass_gate.h"
+#if FM1_PLAITS_DIRECT_OUTPUT
+#include "plaits/dsp/fx/output_gate.h"
+#endif
 #include <new>
 
 #ifndef FM1_PLAITS_VOICE_LEVEL_CACHE
@@ -100,6 +103,15 @@ class ChannelPostProcessor {
   void Resume() {
     lpg_.ResetFilterState();
   }
+
+#if FM1_PLAITS_DIRECT_OUTPUT
+  void Limit(float pre_gain, float* in_out, size_t size) {
+    const float peak = limiter_.peak();
+    limiter_.set_peak(pre_gain == 1.0f
+        ? LimitInPlace<true>(peak, 1.0f, in_out, size)
+        : LimitInPlace<false>(peak, pre_gain, in_out, size));
+  }
+#endif
 
   bool PrepareLpgCoefficients(float frequency) {
     return lpg_.PrepareFilter(frequency);
@@ -206,6 +218,25 @@ class Voice {
       const Modulations& modulations,
       Frame* frames,
       size_t size);
+#if FM1_PLAITS_DIRECT_OUTPUT
+  struct DirectRequest {
+    float note;
+    float harmonics;
+    float timbre;
+    float morph;
+    int engine;
+    uint32_t velocity;    // 0 .. 127
+    uint32_t aux_mix;     // 0 (OUT only) .. 32767 (AUX only)
+    size_t chunk;         // frames per engine call: 12 or 24
+    bool gate;
+    bool low_first;       // the first chunk rendered sees the gate low
+  };
+  /* Write n mixed 16-bit samples. The controls hold for the whole request.
+   * Returns the number of engine chunks rendered; frames of the last one
+   * that were not needed stay queued for the next request. */
+  uint32_t RenderDirect(const DirectRequest& request, int16_t* out, size_t n);
+  uint32_t queued_frames() const { return raw_end_ - raw_position_; }
+#endif
   /* Activate one integer-selected engine without advancing envelopes, trigger
    * delay, output samples, or model DSP state. */
   void PrepareEngine(int index);
@@ -308,8 +339,38 @@ class Voice {
   ChannelPostProcessor out_post_processor_;
   ChannelPostProcessor aux_post_processor_;
   
+#if FM1_PLAITS_DIRECT_OUTPUT
+  float out_buffer_[kRawFrames];
+  float aux_buffer_[kRawFrames];
+
+  /* What RenderDirect has prepared for the chunks of this engine. */
+  enum DirectState {
+    DIRECT_CHANGED = 0,   // prepare again
+    DIRECT_GATED = 1,     // through the gate, which no longer moves
+    DIRECT_ENVELOPED = 2  // the engine shapes its own level: no gate
+  };
+  void PrepareDirect(const PostProcessingSettings& settings, bool enveloped,
+                     size_t size, uint8_t skip);
+  void WriteDirect(int16_t* out, size_t position, size_t size, size_t end,
+                   uint8_t unread, int32_t aux_mix);
+  void LimitDirect(uint8_t outputs, size_t size);
+  OutputGate output_gate_;
+  float direct_gain_[2];      // raw OUT / AUX to 16-bit steps, before the gate
+  float compressed_level_;
+  uint8_t level_velocity_;
+  uint8_t direct_state_;
+  uint8_t limited_outputs_;   // ENGINE_SKIP_* bits of outputs with a limiter
+  uint8_t silenced_outputs_;  // back in the mix, not yet rendered
+  uint8_t trigger_history_;   // bit k: the trigger k chunks ago
+  uint8_t raw_position_;      // the queued frames of the raw buffers
+  uint8_t raw_end_;
+  bool chunk_enveloped_;
+  bool chunk_moving_;         // a gate gain moves during the chunk
+  bool chunk_twin_;           // the engine wrote the same signal to both
+#else
   float out_buffer_[kMaxBlockSize];
   float aux_buffer_[kMaxBlockSize];
+#endif
   
   DISALLOW_COPY_AND_ASSIGN(Voice);
 };

@@ -39,6 +39,7 @@
 
 #include "plaits/dsp/dsp.h"
 #include "plaits/dsp/drums/kit_random.h"
+#include "plaits/dsp/noise/random_blocks.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
 
 namespace plaits {
@@ -49,6 +50,7 @@ class AnalogSnareDrum {
   ~AnalogSnareDrum() { }
 
   static const int kNumModes = 5;
+  static const int kFirstUpperMode = 2;
 
   PLAITS_COLD_INIT_ATTR void Init() {
     pulse_remaining_samples_ = 0;
@@ -58,6 +60,7 @@ class AnalogSnareDrum {
     noise_envelope_ = 0.0f;
     sustain_gain_ = 0.0f;
     filter_key_valid_ = false;
+    muted_frames_ = 0;
     decay_coefficients_cached_ = false;
 
     for (int i = 0; i < kNumModes; ++i) {
@@ -99,7 +102,8 @@ class AnalogSnareDrum {
       float snappy,
       float* PLAITS_RENDER_OUT_RESTRICT out,
       size_t size,
-      uint32_t* local_random_state) {
+      uint32_t* local_random_state,
+      bool in_blocks = false) {
     const float decay_xt = decay * (1.0f + decay * (decay - 1.0f));
     const int kTriggerPulseDuration = 1.0e-3f * kSampleRate;
     const float kPulseDecayTime = 0.1e-3f * kSampleRate;
@@ -170,6 +174,15 @@ class AnalogSnareDrum {
     __builtin_memcpy(&f0_bits, &f0, sizeof(f0_bits));
     const bool filters_changed = !filter_key_valid_ ||
         filter_f0_bits_ != f0_bits || !same_decay;
+    // The upper modes have no gain with a low TONE. Once the pulse is over
+    // they are left alone until something changes for them.
+    const bool muted = !sustain && tone <= 0.666667f;
+    if (muted_frames_ && (filters_changed || trigger || !muted)) {
+      for (int i = kFirstUpperMode; i < kNumModes; ++i) {
+        resonator_[i].RingFor(muted_frames_);
+      }
+      muted_frames_ = 0;
+    }
     for (int i = 0; i < kNumModes; ++i) {
       if (sustain || filters_changed) {
         f[i] = FiniteMin(f0 * kModeFrequencies[i], 0.499f);
@@ -272,8 +285,8 @@ class AnalogSnareDrum {
     // pulse train. Accumulate in the original mode order before clipping.
     if (!sustain) {
       while (size) {
-        const size_t n = std::min(size, size_t(kMaxBlockSize));
-        float excitation[kMaxBlockSize];
+        const size_t n = std::min(size, size_t(kMaxRunSize));
+        float excitation[kMaxRunSize];
         // With no pulse pending, equal pulse and low-pass states stay
         // equal once the pulse decay itself has reached a fixed point.
         // If the larger 0.026 drive rounds to zero, so does 0.006.
@@ -289,8 +302,11 @@ class AnalogSnareDrum {
               out[j] = gain[0] * fundamental.Ring();
             }
           };
-          if (__builtin_expect(n == 12, 1)) ring(12);
-          else ring(n);
+          size_t left = n;
+          float* const start = out;
+          for (; left >= 12; left -= 12, out += 12) ring(12);
+          if (__builtin_expect(left != 0, 0)) ring(left);
+          out = start;
         } else {
           for (size_t j = 0; j < n; ++j) {
             const float pulse = next_pulse();
@@ -302,6 +318,10 @@ class AnalogSnareDrum {
         }
         fundamental.Save(resonator_[0]);
         for (int i = 1; i < kNumModes; ++i) {
+          if (i == kFirstUpperMode && muted && settled) {
+            muted_frames_ += n;
+            break;
+          }
           resonator_[i].AccumulateBandPass(
               settled ? nullptr : excitation, out, n, gain[i], exciter_leak);
         }
@@ -311,7 +331,10 @@ class AnalogSnareDrum {
         // Keep the R3 product of decay and doubled gain separate from
         // the envelope update, which still occurs on every draw.
         const float scale = noise_envelope_decay * (snappy + snappy);
-        for (size_t j = 0; j < n; ++j) {
+        for (size_t left = n; left; ) {
+        const size_t frames = in_blocks ? kBlockSize : left;
+        left -= frames;
+        for (size_t j = 0; j < frames; ++j) {
           // Both rails have the same threshold. Keep the in-range
           // path straight through the original soft-limit curve.
           const float value = *out;
@@ -335,6 +358,9 @@ class AnalogSnareDrum {
           }
           *out++ = x + shell * (1.0f - snappy);
         }
+        // The other blocks are the synthetic snare's.
+        if (in_blocks) rng = SkipRandomBlock(rng);
+        }
         if (local_random) *local_random_state = rng;
         band.Save(noise_filter_);
         noise_envelope_ = env;
@@ -343,11 +369,14 @@ class AnalogSnareDrum {
       return;
     }
 #endif
+    const bool resting = muted && !pulse_remaining_samples_ &&
+        __builtin_fabsf(pulse_) < 1.0e-30f;
+    if (resting) muted_frames_ += size;
     while (size--) {
       const float pulse = next_pulse();
       const float sustain_gain_value = sustain_gain.Next();
       float shell = 0.0f;
-      for (int i = 0; i < kNumModes; ++i) {
+      for (int i = 0; i < (resting ? kFirstUpperMode : kNumModes); ++i) {
         float excitation = i == 0
             ? (pulse - pulse_lp_) + 0.006f * pulse
             : 0.026f * pulse;
@@ -357,6 +386,9 @@ class AnalogSnareDrum {
                   excitation) + excitation * exciter_leak);
       }
       mix(shell, sustain_gain_value);
+      if (in_blocks && size % kBlockSize == 0) {
+        *local_random_state = SkipRandomBlock(*local_random_state);
+      }
     }
   }
 
@@ -368,6 +400,7 @@ class AnalogSnareDrum {
   float noise_envelope_;
   float sustain_gain_;
   uint32_t filter_f0_bits_;
+  uint32_t muted_frames_;
   float cached_decay_;
   float cached_snappy_;
   float cached_q_ratio_;

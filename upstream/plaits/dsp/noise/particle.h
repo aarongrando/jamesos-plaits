@@ -149,10 +149,10 @@ class Particle {
     pre_gain_ = 0.0f;
     r_plus_g_ = two_g_ = h_ = 0.0f;
     state_1_ = state_2_ = 0.0f;
+    ringing_ = false;
   }
   
-#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD && \
-    defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
 #define FM1_PARTICLE_HAS_TAIL_BLOCK 1
   // Scan consecutive impulse-free voices together. The first event
   // leaves the stream at the start of that voice for the regular path.
@@ -181,7 +181,9 @@ class Particle {
     const size_t group = 3;
     static_assert(kBlockSize % group == 0, "incomplete particle gate group");
     uint32_t rng = *local_random_state;
+#if defined(__clang__)
 #pragma clang loop unroll(full)
+#endif
     for (size_t i = 0; i < kBlockSize; i += group) {
       uint32_t lowest = ParticleRandomWord(&rng);
 #pragma clang loop unroll(full)
@@ -193,19 +195,31 @@ class Particle {
     // Render also draws once after the final sample.
     *local_random_state = ParticleRandomWord(&rng);
     if (pre_gain_ == 0.0f) return true;
-    const float r_plus_g = r_plus_g_;
-    const float two_g = two_g_;
-    const float gain = tail_gain_;
-    const float half_gain = half_tail_gain_;
-    float state_1 = state_1_;
-    float state_2 = state_2_;
+    if (!ringing_) BeginRinging();
+    float y = state_1_;
+    float d = state_2_;
+    const float damping = damping_;
+    const float stiffness = stiffness_;
+#if defined(__clang__)
 #pragma clang loop unroll_count(12)
+#endif
     for (size_t i = 0; i < kBlockSize; ++i) {
-      const float bp = TailSample(
-          r_plus_g, two_g, gain, half_gain, &state_1, &state_2);
-      out[i] += bp;
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+      out[i] += y;
+      y += d;
+      d -= d * damping + y * stiffness;
     }
-    StoreState(state_1, state_2);
+    // Six filters below this level add up to a twentieth of a 16-bit step.
+    const float quiet = 1.0e-7f;
+    if (__builtin_fabsf(y) < quiet && d * d < stiffness * (quiet * quiet)) {
+      y = d = 0.0f;
+      pre_gain_ = 0.0f;
+      ringing_ = false;
+    }
+    state_1_ = y;
+    state_2_ = d;
     return true;
   }
 #endif
@@ -249,6 +263,9 @@ class Particle {
     // installed.
     float bp_r_plus_g = r_plus_g_;
     float bp_two_g = two_g_;
+#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
+    if (ringing_) EndRinging();
+#endif
     // Block-local copies: the filter integrators, pre-gain, filter divisor and
     // random state stay in registers for the sample loop. Writing them
     // through members would be reloaded and stored every sample because the
@@ -320,7 +337,8 @@ class Particle {
           // Match the R3 zero-input path's two rounded products.
           // An inactive voice skips both gains until its first impulse.
           tail_gain_ = -two_g_ * h_;
-          half_tail_gain_ = 0.5f * tail_gain_;
+          damping_ = -tail_gain_ * filter.r();
+          stiffness_ = -two_g_ * tail_gain_;
 #endif
           bp_r_plus_g = r_plus_g_;
           bp_two_g = two_g_;
@@ -405,8 +423,28 @@ class Particle {
     1 && 1 && \
     1 && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
 #ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-  // The impulse-free SVF uses the same two rounded products in a complete
-  // tail block and in the quiet intervals between individual impulses.
+  // Without an impulse the band-pass output y is a damped oscillation. It is
+  // the same sequence as a mass on a spring: y moves by d in each frame, then
+  // d loses a share to the damping and a share of y to the spring. While the
+  // filter rings, state_1_ holds the next y and state_2_ the d after it.
+  inline void BeginRinging() {
+    const float t = state_2_ + state_1_ * r_plus_g_;
+    const float y = state_1_ + t * (0.5f * tail_gain_);
+    state_1_ = y;
+    state_2_ = t * tail_gain_ * h_ - y * (0.5f * stiffness_);
+    ringing_ = true;
+  }
+
+  inline void EndRinging() {
+    const float y = state_1_;
+    const float t = (state_2_ + y * (0.5f * stiffness_)) / (tail_gain_ * h_);
+    state_1_ = y - t * (0.5f * tail_gain_);
+    state_2_ = t - state_1_ * r_plus_g_;
+    ringing_ = false;
+  }
+
+  // The impulse-free SVF uses the same two rounded products in the quiet
+  // intervals between the impulses of a block.
   static inline float TailSample(
       float r_plus_g, float two_g, float gain, float half_gain,
       float* state_1, float* state_2) {
@@ -436,7 +474,7 @@ class Particle {
     uint32_t state = *rng;
 #ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
     const float gain = tail_gain_;
-    const float half_gain = half_tail_gain_;
+    const float half_gain = 0.5f * tail_gain_;
 #pragma clang loop unroll(disable)
 #else
     // Retain the same contraction choices as the impulse path.
@@ -483,10 +521,12 @@ class Particle {
   float h_;
 #ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
   float tail_gain_;
-  float half_tail_gain_;
+  float damping_;
+  float stiffness_;
 #endif
   float state_1_;
   float state_2_;
+  bool ringing_;
   
   DISALLOW_COPY_AND_ASSIGN(Particle);
 };

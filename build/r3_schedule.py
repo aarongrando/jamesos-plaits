@@ -32,7 +32,7 @@ FORWARDING_UNITS = frozenset({
     'virtual_analog_vcf_engine', 'phase_distortion_engine', 'six_op_engine',
     'algorithms', 'wave_terrain_engine', 'string_machine_engine',
     'virtual_analog_engine', 'additive_engine', 'wavetable_engine',
-    'swarm_engine', 'particle_engine',
+    'swarm_engine', 'particle_engine', 'voice',
 })
 _forwarding = ContextVar('forwarding', default=True)
 
@@ -858,6 +858,7 @@ UNITS = {
     'swarm_engine',
     'virtual_analog_engine',
     'virtual_analog_vcf_engine',
+    'voice',
     'wave_terrain_engine',
     'waveshaping_engine',
     'wavetable_engine',

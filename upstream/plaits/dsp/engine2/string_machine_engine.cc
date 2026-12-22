@@ -42,7 +42,7 @@ PLAITS_COLD_INIT_ATTR void StringMachineEngine::Init(BufferAllocator* allocator)
     divide_down_voice_[i].Init();
   }
   chords_.Init(allocator);
-  settled_size_ = 0;
+  settled_ = false;
   morph_lp_ = 0.0f;
   svf_[0].Init();
   svf_[1].Init();
@@ -51,7 +51,7 @@ PLAITS_COLD_INIT_ATTR void StringMachineEngine::Init(BufferAllocator* allocator)
 
 PLAITS_COLD_INIT_ATTR void StringMachineEngine::Reset() {
   chords_.Reset();
-  settled_size_ = 0;
+  settled_ = false;
   ensemble_.Reset();
 }
 
@@ -93,10 +93,12 @@ void StringMachineEngine::Render(
 
   // Check the filtered controls and the quantized chord each block.
   // A hit reuses only the settled ramps. All voices still render in
-  // order and any new target or block length takes the ordinary path.
-  if (__builtin_expect(settled_size_ == size && size != 0 &&
+  // order and any new target takes the ordinary path.
+  steady = false;
+  if (__builtin_expect(settled_ &&
       settled_note_ == parameters.note && settled_morph_ == morph_lp_ &&
       settled_chord_ == chords_.chord_index(), 0)) {
+    steady = true;
     for (int note = 0; note < kChordNumNotes; ++note) {
       divide_down_voice_[note].RenderSettled(note & 1 ? aux : out, size);
     }
@@ -125,13 +127,11 @@ void StringMachineEngine::Render(
           size);
     }
 
+    settled_ = settled;
     if (settled) {
-      settled_size_ = size;
       settled_note_ = parameters.note;
       settled_morph_ = morph_lp_;
       settled_chord_ = chords_.chord_index();
-    } else {
-      settled_size_ = 0;
     }
   }
 

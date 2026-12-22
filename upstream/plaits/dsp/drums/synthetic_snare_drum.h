@@ -43,6 +43,7 @@
 
 #include "plaits/dsp/dsp.h"
 #include "plaits/dsp/drums/kit_random.h"
+#include "plaits/dsp/noise/random_blocks.h"
 
 #include <float.h>
 
@@ -123,9 +124,9 @@ class SyntheticSnareDrum {
   void Render(
       bool sustain, bool trigger, float accent, float f0, float fm_amount,
       float decay, float snappy, float* PLAITS_RENDER_OUT_RESTRICT out, size_t size,
-      uint32_t* local_random_state) {
-    if (sustain) RenderImpl<true, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state);
-    else RenderImpl<false, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state);
+      uint32_t* local_random_state, bool in_blocks = false) {
+    if (sustain) RenderImpl<true, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state, in_blocks);
+    else RenderImpl<false, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state, in_blocks);
   }
 
   template <bool sustain, bool local_random>
@@ -138,7 +139,8 @@ class SyntheticSnareDrum {
       float snappy,
       float* PLAITS_RENDER_OUT_RESTRICT out,
       size_t size,
-      uint32_t* local_random_state) {
+      uint32_t* local_random_state,
+      bool in_blocks = false) {
     const float decay_xt = decay * (1.0f + decay * (decay - 1.0f));
     fm_amount *= fm_amount;
     const bool update_cached_coefficients = !decay_coefficients_cached_ ||
@@ -231,13 +233,19 @@ class SyntheticSnareDrum {
     // Four consecutive draws let R3 overlap the random sequence with
     // both filter recurrences. The native block sizes need no tail.
     size_t remaining = size;
+    while (remaining) {
+      size_t n = in_blocks ? kBlockSize : remaining;
+      remaining -= n;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    while (remaining >= 4) {
-      filter_noise(4);
-      remaining -= 4;
-    }
+      while (n >= 4) {
+        filter_noise(4);
+        n -= 4;
+      }
 #endif
-    if (__builtin_expect(remaining != 0, 0)) filter_noise(remaining);
+      if (__builtin_expect(n != 0, 0)) filter_noise(n);
+      // The other blocks are the analog snare's.
+      if (in_blocks) rng = SkipRandomBlock(rng);
+    }
     float phase_a = phase_[0];
     float phase_b = phase_[1];
     float drum_amplitude = drum_amplitude_;
@@ -318,12 +326,14 @@ class SyntheticSnareDrum {
     // most 0.05 * 5 * 1.47 = 0.3675. A reset threshold in [0.95, 1.05]
     // keeps both phases in [-0.42, 1.05] after wrapping or reflection,
     // so the distorted sine denominator remains below four. Also
-    // 0.04 * 0.99^24 exceeds the alternate decay threshold of 0.03.
+    // 0.04 * 0.99^24 and 0.05 * 0.99^48 exceed the alternate decay
+    // threshold of 0.03.
     if (!sustain && hold_counter >= static_cast<int>(size) &&
         f0 > 0.0f && f0 <= 0.05f && fm_amount <= 1.0f &&
         phase_a >= -0.42f && phase_b >= -0.42f &&
         phase_a <= 1.05f && phase_b <= 1.05f &&
-        drum_amplitude >= 0.04f && size <= 24 && drum_decay >= 0.99f) {
+        drum_amplitude >= (size <= 24 ? 0.04f : 0.05f) &&
+        size <= 48 && drum_decay >= 0.99f) {
       hold_counter -= static_cast<int>(size);
       run(true, true);
 #else

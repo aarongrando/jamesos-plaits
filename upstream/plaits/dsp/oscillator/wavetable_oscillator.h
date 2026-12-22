@@ -57,7 +57,6 @@ class Differentiator {
   float lp_;
   float previous_;
 
-  DISALLOW_COPY_AND_ASSIGN(Differentiator);
 };
 
 template<typename T>

@@ -36,6 +36,7 @@
 #include "stmlib/utils/random.h"
 
 #include "plaits/dsp/dsp.h"
+#include "plaits/dsp/noise/random_blocks.h"
 #include "plaits/resources.h"
 
 namespace plaits {
@@ -58,6 +59,7 @@ void String::Reset() {
   dc_x_ = 0.0f;
   dc_y_ = 0.0f;
   dispersion_noise_ = 0.0f;
+  idle_blocks_ = idle_position_ = 0;
   curved_bridge_ = 0.0f;
   src_phase_ = 0.0f;
 }
@@ -104,6 +106,25 @@ String::Parameters::Parameters(float amount, float b, float damping)
   noise_amount = noise * noise * 0.1f;
   bridge_curving = amount * amount * 0.01f;
   ap_gain = -0.618f * amount / (0.15f + amount);
+}
+
+__attribute__((noinline)) void String::CatchUpNoise() {
+  float dispersion_noise = dispersion_noise_;
+  for (int i = idle_blocks_; i; --i) {
+    const int j = idle_position_ - i;
+    const IdleBlock& block = idle_[j < 0 ? j + kMaxIdleBlocks : j];
+    uint32_t rng = block.rng;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (size_t n = 0; n < kBlockSize; ++n) {
+      rng = rng * 1664525L + 1013904223L;
+      const float noise = static_cast<float>(rng) / 4294967296.0f - 0.5f;
+      ONE_POLE(dispersion_noise, noise, block.noise_filter)
+    }
+  }
+  dispersion_noise_ = dispersion_noise;
+  idle_blocks_ = 0;
 }
 
 template<StringNonLinearity non_linearity>
@@ -183,6 +204,27 @@ void String::ProcessInternal(
   // to exactly 1.0f; the full-rate crossfade factor is therefore 1.0f.
   float src_phase = src_phase_;
   float curved_bridge = curved_bridge_;
+  // A run of several blocks takes the draws that short calls would give this
+  // string of three. The caller moves the generator on.
+  const bool noise_idle = non_linearity == STRING_NON_LINEARITY_DISPERSION &&
+      noise_amount == 0.0f && src_ratio == 1.0f && size % kBlockSize == 0;
+  uint32_t rng = 0;
+  if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
+    rng = Random::state();
+    if (noise_idle) {
+      uint32_t block = rng;
+      rng = SkipRandomBlock(rng);
+      for (size_t i = 0; i < size; i += kBlockSize) {
+        idle_[idle_position_].rng = block;
+        idle_[idle_position_].noise_filter = noise_filter;
+        if (++idle_position_ == kMaxIdleBlocks) idle_position_ = 0;
+        if (idle_blocks_ < kMaxIdleBlocks) ++idle_blocks_;
+        block = SkipThreeRandomBlocks(block);
+      }
+    } else if (idle_blocks_) {
+      CatchUpNoise();
+    }
+  }
   float dispersion_noise = dispersion_noise_;
   float s1 = svf_state_1_;
   float s2 = svf_state_2_;
@@ -199,10 +241,6 @@ void String::ProcessInternal(
 #endif
   float* const stretch_line = stretch_.line();
   size_t stretch_write_ptr = stretch_.write_ptr();
-  uint32_t rng = 0;
-  if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
-    rng = Random::state();
-  }
   typedef DelayLine<float, kDelayLineSize> StringLine;
   typedef DelayLine<float, kDelayLineSize / 4> StretchLine;
   auto step_noise = [&]() __attribute__((always_inline)) {
@@ -221,7 +259,7 @@ void String::ProcessInternal(
         float s = 0.0f;
 
         if (non_linearity == STRING_NON_LINEARITY_DISPERSION) {
-          if (!steady_stretch) {
+          if (!steady_stretch && !noise_idle) {
             step_noise();
             delay *= 1.0f + dispersion_noise * noise_amount;
           }
@@ -295,14 +333,8 @@ void String::ProcessInternal(
     // With no delay noise, the ramp is monotone. If the shortest allpass
     // tap exceeds four samples, the main tap also does (stretch <= 0.225,
     // correction <= 2.1). Leave 0.1 sample for rounding across the block.
-    // Keep advancing the noise filter and RNG for subsequent blocks.
-    if (non_linearity == STRING_NON_LINEARITY_DISPERSION &&
-        noise_amount == 0.0f && size == kBlockSize &&
+    if (noise_idle &&
         min(delay_, delay * damping_compensation) * stretch_point > 4.1f) {
-#pragma clang loop unroll_count(4)
-      for (size_t n = 0; n < size; ++n) {
-        step_noise();
-      }
       if (__builtin_expect(delay_modulation.subsample(1.0f) == delay_, 0)) {
         // A rounded step of zero keeps every tap fixed. The shortest
         // main delay here exceeds 0.80 * 4.1 / 0.225 > 14 samples.
@@ -316,6 +348,7 @@ void String::ProcessInternal(
         const size_t main_offset = static_cast<size_t>(main_delay);
         const float frac = main_delay - static_cast<float>(main_offset);
         const size_t ap_offset = static_cast<size_t>(ap_delay);
+        for (size_t left = size; left; left -= kBlockSize) {
         size_t main_read = write_ptr + main_offset;
         float last = line[(main_read + 1) % kDelayLineSize];
         // When all three cursors stay inside their lines, use fixed
@@ -369,6 +402,9 @@ void String::ProcessInternal(
           line[write_ptr] = lp;
           write_ptr = StringLine::Previous(write_ptr);
           out[i] += lp;
+        }
+        in += kBlockSize;
+        out += kBlockSize;
         }
       } else {
         render(true, true);

@@ -116,6 +116,8 @@ void BassDrumEngine::Render(
         );
     Random::Seed(local_random_state);
   }
+  steady = (parameters.skip & ENGINE_SKIP_AUX) ||
+      synthetic_bass_drum_.at_pitch(f0);
 
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(aux_scope);

@@ -52,6 +52,11 @@ class String {
   String() { }
   ~String() { }
   
+  // Lower pitches do not fit the delay line and run at a reduced rate.
+  static inline bool FullRate(float f0) {
+    return f0 * (kDelayLineSize - 4.0f) > 1.0f;
+  }
+
   // Pitch-independent part of the per-block resonator setup.
   struct Parameters {
     Parameters(float amount, float brightness, float damping);
@@ -97,6 +102,8 @@ class String {
       float f0, const Parameters& p,
       const float* in, float* out, size_t size);
 
+  void CatchUpNoise();
+
   DelayLine<float, kDelayLineSize> string_;
   DelayLine<float, kDelayLineSize / 4> stretch_;
   
@@ -110,6 +117,14 @@ class String {
   
   float delay_;
   float dispersion_noise_;
+  // While the noise has no depth, its filter is not run. These are the
+  // generator and coefficient of the last blocks it missed. After twenty, the
+  // slowest filter has forgotten what was before.
+  static const int kMaxIdleBlocks = 20;
+  struct IdleBlock { uint32_t rng; float noise_filter; };
+  IdleBlock idle_[kMaxIdleBlocks];
+  int idle_blocks_;
+  int idle_position_;
   float curved_bridge_;
   
   // Very crappy linear interpolation upsampler used for low pitches that

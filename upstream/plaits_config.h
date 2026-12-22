@@ -115,6 +115,21 @@
 #error "FM1_PLAITS_CAPI_FIXED_PATCH must be 0 or 1"
 #endif
 
+/* 1: plaits_render uses Voice::RenderDirect. The voice keeps the raw frames of
+ * its last chunk and gates, mixes and writes only the samples asked for,
+ * straight to the caller; there is no 16-bit queue in between. What depends
+ * only on the controls is prepared when they change. It needs the fixed
+ * patch above. 0 keeps Voice::Render and the queue. */
+#ifndef FM1_PLAITS_DIRECT_OUTPUT
+#define FM1_PLAITS_DIRECT_OUTPUT 0
+#endif
+#if FM1_PLAITS_DIRECT_OUTPUT != 0 && FM1_PLAITS_DIRECT_OUTPUT != 1
+#error "FM1_PLAITS_DIRECT_OUTPUT must be 0 or 1"
+#endif
+#if FM1_PLAITS_DIRECT_OUTPUT && !FM1_PLAITS_CAPI_FIXED_PATCH
+#error "FM1_PLAITS_DIRECT_OUTPUT needs FM1_PLAITS_CAPI_FIXED_PATCH"
+#endif
+
 /* Rate calibration for fixed per-sample/per-render smoothing constants.
  * The target is the official constants as they behave at 44.1 kHz: a 44.1 kHz
  * source uses the official literals unchanged, and 32/38.4/48 kHz use values

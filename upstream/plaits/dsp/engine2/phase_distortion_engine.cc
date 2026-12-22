@@ -42,53 +42,37 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void PhaseDistortionEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   modulator_.Init();
   shaper_.Init();
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize * 4);
+  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize * 2);
 }
 
 PLAITS_COLD_INIT_ATTR void PhaseDistortionEngine::Reset() {
   
 }
 
-// A BLEP correction after a suspended output resumes can leave a
-// negative phase even after the quarter-cycle offset. Interpolate
-// between the two surrounding cells, including across phase zero.
-struct SineCell {
-  float base;
-  float delta;
-};
-
-static inline SineCell ReadSineCell(float phase) {
-  const float cell = phase * kSineLUTSize;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  int lower;
-  __asm__("%0 = ftoi(%1) (floor)" : "=r"(lower) : "r"(cell));
-#else
-  const int lower = static_cast<int>(__builtin_floorf(cell));
-#endif
-  const float fraction = cell - static_cast<float>(lower);
-  int index = lower & ((1 << kSineLUTBits) - 1);
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Keep the cell index intact for both scaled loads.
-  __asm__("" : "+r"(index));
-#endif
-  const float base = lut_sine[index];
-  return {base, (SineNextTap(index) - base) * fraction};
-}
-
-static inline float DownsamplePair(const float* phase) {
-  const SineCell a = ReadSineCell(phase[0] + 0.25f);
-  const SineCell b = ReadSineCell(phase[1] + 0.25f);
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  {
-#pragma clang fp reassociate(off)
-    // Preserve the order of additions in the R3 two-sample mix.
-    return 0.5f * ((a.base + b.base + a.delta) + b.delta);
+// One output: a sine read a quarter cycle ahead at twice the sample rate.
+// A BLEP correction can leave a negative phase, which wraps in the word.
+template<bool enable_sync>
+static __attribute__((noinline)) void RenderOutput(
+    VariableShapeOscillator* oscillator, float f0, float modulator_f,
+    float pw, float amount, float* phase, float* out, size_t size) {
+  if (oscillator->TryPhaseDistortionHeld<enable_sync>(
+          f0, modulator_f, pw, amount, out, size)) {
+    return;
   }
-#else
-  return 0.5f * ((a.base + a.delta) + (b.base + b.delta));
-#endif
+  oscillator->RenderPhaseDistortion<enable_sync, true>(
+      f0, modulator_f, pw, amount, phase, 2 * size);
+  const auto read = [](float x) __attribute__((always_inline)) {
+    return SinePhaseWord<true>(
+        (static_cast<uint32_t>(static_cast<int32_t>(x * 134217728.0f)) << 5) +
+            0x40000000u);
+  };
+  for (size_t i = 0; i < size; ++i) {
+    out[i] = 0.5f * (read(phase[0]) + read(phase[1]));
+    phase += 2;
+  }
 }
 
 void PhaseDistortionEngine::Render(
@@ -106,9 +90,6 @@ void PhaseDistortionEngine::Render(
   const float amount = 8.0f * parameters.timbre * parameters.timbre * \
       (1.0f - modulator_f * 3.8f);
   
-  // Upsample by 2x
-  float* synced = &temp_buffer_[0];
-  float* free_running = &temp_buffer_[2 * size];
   // OUT is the synced oscillator alone and AUX the free-running one alone.
   // An output the caller does not read is not rendered; its oscillator keeps
   // its phase relation to the other one.
@@ -124,33 +105,13 @@ void PhaseDistortionEngine::Render(
   } else if (parameters.suspend & ENGINE_SKIP_OUT) {
     shaper_.HoldPhase(modulator_.master_phase());
   }
-  if (parameters.skip) {
-    const bool main = !(parameters.skip & ENGINE_SKIP_OUT);
-    float* phase = main ? synced : free_running;
-    float* destination = main ? out : aux;
-    if (main) {
-      shaper_.RenderPhaseDistortion<true, true>(
-          f0, modulator_f, pw, amount, phase, 2 * size);
-    } else {
-      modulator_.RenderPhaseDistortion<false, true>(
-          f0, modulator_f, pw, amount, phase, 2 * size);
-    }
-    for (size_t i = 0; i < size; ++i) {
-      destination[i] = DownsamplePair(phase);
-      phase += 2;
-    }
-    return;
+  if (!(parameters.skip & ENGINE_SKIP_OUT)) {
+    RenderOutput<true>(
+        &shaper_, f0, modulator_f, pw, amount, temp_buffer_, out, size);
   }
-  shaper_.RenderPhaseDistortion<true, true>(
-      f0, modulator_f, pw, amount, synced, 2 * size);
-  modulator_.RenderPhaseDistortion<false, true>(
-      f0, modulator_f, pw, amount, free_running, 2 * size);
-  
-  for (size_t i = 0; i < size; ++i) {
-    out[i] = DownsamplePair(synced);
-    aux[i] = DownsamplePair(free_running);
-    synced += 2;
-    free_running += 2;
+  if (!(parameters.skip & ENGINE_SKIP_AUX)) {
+    RenderOutput<false>(
+        &modulator_, f0, modulator_f, pw, amount, temp_buffer_, aux, size);
   }
 }
 

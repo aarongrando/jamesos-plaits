@@ -228,7 +228,7 @@ class ChordEngine : public Engine {
   ChordWavetableVoice wavetable_voice_[kChordNumVoices];
   ChordBank chords_;
   
-  size_t settled_size_;
+  bool settled_;
   float settled_note_;
   float settled_morph_;
   int settled_chord_;

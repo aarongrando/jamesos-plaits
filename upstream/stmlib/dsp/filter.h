@@ -418,14 +418,8 @@ class Svf {
           while (frames--) *out++ += gain * bp.Ring();
         }
       };
-      if (size == 12 || size == 24) {
-        do {
-          ring(6);
-          size -= 6;
-        } while (size);
-      } else {
-        ring(size);
-      }
+      for (; size >= 6; size -= 6) ring(6);
+      if (__builtin_expect(size != 0, 0)) ring(size);
     } else if (gain == 0.0f) {
       while (size--) bp.Next(*in++);
     } else {
@@ -437,6 +431,33 @@ class Svf {
     bp.Save(*this);
   }
 #endif
+
+  // The state after `n` (> 0) frames of silence. With I + N for one frame, the
+  // state after n frames is (q I + p N) times the present one, and N * N is
+  // trace * N - determinant * I, so doubling n takes two scalars.
+  __attribute__((noinline)) void RingFor(uint32_t n) {
+    const float gain = 2.0f * g_ * h_;
+    const float damped = gain * (r_ + g_);
+    const float trace = -(damped + g_ * gain);
+    const float determinant = 2.0f * g_ * gain;
+    float q = 1.0f;
+    float p = 0.0f;
+    for (uint32_t bit = 0x80000000u >> __builtin_clz(n); bit; bit >>= 1) {
+      const float p2 = p * p;
+      p = 2.0f * p * q + p2 * trace;
+      q = q * q - p2 * determinant;
+      if (n & bit) {
+        const float last = p;
+        p += q + last * trace;
+        q -= last * determinant;
+      }
+    }
+    const float s1 = state_1_;
+    const float s2 = state_2_;
+    state_1_ = q * s1 - p * (damped * s1 + gain * s2);
+    state_2_ = q * s2 +
+        p * (g_ * (2.0f - damped) * s1 - g_ * gain * s2);
+  }
 
   // Algebraically equivalent band-pass TPT update with repeated terms
   // grouped for the Particle impulse filter. The caller supplies coefficient

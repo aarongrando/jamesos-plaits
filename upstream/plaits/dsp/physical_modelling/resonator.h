@@ -43,12 +43,14 @@
 #error "FM1_MODAL_STREAMED_INPUT_HISTORY must be 0 or 1"
 #endif
 
-// Direct-form states below this magnitude are flushed on the cached path.
-// A mode this small contributes under 1e-10 of full scale to the output, far
-// below one 16-bit step, and flushed modes cost nothing while excitation is
-// silent.
+// States below these magnitudes are flushed. Two small delays bound the
+// amplitude of the slowest direct mode to about 1e-7, far below one 16-bit
+// step. Modes at rest cost nothing while the excitation is silent.
 #ifndef FM1_MODAL_DIRECT_DEAD_STATE
-#define FM1_MODAL_DIRECT_DEAD_STATE 1.0e-12f
+#define FM1_MODAL_DIRECT_DEAD_STATE 1.0e-9f
+#endif
+#ifndef FM1_MODAL_EXCITER_DEAD_STATE
+#define FM1_MODAL_EXCITER_DEAD_STATE 1.0e-9f
 #endif
 
 #ifndef FM1_MODAL_CUBIC_TAN_MAX_HZ
@@ -854,7 +856,8 @@ class ResonatorSvf {
   // For nonnegative IEEE float magnitudes the bit order is numeric.
   // Both operands fit in 31 bits, so the sign of (limit - 1 - abs)
   // produces an all-ones mask exactly at and above the threshold.
-  static inline float FlushSmall(float x, float threshold = 1.0e-20f) {
+  static inline float FlushSmall(
+      float x, float threshold = FM1_MODAL_DIRECT_DEAD_STATE) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     uint32_t word, limit;
     __builtin_memcpy(&word, &x, sizeof(word));
@@ -1862,10 +1865,10 @@ class ResonatorSvf {
       }
     }
     for (int i = 0; i < batch_size; ++i) {
-      state_1_[i] = __builtin_fabsf(state_1[i]) < 1.0e-20f
-          ? 0.0f : state_1[i];
-      state_2_[i] = __builtin_fabsf(state_2[i]) < 1.0e-20f
-          ? 0.0f : state_2[i];
+      const float dead = batch_size == 1
+          ? FM1_MODAL_EXCITER_DEAD_STATE : FM1_MODAL_DIRECT_DEAD_STATE;
+      state_1_[i] = __builtin_fabsf(state_1[i]) < dead ? 0.0f : state_1[i];
+      state_2_[i] = __builtin_fabsf(state_2[i]) < dead ? 0.0f : state_2[i];
     }
     if (size > 1) {
       input_x2_ = input_last2;

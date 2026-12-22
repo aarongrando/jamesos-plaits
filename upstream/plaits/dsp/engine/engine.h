@@ -81,6 +81,9 @@ struct EngineParameters {
   uint8_t suspend;
   float note_frequency;
   bool note_frequency_cached;
+  /* The call stands for several calls of kBlockSize frames. Parts of an engine
+   * that share a random sequence still take their draws block by block. */
+  bool in_blocks = false;
 };
 
 inline float EngineNoteToFrequency(const EngineParameters& parameters) {
@@ -107,7 +110,7 @@ struct PostProcessingSettings {
 
 class Engine {
  public:
-  Engine() { }
+  Engine() : steady(false) { }
   ~Engine() { }
   virtual void Init(stmlib::BufferAllocator* allocator) = 0;
   virtual void Reset() = 0;
@@ -119,6 +122,11 @@ class Engine {
       size_t size,
       bool* already_enveloped) = 0;
   PostProcessingSettings post_processing_settings;
+  /* Whether, as long as the parameters stay as they are, frames come out the
+   * same however they are divided into calls of 12 to kMaxRunSize frames. An
+   * engine whose state moves once per call only sets this after a call that
+   * left it where it was. Voice::RenderDirect then asks for longer runs. */
+  bool steady;
 };
 
 template<int max_size>

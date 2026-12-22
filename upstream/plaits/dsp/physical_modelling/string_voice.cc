@@ -46,7 +46,7 @@ __attribute__((minsize, noinline)) void StringVoice::Init(BufferAllocator* alloc
   remaining_noise_samples_ = 0;
   excitation_held_ = true;
   constant_excitation_ = 0.0f;
-  fill(held_input_, held_input_ + kMaxBlockSize, 0.0f);
+  fill(held_input_, held_input_ + kMaxRunSize, 0.0f);
 }
 
 void StringVoice::Reset() {
@@ -79,7 +79,7 @@ void StringVoice::RenderPrepared(
     // When another string is still being excited, reuse this one's
     // constant filter output just as RenderHeld does for leading settled
     // voices. The silent filter still leaves the auxiliary sum untouched.
-    if (size <= kMaxBlockSize) {
+    if (size <= kMaxRunSize) {
       temp = held_input_;
     } else {
       std::fill(temp, temp + size, sample);
@@ -113,7 +113,7 @@ void StringVoice::RenderPrepared(
     excitation_held_ = excitation_filter_.ExciteLowPass<false>(
         temp, aux, size, &constant_excitation_);
     if (excitation_held_) {
-      fill(held_input_, held_input_ + kMaxBlockSize, constant_excitation_);
+      fill(held_input_, held_input_ + kMaxRunSize, constant_excitation_);
     }
   }
 

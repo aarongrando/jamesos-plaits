@@ -49,6 +49,12 @@ class WavetableEngine : public Engine {
       bool* already_enveloped);
   
  private:
+  // One table step of the blended wave, as a cubic in the phase fraction.
+  struct Cell { float a, b, c, d; };
+
+  void Blend(const int16_t* const* waves, float x, float y, float z);
+  void RenderBlend(float f0, float* out, float* aux, size_t size);
+
   float phase_;
   
   float x_pre_lp_;
@@ -67,6 +73,13 @@ class WavetableEngine : public Engine {
   // Maps a (bank, X, Y) coordinate to a waveform index.
   // This allows all waveforms to be reshuffled by the user to create new maps.
   const int16_t** wave_map_;
+
+  // The blend of the eight waves around a position that holds.
+  Cell* cells_;
+  const int16_t* const* blend_waves_;
+  float blend_x_;
+  float blend_y_;
+  float blend_z_;
   
   Differentiator diff_out_;
   

@@ -41,10 +41,10 @@
 #include <algorithm>
 
 #include "stmlib/dsp/dsp.h"
-#include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
 
-#define STRING_SYNTH_ORDER(x) __asm__("" : "+r"(x))
+#include "plaits/dsp/dsp.h"
+#include "plaits/dsp/oscillator/linear_run.h"
 
 namespace plaits {
 
@@ -58,10 +58,7 @@ class StringSynthOscillator {
     next_sample_ = 0.0f;
     
     frequency_ = 0.001f;
-    saw_8_gain_ = 0.0f;
-    saw_4_gain_ = 0.0f;
-    saw_2_gain_ = 0.0f;
-    saw_1_gain_ = 0.0f;
+    gains_ = Gains();
   }
   
   // The notes share a registration but have different gains. Shifting
@@ -110,42 +107,16 @@ class StringSynthOscillator {
     RenderPrepared(frequency, &drawbars, gain, out, size);
   }
 
-  // RenderPrepared returns true when one rounded advance leaves every
-  // ramp unchanged. For identical targets and length the ramps will stay
-  // fixed, but the phase, BLEP and delayed sample must still advance.
-  __attribute__((noinline)) inline void RenderSettled(float* out, size_t size) {
-    static constexpr Drawbars unused = {};
-    Run<true>(0.0f, &unused, 0.0f, out, size);
+  // Continue with the stored pitch and gains.
+  inline void RenderSettled(float* out, size_t size) {
+    RenderRuns<false>(NULL, out, size);
   }
 
+  // Returns true when the pitch and all gains already hold their targets.
+  // RenderSettled then gives the same result for as long as they stay.
   __attribute__((noinline)) inline bool RenderPrepared(
       float frequency, const Drawbars* drawbars, float gain,
       float* out, size_t size) {
-    return Run<false>(frequency, drawbars, gain, out, size);
-  }
-
- private:
-  // Keep each gain's current value and increment visible to the
-  // R3 oscillator. The first rounded addition also detects a fixed ramp.
-  struct DrawbarRamp {
-    DrawbarRamp(float* state, float target, size_t size)
-        : dest(state), current(*state),
-          step((target - *state) / static_cast<float>(size)) { }
-    ~DrawbarRamp() { *dest = current; }
-    float Next() { return current += step; }
-    float subsample(float t) const { return current + step * t; }
-    float* dest;
-    float current;
-    float step;
-  };
-
-  template<bool settled>
-  __attribute__((always_inline)) inline bool Run(
-      float frequency,
-      const Drawbars* drawbars,
-      float gain,
-      float* out,
-      size_t size) {
     frequency *= 8.0f;
     
     // Deal with very high frequencies by shifting everything 1 or 2 octave
@@ -175,272 +146,153 @@ class StringSynthOscillator {
       drawbars = &shifted;
     }
 
-    stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
     // The gain state is kept pre-scaled by powers of two (saw_8 * 0.25,
     // saw_4 * 0.5, saw_2 * 1, saw_1 * 2) so that the per-sample multiplications
-    // by 0.125, 0.25, 0.5 and the final 2.0 vanish. Scaling by a power of two
-    // commutes exactly with every rounded operation below (no change in output
-    // bits), including the interpolation increments.
-    DrawbarRamp saw_8_gain_modulation(
-        &saw_8_gain_,
-        drawbars->saw[0] * gain * 0.25f,
-        size);
-    DrawbarRamp saw_4_gain_modulation(
-        &saw_4_gain_,
-        drawbars->saw[1] * gain * 0.5f,
-        size);
-    DrawbarRamp saw_2_gain_modulation(
-        &saw_2_gain_,
-        drawbars->saw[2] * gain,
-        size);
-    DrawbarRamp saw_1_gain_modulation(
-        &saw_1_gain_,
-        drawbars->saw[3] * gain * 2.0f,
-        size);
-    
+    // by 0.125, 0.25, 0.5 and the final 2.0 vanish.
+    Gains target;
+    target.saw_8 = drawbars->saw[0] * gain * 0.25f;
+    target.saw_4 = drawbars->saw[1] * gain * 0.5f;
+    target.saw_2 = drawbars->saw[2] * gain;
+    target.saw_1 = drawbars->saw[3] * gain * 2.0f;
+    const float per_frame = 1.0f / static_cast<float>(size);
+    Gains steps;
+    steps.saw_8 = (target.saw_8 - gains_.saw_8) * per_frame;
+    steps.saw_4 = (target.saw_4 - gains_.saw_4) * per_frame;
+    steps.saw_2 = (target.saw_2 - gains_.saw_2) * per_frame;
+    steps.saw_1 = (target.saw_1 - gains_.saw_1) * per_frame;
+    const bool still = steps.saw_8 == 0.0f && steps.saw_4 == 0.0f &&
+        steps.saw_2 == 0.0f && steps.saw_1 == 0.0f;
+
+    const float step = (frequency - frequency_) / static_cast<float>(size);
+    const bool moving = RoundedSum(frequency_, step) != frequency_;
+    if (moving) {
+      // A new pitch lasts one block. Render it one sample at a time.
+      do {
+        frequency_ += step;
+        RenderRuns<true>(&steps, out++, 1);
+      } while (--size);
+    } else if (still) {
+      RenderRuns<false>(NULL, out, size);
+    } else {
+      RenderRuns<true>(&steps, out, size);
+    }
+    gains_ = target;
+    return still && !moving;
+  }
+
+ private:
+  struct Gains { float saw_8, saw_4, saw_2, saw_1; };
+
+  // Each saw is (phase - center) * gain. Their sum is phase * level - moment,
+  // with the level the sum of the gains and the moment that of the gains times
+  // the centers. Both are straight lines between two edges, and an edge moves
+  // the moment by the height of the step in the output.
+  template<bool moving>
+  __attribute__((noinline)) void RenderRuns(
+      const Gains* steps, float* out, size_t size) {
+    const float frequency = frequency_;
     float phase = phase_;
     float next_sample = next_sample_;
     // The wrapped phase already contains the current segment.
     int segment = static_cast<int>(phase);
-    const Centers* centers = CenterTable();
-    const Centers* center = &centers[segment];
-    // A rounded step that leaves its input unchanged remains fixed for
-    // the rest of the block. Keep advancing the phase and edge state.
-    const float start_frequency = frequency_;
-    const float start_saw_8_gain = saw_8_gain_;
-    const float start_saw_4_gain = saw_4_gain_;
-    const float start_saw_2_gain = saw_2_gain_;
-    const float start_saw_1_gain = saw_1_gain_;
-    const auto render = [&](bool fixed, bool forward)
-        __attribute__((always_inline)) {
-      // A settled pitch advances by at most half a cycle (plus rounding).
-      // At an edge the next segment is therefore always the adjacent one.
-      float end = float(segment + 1);
-      // Fixed gains leave room to keep the segment midpoints in
-      // registers until the next edge.
-      Centers held = fixed ? *center : Centers{};
-      const auto mix = [&](float sample) __attribute__((always_inline)) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // Combine the store and pointer advance. No separate count is
-        // needed when the updated pointer is also the loop condition.
-        if (fixed) {
-          *out++ += sample;
-          return;
-        }
-        const float value = *out + sample;
-        __asm__ volatile("[%0++=4] = %1"
-                         : "+w"(out) : "w"(value) : "memory", "cc");
-#else
-        *out++ += sample;
-#endif
-      };
-      const auto advance = [&]() __attribute__((always_inline)) {
-        float this_sample = next_sample;
-        next_sample = 0.0f;
-
-        const float frequency = fixed ? start_frequency : fm.Next();
-        phase += frequency;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // On an interior step the segment stays fixed and there is no BLEP.
-        // Interleave the gain advances with midpoint loads so the arithmetic
-        // can proceed before the loaded value becomes available.
-        if (forward && !fixed && __builtin_expect(phase < end, 1)) {
-          static_assert(__builtin_offsetof(Centers, saw_4) == 0 &&
-                        __builtin_offsetof(Centers, saw_2) == 4 &&
-                        __builtin_offsetof(Centers, saw_1) == 8 &&
-                        __builtin_offsetof(Centers, saw_8) == 12,
-                        "R3 midpoint offsets");
-          // The operands advance in place. R3 snapshots both packet
-          // slots before writing either result. Keep the original
-          // saw sum in 8, 4, 2, 1 order and add the delayed output first.
-          float scratch;
-          __asm__ volatile(
-              "%0 = [%2+0]\n"
-              "%3 = %3 + %9 (f)\n"
-              "%1 = %0 + %1 (f) #\n"
-              "%0 = [%7+12]\n"
-              "%0 = %8 - %0 (f) #\n"
-              "[%2++=4] = %1\n"
-              "%0 = %0 * %3 (f) #\n"
-              "%1 = [%7+0]\n"
-              "%4 = %4 + %10 (f)\n"
-              "%1 = %8 - %1 (f)\n"
-              "%1 = %1 * %4 (f)\n"
-              "%0 = %0 + %1 (f) #\n"
-              "%1 = [%7+4]\n"
-              "%5 = %5 + %11 (f)\n"
-              "%1 = %8 - %1 (f)\n"
-              "%1 = %1 * %5 (f)\n"
-              "%0 = %0 + %1 (f) #\n"
-              "%1 = [%7+8]\n"
-              "%6 = %6 + %12 (f)\n"
-              "%1 = %8 - %1 (f)\n"
-              "%1 = %1 * %6 (f)\n"
-              "%1 = %0 + %1 (f)"
-              : "=&w"(scratch), "+&w"(this_sample), "+&w"(out),
-                "+&r"(saw_8_gain_modulation.current),
-                "+&r"(saw_4_gain_modulation.current),
-                "+&r"(saw_2_gain_modulation.current),
-                "+&r"(saw_1_gain_modulation.current)
-              : "w"(center), "r"(phase),
-                "r"(saw_8_gain_modulation.step),
-                "r"(saw_4_gain_modulation.step),
-                "r"(saw_2_gain_modulation.step),
-                "r"(saw_1_gain_modulation.step)
-              : "memory", "cc");
-          next_sample = this_sample;
-          return;
-        }
-#endif
-        const float saw_8_gain =
-            fixed ? start_saw_8_gain : saw_8_gain_modulation.Next();
-        const float saw_4_gain =
-            fixed ? start_saw_4_gain : saw_4_gain_modulation.Next();
-        const float saw_2_gain =
-            fixed ? start_saw_2_gain : saw_2_gain_modulation.Next();
-        const float saw_1_gain =
-            fixed ? start_saw_1_gain : saw_1_gain_modulation.Next();
-
-        int next_segment = segment + 1;
-        // Between edges the previous sample has no BLEP correction.
-        // Store it early to free a register for the four gain ramps.
-        if (__builtin_expect(
-                forward ? phase < end : static_cast<int>(phase) == segment, 1)) {
-          const Centers& row = fixed ? held : *center;
-          mix(this_sample);
-          next_sample = (phase - row.saw_8) * saw_8_gain;
-          next_sample += (phase - row.saw_4) * saw_4_gain;
-          STRING_SYNTH_ORDER(next_sample);
-          next_sample += (phase - row.saw_2) * saw_2_gain;
-          if (forward) STRING_SYNTH_ORDER(next_sample);
-          next_sample += (phase - row.saw_1) * saw_1_gain;
-          return;
-        }
-        {
-          if (!fixed) next_segment = static_cast<int>(phase);
-          // Discontinuity, in the doubled (scaled) domain.
-          float discontinuity = 0.0f;
-          // On odd edges only the top octave changes. Every fourth
-          // edge also affects the 4-foot saw, every eighth the 8-foot.
-          if ((next_segment & 1) == 0) {
-            if ((next_segment & 3) == 0) {
-              if (__builtin_expect(next_segment == 8, 0)) {
-                phase -= 8.0f;
-                next_segment -= 8;
-                discontinuity -= saw_8_gain * 8.0f;
-              }
-              discontinuity -= saw_4_gain * 4.0f;
-            }
-            discontinuity -= saw_2_gain * 2.0f;
-          }
-          discontinuity -= saw_1_gain;
-          // Apply the BLEP before scaling by a decaying edge. Moving
-          // the factor of 0.5 onto a subnormal gain changes its rounding.
-          if (discontinuity != 0.0f) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang fp reassociate(off)
-#endif
-            float fraction = phase - static_cast<float>(next_segment);
-            float t = fraction / frequency;
-            this_sample += stmlib::ThisBlepSample(t) * discontinuity;
-            next_sample += stmlib::NextBlepSample(t) * discontinuity;
-          }
-          segment = next_segment;
-          end = float(segment + 1);
-          center = &centers[segment];
-          if (fixed) held = *center;
-        }
-
-        next_sample += (phase - center->saw_8) * saw_8_gain;
-        next_sample += (phase - center->saw_4) * saw_4_gain;
-        // Pin the grouping the unscaled code was compiled to under relaxed FP.
-        STRING_SYNTH_ORDER(next_sample);
-        next_sample += (phase - center->saw_2) * saw_2_gain;
-        next_sample += (phase - center->saw_1) * saw_1_gain;
-        mix(this_sample);
-      };
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      // Compare the post-incremented output pointer once per group.
-      // Each advance still handles its own segment test and BLEP.
-      if (forward && !fixed) {
-        const float* stop = out + size;
-        while (out != stop) {
-          advance();
-          advance();
-          advance();
-          advance();
-        }
-        return;
-      }
-#endif
-      const float* stop = out + size;
-      while (out != stop) advance();
+    float end = static_cast<float>(segment + 1);
+    const Centers& c = CenterTable()[segment];
+    const auto sum = [](const Gains& g) __attribute__((always_inline)) {
+      return g.saw_8 + g.saw_4 + g.saw_2 + g.saw_1;
     };
-    const bool steady =
-        __builtin_expect(fm.subsample(1.0f) == frequency_, 0) &&
-        saw_8_gain_modulation.subsample(1.0f) == saw_8_gain_ &&
-        saw_4_gain_modulation.subsample(1.0f) == saw_4_gain_ &&
-        saw_2_gain_modulation.subsample(1.0f) == saw_2_gain_ &&
-        saw_1_gain_modulation.subsample(1.0f) == saw_1_gain_;
-    if (settled || __builtin_expect(steady, 0)) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      // Reserve this shortcut for RenderSettled. A newly steady voice
-      // still uses the fixed-gain loop below on its first block.
-      // No BLEP or midpoint change is needed before the next segment.
-      // The margin covers rounding of the bound and twelve phase advances.
-      if (settled && size == 12 && start_frequency >= 0.0f &&
-          phase + start_frequency * 12.0f + 0.0001f < float(segment + 1)) {
-#pragma clang loop unroll_count(2)
-        for (int i = 0; i < 12; ++i) {
-#pragma clang fp reassociate(off)
-          phase += start_frequency;
-          *out++ += next_sample;
-          next_sample = (phase - center->saw_8) * start_saw_8_gain;
-          next_sample += (phase - center->saw_4) * start_saw_4_gain;
-          STRING_SYNTH_ORDER(next_sample);
-          next_sample += (phase - center->saw_2) * start_saw_2_gain;
-          next_sample += (phase - center->saw_1) * start_saw_1_gain;
+    const auto product = [&](const Gains& g) __attribute__((always_inline)) {
+      return 4.0f * g.saw_8 + c.saw_4 * g.saw_4 + c.saw_2 * g.saw_2 +
+          c.saw_1 * g.saw_1;
+    };
+    float level = sum(gains_);
+    float moment = product(gains_);
+    float level_step = moving ? sum(*steps) : 0.0f;
+    float moment_step = moving ? product(*steps) : 0.0f;
+    const float* const stop = out + size;
+
+    do {
+      if (!moving) {
+        const size_t left = static_cast<size_t>(stop - out);
+        const float room = (end - 0.0001f - phase) / frequency;
+        const float run = FiniteMin(
+            room, static_cast<float>(static_cast<int32_t>(left)));
+        if (run >= 4.0f) {
+          const size_t n = static_cast<size_t>(static_cast<int32_t>(run));
+          const float first = *out + next_sample;
+          phase = RenderLine<true>(
+              phase, frequency, 0.0f, level, -moment, out, n);
+          *out = first;
+          out += n;
+          next_sample = phase * level - moment;
+          continue;
         }
-        next_sample_ = next_sample;
-        phase_ = phase;
-        return true;
       }
-#endif
-      render(true, true);
-    } else {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      // A rising nonnegative ramp stays nonnegative. For a falling ramp,
-      // over at most 24 steps from at most 1, the sum of rounding errors
-      // in the increment and all the additions is below 2^-18. In both
-      // cases only crossing the upper boundary can change the segment.
-      // Unsigned bits through 0x3f800000 encode the interval +0..1.
-      // Use the general segment check for negative zero or a partial group.
-      if (size <= 24 && size % 4 == 0 && frequency >= 1.0f / 262144.0f &&
-          __builtin_bit_cast(uint32_t, start_frequency) <= 0x3f800000u) {
-        render(false, true);
-      } else
-#endif
-      {
-        render(false, false);
+      do {
+        phase += frequency;
+        if (moving) {
+          level += level_step;
+          moment += moment_step;
+        }
+        if (__builtin_expect(phase >= end, 0)) break;
+        *out++ += next_sample;
+        next_sample = phase * level - moment;
+      } while (out != stop);
+      if (phase < end) break;
+
+      // The phase advances by at most half a segment (plus rounding), so an
+      // edge always leads into the adjacent one. On odd edges only the top
+      // octave changes. Every fourth edge also affects the 4-foot saw, every
+      // eighth the 8-foot.
+      ++segment;
+      const auto height = [&](const Gains& g) __attribute__((always_inline)) {
+        float x = g.saw_1;
+        if (!(segment & 1)) {
+          x += g.saw_2 * 2.0f;
+          if (!(segment & 3)) {
+            x += g.saw_4 * 4.0f;
+            if (segment == 8) x += g.saw_8 * 8.0f;
+          }
+        }
+        return x;
+      };
+      float step = height(gains_);
+      if (moving) {
+        const float change = height(*steps);
+        step += change * static_cast<float>(
+            static_cast<int32_t>(size - (stop - out) + 1));
+        moment_step += change;
       }
-    }
-    next_sample_ = next_sample;
+      moment += step;
+      const float t = (phase - end) / frequency;
+      *out++ += next_sample - stmlib::ThisBlepSample(t) * step;
+      end += 1.0f;
+      if (segment == 8) {
+        segment = 0;
+        phase -= 8.0f;
+        end = 1.0f;
+        moment -= 8.0f * level;
+        if (moving) moment_step -= 8.0f * level_step;
+      }
+      next_sample = phase * level - moment - stmlib::NextBlepSample(t) * step;
+    } while (out != stop);
     phase_ = phase;
-    return settled || steady;
+    next_sample_ = next_sample;
+    if (moving) {
+      const float n = static_cast<float>(static_cast<int32_t>(size));
+      gains_.saw_8 += steps->saw_8 * n;
+      gains_.saw_4 += steps->saw_4 * n;
+      gains_.saw_2 += steps->saw_2 * n;
+      gains_.saw_1 += steps->saw_1 * n;
+    }
   }
- 
-  struct Centers { float saw_4, saw_2, saw_1, saw_8; };
+
+  struct Centers { float saw_4, saw_2, saw_1; };
   static inline const Centers* CenterTable() {
-    // For segment i the three saw midpoints are (i & 4) + 2,
-    // (i & 6) + 1 and i + 0.5. These half-integers are exact and
-    // using a single index frees registers for the five interpolators.
-    // Store the common 8-foot center too. Four floats make each row
-    // addressable by a shift, with all midpoints at fixed offsets.
+    // For segment i the midpoints of the three upper saws are (i & 4) + 2,
+    // (i & 6) + 1 and i + 0.5. The 8-foot saw's is always 4.
     static constexpr Centers centers[8] = {
-      { 2, 1, 0.5f, 4.0f }, { 2, 1, 1.5f, 4.0f },
-      { 2, 3, 2.5f, 4.0f }, { 2, 3, 3.5f, 4.0f },
-      { 6, 5, 4.5f, 4.0f }, { 6, 5, 5.5f, 4.0f },
-      { 6, 7, 6.5f, 4.0f }, { 6, 7, 7.5f, 4.0f }
+      { 2, 1, 0.5f }, { 2, 1, 1.5f }, { 2, 3, 2.5f }, { 2, 3, 3.5f },
+      { 6, 5, 4.5f }, { 6, 5, 5.5f }, { 6, 7, 6.5f }, { 6, 7, 7.5f }
     };
     return centers;
   }
@@ -451,10 +303,7 @@ class StringSynthOscillator {
 
   // For interpolation of parameters.
   float frequency_;
-  float saw_8_gain_;
-  float saw_4_gain_;
-  float saw_2_gain_;
-  float saw_1_gain_;
+  Gains gains_;
 
   DISALLOW_COPY_AND_ASSIGN(StringSynthOscillator);
 };

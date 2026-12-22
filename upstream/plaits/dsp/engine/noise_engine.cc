@@ -48,7 +48,8 @@ PLAITS_COLD_INIT_ATTR void NoiseEngine::Init(BufferAllocator* allocator) {
   previous_q_ = 0.0f;
   previous_mode_ = 0.0f;
 
-  temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize);
+  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize);
+  steady = true;
 }
 
 PLAITS_COLD_INIT_ATTR void NoiseEngine::Reset() {
@@ -72,8 +73,13 @@ void NoiseEngine::Render(
       parameters.timbre * (128.0f - clock_lowest_note) + clock_lowest_note);
   const float q = 0.5f * SemitonesToRatio(parameters.morph * 120.0f);
   const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
-  clocked_noise_[0].Render(sync, clock_f, aux, size);
-  clocked_noise_[1].Render(sync, clock_f * f1 / f0, temp_buffer_, size);
+  // The two clocks take turns drawing from the random sequence.
+  const float clock_f1 = clock_f * f1 / f0;
+  for (size_t i = 0; i < size; i += kBlockSize) {
+    const size_t n = min(size - i, kBlockSize);
+    clocked_noise_[0].Render(sync, clock_f, aux + i, n);
+    clocked_noise_[1].Render(sync, clock_f1, temp_buffer_ + i, n);
+  }
   
   ParameterInterpolator f0_modulation(&previous_f0_, f0, size);
   ParameterInterpolator f1_modulation(&previous_f1_, f1, size);
