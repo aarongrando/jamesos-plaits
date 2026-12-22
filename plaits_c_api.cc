@@ -210,15 +210,20 @@ inline int32_t MixAuxQ15(int32_t weighted) {
 /* Tell the voice which output the mix will not read: AUX with the mix at 0,
  * OUT with it at full. The voice and the engines then leave that side
  * unrendered. When a side comes back into the mix, the frames still queued
- * from before hold nothing valid for it, so they are given silence there. */
+ * from before hold nothing valid for it, so they are given silence there, or
+ * the other side in the six-operator banks, which play one signal on both. */
 inline void SelectOutputs(PlaitsState* s, uint32_t aux_mix_q15) {
   const uint8_t skip = !aux_mix_q15 ? plaits::ENGINE_SKIP_AUX
       : aux_mix_q15 >= 32767u ? plaits::ENGINE_SKIP_OUT : 0;
   const uint8_t stale = s->voice.rendered_output_skip() & ~skip;
   if (stale) {
+    const int engine = s->voice.active_engine();
+    const bool one_signal = engine >= 2 && engine <= 4;
+    const bool out = stale & plaits::ENGINE_SKIP_OUT;  // Never both sides.
     for (uint32_t i = 0; i < s->fifo_count; ++i) {
-      if (stale & plaits::ENGINE_SKIP_OUT) s->fifo[i].out = 0;
-      if (stale & plaits::ENGINE_SKIP_AUX) s->fifo[i].aux = 0;
+      plaits::Voice::Frame& frame = s->fifo[i];
+      const int16_t other = out ? frame.aux : frame.out;
+      (out ? frame.out : frame.aux) = one_signal ? other : 0;
     }
   }
   s->voice.set_output_skip(skip);

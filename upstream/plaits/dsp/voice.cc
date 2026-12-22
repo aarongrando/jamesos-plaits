@@ -475,7 +475,9 @@ void Voice::Render(
   // matching gain and bypassed LPG the postprocessors only convert samples;
   // neither limiter nor LPG state advances. Preserve their independent state
   // for later engine changes and retain both channels in the output FIFO.
-  if (engine_index >= 2 && engine_index <= 4 && lpg_bypass &&
+  // Without OUT there is nothing to copy, and AUX is converted by itself.
+  if (!(skip & ENGINE_SKIP_OUT) &&
+      engine_index >= 2 && engine_index <= 4 && lpg_bypass &&
       pp_s.out_gain >= 0.0f && pp_s.out_gain == pp_s.aux_gain) {
     for (size_t i = 0; i < size; ++i) frames[i].aux = frames[i].out;
   } else
