@@ -50,6 +50,7 @@ class AnalogSnareDrum {
   ~AnalogSnareDrum() { }
 
   static const int kNumModes = 5;
+  static const int kFirstUpperMode = 2;
 
   PLAITS_COLD_INIT_ATTR void Init() {
     pulse_remaining_samples_ = 0;
@@ -59,6 +60,7 @@ class AnalogSnareDrum {
     noise_envelope_ = 0.0f;
     sustain_gain_ = 0.0f;
     filter_key_valid_ = false;
+    muted_frames_ = 0;
     decay_coefficients_cached_ = false;
 
     for (int i = 0; i < kNumModes; ++i) {
@@ -172,6 +174,15 @@ class AnalogSnareDrum {
     __builtin_memcpy(&f0_bits, &f0, sizeof(f0_bits));
     const bool filters_changed = !filter_key_valid_ ||
         filter_f0_bits_ != f0_bits || !same_decay;
+    // The upper modes have no gain with a low TONE. Once the pulse is over
+    // they are left alone until something changes for them.
+    const bool muted = !sustain && tone <= 0.666667f;
+    if (muted_frames_ && (filters_changed || trigger || !muted)) {
+      for (int i = kFirstUpperMode; i < kNumModes; ++i) {
+        resonator_[i].RingFor(muted_frames_);
+      }
+      muted_frames_ = 0;
+    }
     for (int i = 0; i < kNumModes; ++i) {
       if (sustain || filters_changed) {
         f[i] = FiniteMin(f0 * kModeFrequencies[i], 0.499f);
@@ -307,6 +318,10 @@ class AnalogSnareDrum {
         }
         fundamental.Save(resonator_[0]);
         for (int i = 1; i < kNumModes; ++i) {
+          if (i == kFirstUpperMode && muted && settled) {
+            muted_frames_ += n;
+            break;
+          }
           resonator_[i].AccumulateBandPass(
               settled ? nullptr : excitation, out, n, gain[i], exciter_leak);
         }
@@ -354,11 +369,14 @@ class AnalogSnareDrum {
       return;
     }
 #endif
+    const bool resting = muted && !pulse_remaining_samples_ &&
+        __builtin_fabsf(pulse_) < 1.0e-30f;
+    if (resting) muted_frames_ += size;
     while (size--) {
       const float pulse = next_pulse();
       const float sustain_gain_value = sustain_gain.Next();
       float shell = 0.0f;
-      for (int i = 0; i < kNumModes; ++i) {
+      for (int i = 0; i < (resting ? kFirstUpperMode : kNumModes); ++i) {
         float excitation = i == 0
             ? (pulse - pulse_lp_) + 0.006f * pulse
             : 0.026f * pulse;
@@ -382,6 +400,7 @@ class AnalogSnareDrum {
   float noise_envelope_;
   float sustain_gain_;
   uint32_t filter_f0_bits_;
+  uint32_t muted_frames_;
   float cached_decay_;
   float cached_snappy_;
   float cached_q_ratio_;
