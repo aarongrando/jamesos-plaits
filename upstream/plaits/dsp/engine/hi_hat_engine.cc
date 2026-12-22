@@ -37,7 +37,10 @@ using namespace stmlib;
 PLAITS_COLD_INIT_ATTR void HiHatEngine::Init(BufferAllocator* allocator) {
   hi_hat_1_.Init();
   hi_hat_2_.Init();
-  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize * 2);
+  // The drum kit renders single blocks and brings room for no more.
+  const bool runs = allocator->free() >= kMaxRunSize * 2 * sizeof(float);
+  temp_buffer_ = allocator->Allocate<float>(
+      (runs ? kMaxRunSize : kMaxBlockSize) * 2);
   // Both hat models consume normalized Plaits controls. -1 is outside that
   // domain, so the first render always computes the coefficients.
   cached_tone_ = -1.0f;
@@ -45,7 +48,7 @@ PLAITS_COLD_INIT_ATTR void HiHatEngine::Init(BufferAllocator* allocator) {
   cached_coefficients_.envelope_decay = 0.0f;
   cached_coefficients_.cut_decay = 0.0f;
   cached_coefficients_.cutoff = 0.0f;
-  steady = true;
+  steady = runs;
 }
 
 PLAITS_COLD_INIT_ATTR void HiHatEngine::Reset() {
