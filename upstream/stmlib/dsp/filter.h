@@ -418,14 +418,8 @@ class Svf {
           while (frames--) *out++ += gain * bp.Ring();
         }
       };
-      if (size == 12 || size == 24) {
-        do {
-          ring(6);
-          size -= 6;
-        } while (size);
-      } else {
-        ring(size);
-      }
+      for (; size >= 6; size -= 6) ring(6);
+      if (__builtin_expect(size != 0, 0)) ring(size);
     } else if (gain == 0.0f) {
       while (size--) bp.Next(*in++);
     } else {

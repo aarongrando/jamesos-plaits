@@ -778,6 +778,7 @@ uint32_t Voice::RenderDirect(
         run = (wanted + kBlockSize - 1) / kBlockSize * kBlockSize;
         if (run > space) run = space;
       }
+      p.in_blocks = run != size;
       e->Render(p, &out_buffer_[end], &aux_buffer_[end], run, &enveloped);
       ++chunks;
       end += run;

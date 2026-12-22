@@ -40,6 +40,7 @@ using namespace stmlib;
 PLAITS_COLD_INIT_ATTR void SnareDrumEngine::Init(BufferAllocator* allocator) {
   analog_snare_drum_.Init();
   synthetic_snare_drum_.Init();
+  steady = true;
 }
 
 PLAITS_COLD_INIT_ATTR void SnareDrumEngine::Reset() {
@@ -89,6 +90,7 @@ void SnareDrumEngine::Render(
   // starts from rest instead of resuming a held tail.
   if (parameters.resume & ENGINE_SKIP_OUT) analog_snare_drum_.Init();
   if (parameters.resume & ENGINE_SKIP_AUX) synthetic_snare_drum_.Init();
+  const uint32_t first_random_state = local_random_state;
   if (parameters.skip & ENGINE_SKIP_OUT) {
     skip_noise();
   } else {
@@ -103,7 +105,11 @@ void SnareDrumEngine::Render(
         parameters.harmonics,
         out,
         size,
-        &local_random_state);
+        &local_random_state,
+        parameters.in_blocks);
+  }
+  if (parameters.in_blocks) {
+    local_random_state = SkipRandomBlock(first_random_state);
   }
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(main_scope);
@@ -125,7 +131,15 @@ void SnareDrumEngine::Render(
       aux,
       size
       , &local_random_state
+      , parameters.in_blocks
       );
+  if (parameters.in_blocks) {
+    local_random_state = first_random_state;
+    for (size_t i = 0; i < size; i += kBlockSize) {
+      local_random_state =
+          SkipRandomBlock(SkipRandomBlock(local_random_state));
+    }
+  }
   Random::Seed(local_random_state);
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(aux_scope);

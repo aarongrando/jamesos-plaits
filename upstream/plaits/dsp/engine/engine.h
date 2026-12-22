@@ -81,6 +81,9 @@ struct EngineParameters {
   uint8_t suspend;
   float note_frequency;
   bool note_frequency_cached;
+  /* The call stands for several calls of kBlockSize frames. Parts of an engine
+   * that share a random sequence still take their draws block by block. */
+  bool in_blocks = false;
 };
 
 inline float EngineNoteToFrequency(const EngineParameters& parameters) {

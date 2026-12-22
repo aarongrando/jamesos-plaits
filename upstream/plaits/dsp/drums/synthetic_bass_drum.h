@@ -164,6 +164,12 @@ class SyntheticBassDrum {
     noise_.Init();
   }
 
+  // The pitch waits while a trigger holds the phase, then takes one call to
+  // arrive.
+  bool at_pitch(float f0) const {
+    return __builtin_fabsf(f0_ - f0) <= 1.0e-6f * f0;
+  }
+
   void SetFullRateFilter() { click_.SetFullRate(); }
   void SetRate2PreviousOutput(float value) { rate2_previous_output_ = value; }
   
