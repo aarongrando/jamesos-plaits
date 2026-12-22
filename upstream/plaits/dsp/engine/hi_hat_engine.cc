@@ -45,6 +45,7 @@ PLAITS_COLD_INIT_ATTR void HiHatEngine::Init(BufferAllocator* allocator) {
   cached_coefficients_.envelope_decay = 0.0f;
   cached_coefficients_.cut_decay = 0.0f;
   cached_coefficients_.cutoff = 0.0f;
+  steady = true;
 }
 
 PLAITS_COLD_INIT_ATTR void HiHatEngine::Reset() {
@@ -111,46 +112,47 @@ void HiHatEngine::Render(
   // it starts from rest instead of resuming a held tail.
   if (parameters.resume & ENGINE_SKIP_OUT) hi_hat_1_.Init();
   if (parameters.resume & ENGINE_SKIP_AUX) hi_hat_2_.Init();
-  const float before = hi_hat_1_.noise_clock();
-  if (parameters.skip & ENGINE_SKIP_OUT) {
-    hi_hat_1_.SkipRender(f0, parameters.harmonics, size);
-  } else
-  hi_hat_1_.Render(
-      sustain,
-      parameters.trigger & TRIGGER_RISING_EDGE,
-      parameters.accent,
-      f0,
-      tone,
-      decay,
-      coefficients,
-      parameters.harmonics,
-      temp_buffer_,
-      temp_buffer_ + size,
-      out,
-      size);
+  const bool read[2] = {
+      !(parameters.skip & ENGINE_SKIP_OUT), !(parameters.skip & ENGINE_SKIP_AUX)
+  };
+  const bool trigger = parameters.trigger & TRIGGER_RISING_EDGE;
+  if (read[0]) {
+    hi_hat_1_.RenderMetal(
+        sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
+        temp_buffer_, temp_buffer_ + kMaxRunSize, out, size);
+  }
+  if (read[1]) {
+    hi_hat_2_.RenderMetal(
+        sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
+        temp_buffer_, temp_buffer_ + kMaxRunSize, aux, size);
+  }
+  // The hats take turns drawing from the random sequence.
+  const size_t block = parameters.in_blocks ? kBlockSize : size;
+  for (size_t i = 0; i < size; i += block) {
+    const float before = hi_hat_1_.noise_clock();
+    if (read[0]) {
+      hi_hat_1_.RenderNoise(
+          sustain, parameters.accent, f0, decay, coefficients,
+          parameters.harmonics, out + i, block);
+    } else {
+      hi_hat_1_.SkipRender(f0, parameters.harmonics, block);
+    }
+    if (read[1]) {
+      hi_hat_2_.RenderNoise(
+          sustain, parameters.accent, f0, decay, coefficients,
+          parameters.harmonics, aux + i, block);
+    } else {
+      hi_hat_2_.SkipRender(
+          f0, parameters.harmonics, block, before, hi_hat_1_.noise_clock());
+    }
+  }
+  if (read[0]) hi_hat_1_.RenderHighPass(out, size);
+  if (read[1]) hi_hat_2_.RenderHighPass(aux, size);
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(main_scope);
   const fm1_drum_profile_scope_t aux_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_AUX, static_cast<uint32_t>(size));
 #endif
-  
-  if (parameters.skip & ENGINE_SKIP_AUX) {
-    hi_hat_2_.SkipRender(
-        f0, parameters.harmonics, size, before, hi_hat_1_.noise_clock());
-  } else
-  hi_hat_2_.Render(
-      sustain,
-      parameters.trigger & TRIGGER_RISING_EDGE,
-      parameters.accent,
-      f0,
-      tone,
-      decay,
-      coefficients,
-      parameters.harmonics,
-      temp_buffer_,
-      temp_buffer_ + size,
-      aux,
-      size);
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(aux_scope);
 #endif

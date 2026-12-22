@@ -190,7 +190,19 @@ class RingModNoise {
     }
   }
   
+  // Few squares have an edge within a short block, so longer runs are
+  // still rendered block by block.
   void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size) {
+    while (size > kMaxBlockSize) {
+      RenderBlock(f0, temp_1, temp_2, out, kBlockSize);
+      out += kBlockSize;
+      size -= kBlockSize;
+    }
+    RenderBlock(f0, temp_1, temp_2, out, size);
+  }
+
+  void RenderBlock(
+      float f0, float* temp_1, float* temp_2, float* out, size_t size) {
     const float ratio = f0 / (0.01f + f0);
     const float f1a = 200.0f / kSampleRate * ratio;
     const float f1b = 7530.0f / kSampleRate * ratio;
@@ -381,14 +393,11 @@ template<stmlib::FilterMode mode>
 __attribute__((noinline)) inline void HatFilter(
     stmlib::Svf& filter, float* __restrict out, size_t size) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  if (size == 12 || size == 24) {
-    do {
-      filter.ProcessLocalCoefficients<mode>(out, out, 6);
-      out += 6;
-      size -= 6;
-    } while (size);
-    return;
+  for (; size >= 6; size -= 6) {
+    filter.ProcessLocalCoefficients<mode>(out, out, 6);
+    out += 6;
   }
+  if (__builtin_expect(size == 0, 1)) return;
 #endif
   filter.ProcessLocalCoefficients<mode>(out, out, size);
 }
@@ -496,6 +505,27 @@ class HiHat {
       float* temp_2,
       float* out,
       size_t size) {
+    RenderMetal(
+        sustain, trigger, accent, f0, tone, decay, coefficients, temp_1,
+        temp_2, out, size);
+    RenderNoise(sustain, accent, f0, decay, coefficients, noisiness, out, size);
+    RenderHighPass(out, size);
+  }
+
+  // The three steps of Render. The hats share a random sequence, which only
+  // the second step draws from.
+  void RenderMetal(
+      bool sustain,
+      bool trigger,
+      float accent,
+      float f0,
+      float tone,
+      float decay,
+      const HiHatControlCoefficients& coefficients,
+      float* temp_1,
+      float* temp_2,
+      float* out,
+      size_t size) {
     // Not inlined into HiHatEngine::Render, so the engine's constant does
     // not reach here; drop the unreachable sustain VCA (plaits_config.h).
     sustain = false;
@@ -518,7 +548,17 @@ class HiHat {
     noise_coloration_svf_.Process<stmlib::FILTER_MODE_BAND_PASS>(
         out, out, size);
 #endif
-    
+  }
+
+  void RenderNoise(
+      bool sustain,
+      float accent,
+      float f0,
+      float decay,
+      const HiHatControlCoefficients& coefficients,
+      float noisiness,
+      float* out,
+      size_t size) {
     // This is not at all part of the 808 circuit! But to add more variety, we
     // add a variable amount of clocked noise to the output of the 6 schmitt
     // trigger oscillators.
@@ -578,7 +618,9 @@ class HiHat {
       out[i] = vca(out[i], sustain ? sustain_gain.Next() : envelope_);
     }
 #endif
-    
+  }
+
+  void RenderHighPass(float* out, size_t size) {
 #if FM1_PLAITS_HIHAT_LOCAL_SVF_COEFFICIENTS
     HatFilter<stmlib::FILTER_MODE_HIGH_PASS>(hpf_, out, size);
 #else
