@@ -39,6 +39,7 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void WaveTerrainEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   path_.Init();
   offset_ = 0.0f;
   terrain_ = 0.0f;

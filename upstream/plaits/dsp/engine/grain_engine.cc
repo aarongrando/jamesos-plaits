@@ -36,6 +36,7 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void GrainEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   grainlet_[0].Init();
   grainlet_[1].Init();
   // vosim_oscillator_.Init();

@@ -42,6 +42,7 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void WaveshapingEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   slope_.Init();
   triangle_.Init();
   previous_shape_ = 0.0f;

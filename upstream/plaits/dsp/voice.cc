@@ -652,12 +652,6 @@ inline __attribute__((always_inline)) void Voice::WriteDirect(
   }
 }
 
-/* The most frames an engine takes in one call once nothing about the note
- * changes. 0: its state advances once per call, so it keeps short calls. */
-static const uint8_t kRunFrames[] = {
-  48, 48, 0, 0, 0, 48, 0, 0, 48, 48, 48, 48,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-
 uint32_t Voice::RenderDirect(
     const DirectRequest& request,
     int16_t* out,
@@ -758,7 +752,6 @@ uint32_t Voice::RenderDirect(
     // switch between its own envelope and the gate from chunk to chunk.
     const bool together = !outputs_change && request.engine != 15;
     const uint32_t trigger_window = (2u << lag) - 1u;
-    const bool long_runs = !outputs_change && kRunFrames[request.engine] > size;
     Engine* const e = active_engine_;
     uint32_t history = trigger_history_;
     bool high = trigger_state_;
@@ -774,13 +767,13 @@ uint32_t Voice::RenderDirect(
 
       bool enveloped = e->post_processing_settings.already_enveloped;
       size_t run = size;
-      if (long_runs && chunks > 1 && was_high == high &&
+      if (e->steady && !outputs_change && chunks > 1 && was_high == high &&
           direct_state_ != DIRECT_CHANGED &&
           ((history & trigger_window) == 0 ||
            (history & trigger_window) == trigger_window)) {
         const size_t wanted = n - end;
-        const size_t space = kRunFrames[request.engine] < kRawFrames - end
-            ? kRunFrames[request.engine] : kRawFrames - end;
+        const size_t space =
+            kMaxRunSize < kRawFrames - end ? kMaxRunSize : kRawFrames - end;
         // The last short call would render the frames up to a full chunk.
         run = (wanted + kBlockSize - 1) / kBlockSize * kBlockSize;
         if (run > space) run = space;

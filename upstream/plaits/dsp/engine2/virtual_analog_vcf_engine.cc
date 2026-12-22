@@ -87,6 +87,7 @@ static __attribute__((always_inline)) inline float VcfSoftClip(float x) {
 }
 
 PLAITS_COLD_INIT_ATTR void VirtualAnalogVCFEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   oscillator_.Init();
   sub_oscillator_.Init();
   

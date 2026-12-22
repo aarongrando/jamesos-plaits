@@ -74,7 +74,7 @@ class StringMachineEngine : public Engine {
   };
   MixSvf svf_[2];
   
-  size_t settled_size_;
+  bool settled_;
   float settled_note_;
   float settled_morph_;
   int settled_chord_;

@@ -38,6 +38,7 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void VirtualAnalogEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   primary_.Init();
   auxiliary_.Init();
   auxiliary_.set_master_phase(0.25f);

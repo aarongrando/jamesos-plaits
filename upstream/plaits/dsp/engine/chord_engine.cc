@@ -43,7 +43,7 @@ PLAITS_COLD_INIT_ATTR void ChordEngine::Init(BufferAllocator* allocator) {
     wavetable_voice_[i].Init();
   }
   chords_.Init(allocator);
-  settled_size_ = 0;
+  settled_ = false;
   
   morph_lp_ = 0.0f;
   timbre_lp_ = 0.0f;
@@ -51,7 +51,7 @@ PLAITS_COLD_INIT_ATTR void ChordEngine::Init(BufferAllocator* allocator) {
 
 PLAITS_COLD_INIT_ATTR void ChordEngine::Reset() {
   chords_.Reset();
-  settled_size_ = 0;
+  settled_ = false;
 }
 
 const float fade_point[kChordNumVoices] = {
@@ -113,11 +113,13 @@ void ChordEngine::Render(
 
   // Check the filtered controls and the quantized chord each block.
   // A hit reuses only the settled ramps. All voices still render in
-  // order and any new target or block length takes the ordinary path.
-  if (__builtin_expect(settled_size_ == size && size != 0 &&
+  // order and any new target takes the ordinary path.
+  steady = false;
+  if (__builtin_expect(settled_ &&
       settled_note_ == parameters.note && settled_morph_ == morph_lp_ &&
       settled_chord_ == chords_.chord_index() &&
       settled_timbre_ == timbre_lp_, 0)) {
+    steady = true;
     for (int note = 0; note < kChordNumVoices; ++note) {
       const int bit = 1 << note;
       float* destination = bit & settled_aux_ ? aux : out;
@@ -206,8 +208,8 @@ void ChordEngine::Render(
       render(MIXED);
     }
 
+    settled_ = settled;
     if (settled) {
-      settled_size_ = size;
       settled_note_ = parameters.note;
       settled_morph_ = morph_lp_;
       settled_chord_ = chords_.chord_index();
@@ -215,8 +217,6 @@ void ChordEngine::Render(
       settled_aux_ = aux_note_mask;
       settled_wave_ = wave_mask;
       settled_divide_ = divide_mask;
-    } else {
-      settled_size_ = 0;
     }
   }
 

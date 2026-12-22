@@ -42,6 +42,7 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void PhaseDistortionEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   modulator_.Init();
   shaper_.Init();
   temp_buffer_ = allocator->Allocate<float>(kMaxRunSize * 2);

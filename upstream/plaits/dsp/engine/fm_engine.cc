@@ -73,6 +73,7 @@ static inline __attribute__((always_inline)) float FmSine(
 constexpr float kPhaseUnits = 4294967296.0f;
 
 PLAITS_COLD_INIT_ATTR void FMEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   carrier_phase_ = 0;
   modulator_phase_ = 0;
   sub_phase_ = 0;
