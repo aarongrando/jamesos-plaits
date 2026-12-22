@@ -663,16 +663,19 @@ uint32_t Voice::RenderDirect(
   const int32_t aux_mix = request.aux_mix < 32767u ? request.aux_mix : 32767;
 
   // An output that comes back into the mix. The queued frames hold nothing
-  // for it, so they are given silence there, and its gate starts at rest.
+  // for it, so they are given silence there, or the other side in the
+  // six-operator banks, which play one signal on both. Its gate starts at rest.
   const uint8_t returning =
       rendered_output_skip_ & ~(unread | silenced_outputs_);
   if (__builtin_expect(returning, 0)) {
-    float* const buffer =
-        returning & ENGINE_SKIP_OUT ? out_buffer_ : aux_buffer_;
-    for (size_t i = raw_position_; i < raw_end_; ++i) buffer[i] = 0.0f;
+    const bool out_returns = returning & ENGINE_SKIP_OUT;  // Never both.
+    float* const buffer = out_returns ? out_buffer_ : aux_buffer_;
+    const float* const other = out_returns ? aux_buffer_ : out_buffer_;
+    for (size_t i = raw_position_; i < raw_end_; ++i) {
+      buffer[i] = chunk_twin_ ? other[i] : 0.0f;
+    }
     output_gate_.Rest(returning & ENGINE_SKIP_OUT ? 0 : 1);
     silenced_outputs_ |= returning;
-    chunk_twin_ = false;
     direct_state_ = DIRECT_CHANGED;
   }
 

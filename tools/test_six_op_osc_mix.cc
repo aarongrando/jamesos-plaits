@@ -55,7 +55,7 @@ std::vector<int16_t> Render(uint32_t model, uint16_t harmonics, uint32_t frames,
 int main() {
   uint32_t crc;
   if (!fm1_plaits_waves_init(&crc)) return 2;  // The sine table, too.
-  const uint32_t sizes[] = {32u, 64u, 24u, 5u};
+  const uint32_t sizes[] = {256u, 32u, 64u, 24u, 5u};  // 256: the instruments.
   int failed = 0;
   for (const Case& test : kCases) {
     uint32_t wrong = 0, silent = 0, renders = 0;
