@@ -322,10 +322,10 @@ class GrainletOscillator {
     };
     // With equal phases and frequencies the two formants stay in unison.
     // Specialize the two-slope carrier with no bleed and no phase reset.
-    // The margin covers rounding of up to 24 carrier phase additions.
+    // The margin covers rounding of up to 48 carrier phase additions.
     // Pending samples can differ at entry, so still add them independently.
     if (sum && formant == other_formant && f1 == f2 && mode == 1 &&
-        bleed == 0.0f && size <= 24 && phase + float(size) * f0 < 0.9999f) {
+        bleed == 0.0f && size <= kMaxRunSize && phase + float(size) * f0 < 0.9999f) {
       render(true);
       other_formant = formant;
     } else {

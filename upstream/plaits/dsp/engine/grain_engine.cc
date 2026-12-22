@@ -78,36 +78,25 @@ void GrainEngine::Render(
   // Both DC blockers use the same cutoff. Only their histories differ.
   const float g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(0.3f * f0);
   const float gi = stmlib::PositiveReciprocal(1.0f + g);
+  // With the low-pass gain gi = 1 / (1 + g) the high-pass output is
+  // (in - state) * gi, and the trapezoidal state moves to in - (1 - g) * out.
   auto high_pass = [](float* samples, float& dc_state, size_t size,
                       float g, float gi)
       __attribute__((noinline)) {
     float state = dc_state;
-    const auto process = [&](float& sample) __attribute__((always_inline)) {
-      const float in = sample;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      // R3 rounds the product before adding it to the accumulator.
-      __asm__("%0 += %1 * %2 (f)" : "+r"(state) : "r"(in), "r"(g));
-      state *= gi;
-      sample = in - state;
-      __asm__("%0 += %1 * %2 (f)" : "+r"(state) : "r"(sample), "r"(g));
-#else
-      const float lp = (g * in + state) * gi;
-      state = g * (in - lp) + lp;
-      sample = in - lp;
+    const float keep = 1.0f - g;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
 #endif
-    };
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Unroll the common block length. Longer or shorter calls use
-    // the same recurrence and preserve its rounding at every frame.
-    if (size == kBlockSize) {
-#pragma clang loop unroll(full)
-      for (size_t i = 0; i < kBlockSize; ++i) process(samples[i]);
-      dc_state = state;
-      return;
+    for (size_t i = 0; i < size; ++i) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+      const float in = samples[i];
+      const float hp = (in - state) * gi;
+      state = in - hp * keep;
+      samples[i] = hp;
     }
-#pragma clang loop unroll(disable)
-#endif
-    for (size_t i = 0; i < size; ++i) process(samples[i]);
     dc_state = state;
   };
 

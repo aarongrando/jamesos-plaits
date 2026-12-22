@@ -36,6 +36,7 @@
 
 #include "plaits_config.h"
 #include "plaits/dsp/dsp.h"
+#include "plaits/dsp/oscillator/linear_run.h"
 
 namespace plaits {
 
@@ -106,6 +107,77 @@ class Oscillator {
     } else {
       Render<shape, true, true>(frequency, pw, fm, out, size);
     }
+  }
+
+  // Render the oscillator below for a block with held controls, as
+  // value * gain + offset with the value in [0, 1]. Returns false, with
+  // nothing rendered, if the frequency or the width moves.
+  // Straight runs up to the next edge, then single frames across it.
+  template<bool triangle>
+  __attribute__((noinline)) bool TryShaperHeld(
+      float frequency, float pw, float gain, float offset, float* out,
+      size_t size) {
+    frequency = FiniteClamp(frequency, kMinFrequency, kMaxFrequency);
+    pw = FiniteClamp(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
+    const float per_frame = 1.0f / static_cast<float>(size);
+    if (!size ||
+        RoundedSum(frequency_, (frequency - frequency_) * per_frame) !=
+            frequency_ ||
+        (!triangle && RoundedSum(pw_, (pw - pw_) * per_frame) != pw_)) {
+      return false;
+    }
+    const float f = frequency_;
+    const float width = triangle ? 0.5f : pw_;
+    const float up = 1.0f / width;
+    const float down = 1.0f / (1.0f - width);
+    const float per_f = 1.0f / f;
+    float phase = phase_;
+    float next_sample = next_sample_;
+    bool high = high_;
+    const auto value = [&](float phase) __attribute__((always_inline)) {
+      return high ? phase * up : 1.0f - (phase - width) * down;
+    };
+    do {
+      const float steps = FiniteMin(
+          ((high ? width : 1.0f) - 0.00001f - phase) * per_f,
+          static_cast<float>(static_cast<int32_t>(size)));
+      if (steps >= 2.0f && high == (phase < width)) {
+        const size_t n = static_cast<size_t>(static_cast<int32_t>(steps));
+        const float first = next_sample * gain + offset;
+        phase = RenderLine<false>(
+            phase, f, high ? 0.0f : width, high ? up * gain : -down * gain,
+            high ? offset : gain + offset, out, n);
+        *out = first;
+        out += n;
+        size -= n;
+        next_sample = value(phase);
+        continue;
+      }
+      --size;
+      float this_sample = next_sample;
+      next_sample = 0.0f;
+      phase += f;
+      const float discontinuity = (up + down) * f;
+      if (high != (phase < width)) {
+        const float t = (phase - width) * per_f;
+        this_sample -= stmlib::ThisIntegratedBlepSample(t) * discontinuity;
+        next_sample -= stmlib::NextIntegratedBlepSample(t) * discontinuity;
+        high = phase < width;
+      }
+      if (phase >= 1.0f) {
+        phase -= 1.0f;
+        const float t = phase * per_f;
+        this_sample += stmlib::ThisIntegratedBlepSample(t) * discontinuity;
+        next_sample += stmlib::NextIntegratedBlepSample(t) * discontinuity;
+        high = true;
+      }
+      next_sample += value(phase);
+      *out++ = this_sample * gain + offset;
+    } while (size);
+    phase_ = phase;
+    next_sample_ = next_sample;
+    high_ = high;
+    return true;
   }
 
   // The waveshaper drives both oscillators with positive frequencies
