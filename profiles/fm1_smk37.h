@@ -21,6 +21,9 @@
 #ifndef FM1_PLAITS_VOICE_DECAY_CACHE
 #define FM1_PLAITS_VOICE_DECAY_CACHE 1   /* voice: decay law recomputed only when its inputs change */
 #endif
+#ifndef FM1_PLAITS_DIRECT_OUTPUT
+#define FM1_PLAITS_DIRECT_OUTPUT 1   /* voice: raw frames gated, mixed and written straight to the caller */
+#endif
 #ifndef FM1_PLAITS_SQUARE_SUM_TABLE
 #define FM1_PLAITS_SQUARE_SUM_TABLE 1   /* hi-hat: square-sum from a table */
 #endif

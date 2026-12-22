@@ -80,6 +80,9 @@ class Limiter {
 #endif
   }
 
+  float peak() const { return peak_; }
+  void set_peak(float peak) { peak_ = peak; }
+
  private:
   float peak_;
 

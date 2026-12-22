@@ -113,7 +113,9 @@ struct PlaitsState {
     timbre = morph = harmonics = 0.0f;
 #endif
     voice.Init(&allocator);
+#if !FM1_PLAITS_DIRECT_OUTPUT
     memset(fifo, 0, sizeof(fifo));
+#endif
   }
 
   plaits::Voice voice;
@@ -121,7 +123,9 @@ struct PlaitsState {
 #if !BR_POLY_SUPPORT
   uint8_t arena[16384];
 #endif
+#if !FM1_PLAITS_DIRECT_OUTPUT
   plaits::Voice::Frame fifo[kFifoFrames];
+#endif
   uint32_t random_state;
   uint32_t model;
   int32_t pitch_q7;
@@ -207,6 +211,7 @@ inline int32_t MixAuxQ15(int32_t weighted) {
 
 
 
+#if !FM1_PLAITS_DIRECT_OUTPUT
 /* Tell the voice which output the mix will not read: AUX with the mix at 0,
  * OUT with it at full. The voice and the engines then leave that side
  * unrendered. When a side comes back into the mix, the frames still queued
@@ -246,6 +251,7 @@ void AppendFrames(PlaitsState* s, const plaits::Patch& patch,
 
   s->fifo_count += frames;
 }
+#endif  // !FM1_PLAITS_DIRECT_OUTPUT
 
 void UpdateControls(PlaitsState* s, uint32_t model, int32_t pitch_q7,
                     uint16_t timbre_q15, uint16_t morph_q15,
@@ -268,6 +274,7 @@ void UpdateControls(PlaitsState* s, uint32_t model, int32_t pitch_q7,
   s->harmonics_q15 = harmonics_q15;
 }
 
+#if !FM1_PLAITS_DIRECT_OUTPUT
 // The caller prepares the controls once. Keep each chunk within the
 // FIFO even if the last render left a partial block queued.
 inline void RenderPreparedChunk(PlaitsState* s,
@@ -318,6 +325,7 @@ inline void RenderPreparedChunk(PlaitsState* s,
     s->quiet_frames = 0u;
   }
 }
+#endif  // !FM1_PLAITS_DIRECT_OUTPUT
 
 
 }  // namespace
@@ -463,7 +471,11 @@ void plaits_test_metadata(const void* state, uint32_t words[9]) {
   words[1] = s->model;
   words[2] = s->velocity;
   words[3] = s->gate;
+#if FM1_PLAITS_DIRECT_OUTPUT
+  words[4] = s->voice.queued_frames();
+#else
   words[4] = s->fifo_count;
+#endif
   words[5] = s->phase_q16;
   words[6] = s->quiet_frames;
   words[7] = s->last_rendered_gate;
@@ -482,6 +494,45 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
     return;
   }
 #endif
+#if FM1_PLAITS_DIRECT_OUTPUT
+  PlaitsState* s = static_cast<PlaitsState*>(state);
+  UpdateControls(s, model, pitch_q7, timbre_q15, morph_q15, harmonics_q15);
+  plaits::Voice::DirectRequest request;
+#if FM1_PLAITS_CACHE_FLOAT_CONTROLS
+  request.note = s->note;
+  request.harmonics = s->harmonics;
+  request.timbre = s->timbre;
+  request.morph = s->morph;
+#else
+  request.note = PitchQ7(s->pitch_q7);
+  request.harmonics = UnitQ15(s->harmonics_q15);
+  request.timbre = UnitQ15(s->timbre_q15);
+  request.morph = UnitQ15(s->morph_q15);
+#endif
+  request.engine = static_cast<int>(s->model);
+  request.velocity = s->velocity;
+  request.aux_mix = aux_mix_q15;
+  request.chunk = RenderFramesForModel(s->model);
+  request.gate = s->gate != 0u;
+  request.low_first = s->retrigger_low_pending != 0u;
+  // The random sequence belongs to the voice; the caller's is put back.
+  const uint32_t previous_rng = stmlib::Random::state();
+  stmlib::Random::Seed(s->random_state);
+  const uint32_t chunks = s->voice.RenderDirect(request, out, n);
+  s->random_state = stmlib::Random::state();
+  stmlib::Random::Seed(previous_rng);
+  if (chunks) {
+    s->last_rendered_gate =
+        request.gate && !(request.low_first && chunks == 1u) ? 1u : 0u;
+    s->retrigger_low_pending = 0u;
+  }
+  if (!s->gate) {
+    s->quiet_frames += n;
+    if (s->quiet_frames > kQuietFrames) s->quiet_frames = kQuietFrames;
+  } else {
+    s->quiet_frames = 0u;
+  }
+#else
   /* Keep each source render within the adapter's bounded FIFO window while
    * honoring a larger caller block. Splitting here makes a 64-frame request
    * exactly equivalent to two existing 32-frame calls. */
@@ -526,6 +577,7 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
     RenderPreparedChunk(s, patch, mod, aux_mix_q15, out + offset, chunk);
     offset += chunk;
   } while (offset < n);
+#endif  // FM1_PLAITS_DIRECT_OUTPUT
 }
 
 }  // extern "C"
