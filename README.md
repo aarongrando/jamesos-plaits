@@ -14,19 +14,22 @@ voice. The 24 engines on their own use **51.4% less**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/savings-dark.svg">
-  <img src="charts/savings-light.svg" width="640" alt="Time saved against the original Plaits 1.2. Whole voice: 20% on Nov 30, 47% on Dec 13, 61% on Dec 22 and 65.5% on Dec 26. Engine only: 51.4% on Dec 26.">
+  <img src="charts/savings-light.svg" width="640" alt="Time saved against the original Plaits 1.2. Work on JamesOS begins on Oct 17 at 0%. Whole voice: 20% on Nov 30, 47% on Dec 13, 61% on Dec 22 and 65.5% on Dec 26. Engine only: 51.4% on Dec 26. Models used: GPT-6.1 in Codex, Oct 17; Fable 5.2 with Opus 5.5 and Sonnet 5.5, released Nov 9; GPT-6.2 Astra with GPT-6.1 Terra, released Nov 17; GPT-6.3 Astra, released Dec 11; Opus 5.6, released Dec 21.">
 </picture>
+
+Work on JamesOS began on October 17, 2026. The first step up is JamesOS 1.0,
+released on November 30. Here and in the next chart, the GPT models up to
+December 13 are a best recollection.
 
 ### Round by round
 
 Each bar shows how much of the original's time one round of optimisation
 removed, with the AI models used. November 30 covers the first two rounds
-together. The models up to December 13 are named from memory. The rounds add
-up to the combined saving before rounding.
+together. The rounds add up to the combined saving before rounding.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/rounds-dark.svg">
-  <img src="charts/rounds-light.svg" width="640" alt="What each round removed from the original’s time. Nov 30, GPT-6.2 Astra + GPT-6.1 Terra, then Fable 5.2 + Opus 5.5: 20.0%; Dec 12–13, GPT-6.3 Astra: 26.9%; Dec 22, Opus 5.6: 14.2%; Dec 26, GPT-6.3 Astra + Opus 5.6: 4.5%; combined 65.5%, from 924 to 319 cycles per sample.">
+  <img src="charts/rounds-light.svg" width="640" alt="What each round removed from the original’s time. Nov 30, GPT-6.2 Astra + GPT-6.1 Terra, then Fable 5.2 + Opus and Sonnet 5.5: 20.0%; Dec 12–13, GPT-6.3 Astra: 26.9%; Dec 22, Opus 5.6: 14.2%; Dec 26, GPT-6.3 Astra + Opus 5.6: 4.5%; combined 65.5%, from 924 to 319 cycles per sample.">
 </picture>
 
 ### Complete voices

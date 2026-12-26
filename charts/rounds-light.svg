@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="640" height="302" viewBox="0 0 640 302" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"><title>What each round removed from the original’s time</title><desc>Nov 30, GPT-6.2 Astra + GPT-6.1 Terra, then Fable 5.2 + Opus 5.5: 20.0%; Dec 12–13, GPT-6.3 Astra: 26.9%; Dec 22, Opus 5.6: 14.2%; Dec 26, GPT-6.3 Astra + Opus 5.6: 4.5%; combined 65.5%, from 924 to 319 cycles per sample.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="302" viewBox="0 0 640 302" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"><title>What each round removed from the original’s time</title><desc>Nov 30, GPT-6.2 Astra + GPT-6.1 Terra, then Fable 5.2 + Opus and Sonnet 5.5: 20.0%; Dec 12–13, GPT-6.3 Astra: 26.9%; Dec 22, Opus 5.6: 14.2%; Dec 26, GPT-6.3 Astra + Opus 5.6: 4.5%; combined 65.5%, from 924 to 319 cycles per sample.</desc>
 <text x="0.0" y="16.0" font-size="16" text-anchor="start" fill="#1f2328" font-weight="600">What each round removed from the original’s time</text>
 <text x="640.0" y="44.0" font-size="13" text-anchor="end" fill="#59636e">Cycles per sample</text>
 <path d="M0.0 54.0L640.0 54.0" stroke="#d8dee4" stroke-width="1"/>
 <text x="0.0" y="72.0" font-size="15" text-anchor="start" fill="#1f2328" font-weight="600">Nov 30</text>
 <text x="0.0" y="89.0" font-size="13" text-anchor="start" fill="#59636e">GPT-6.2 Astra + GPT-6.1 Terra,</text>
-<text x="0.0" y="105.0" font-size="13" text-anchor="start" fill="#59636e">then Fable 5.2 + Opus 5.5</text>
+<text x="0.0" y="105.0" font-size="13" text-anchor="start" fill="#59636e">then Fable 5.2 + Opus and Sonnet 5.5</text>
 <path d="M236.0 77.0h61.8q4.0 0 4.0 4v8q0 4 -4.0 4h-61.8z" fill="#257de0"/>
 <text x="516.0" y="90.0" font-size="15" text-anchor="end" fill="#1f2328" font-weight="600">20.0%</text>
 <text x="640.0" y="90.0" font-size="14" text-anchor="end" fill="#59636e">924 → 740</text>
