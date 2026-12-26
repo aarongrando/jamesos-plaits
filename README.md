@@ -8,88 +8,87 @@ integer controls, resampling and 16-bit audio.
 
 ## Performance on the unit
 
-On the FM-1 at **396 MHz** and **44.1 kHz**, rendering one Plaits voice
-takes **11.8% less time** in `aca766c` than in `a3cda75`. The average
-fell from **361.7 to 319.1 cycles per sample** across 24 engines and
-four settings per engine. Both the median render time and the longest
-timed interval fell in all 96 cases.
+On the M-VAVE FM-1, JamesOS Plaits uses **51.4% less render time** on
+average than the original **Mutable Instruments Plaits 1.2** engines.
+With both outputs in use, JamesOS saves **38.4%** while the controls move
+and **55.4%** while they stay fixed.
 
 ### Render time across all 24 engines
 
-The table shows mean CPU cycles per output sample. Lower is better.
-With OSC MIX centred, the voice mixes OUT and AUX. With OSC MIX at
-zero, it uses OUT alone.
+Both versions run on the FM-1 at **396 MHz** and **44.1 kHz**. The table
+shows the mean time for one engine in **microseconds per sample**.
+Lower is better.
 
-| Controls | Outputs used | [`05905f4`](https://github.com/aarongrando/jamesos-plaits/tree/05905f442f499fa6587dab13fb6f07c934b90766) | [`a3cda75`](https://github.com/aarongrando/jamesos-plaits/tree/a3cda75e9213752ab242a27545dfb8297a8f0f07) | [`aca766c`](https://github.com/aarongrando/jamesos-plaits/tree/aca766cf615820a64138747f82078384f89a7fd5) | Saved vs `a3cda75` |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Swept | Both | 576.0 | 445.0 | 399.5 | 10.2% |
-| Swept | Main only | 455.5 | 355.5 | 317.3 | 10.8% |
-| Held | Both | 524.1 | 364.4 | 317.5 | 12.9% |
-| Held | Main only | 410.4 | 281.7 | 242.1 | 14.1% |
-| **All cases** |  | **491.5** | **361.7** | **319.1** | **11.8%** |
+| Controls | Outputs used | Original Plaits 1.2 | JamesOS Plaits | Time saved |
+| --- | --- | ---: | ---: | ---: |
+| Swept | OUT + AUX | 1.927 | 1.187 | **38.4%** |
+| Swept | OUT only | 1.926 | 0.995 | **48.3%** |
+| Held | OUT + AUX | 1.889 | 0.843 | **55.4%** |
+| Held | OUT only | 1.890 | 0.682 | **63.9%** |
+| **All settings** | | **1.908** | **0.927** | **51.4%** |
 
-Both `a3cda75` and `aca766c` use pi32v2 LLVM 23.1.8-4. The **35.1%**
-saving over `05905f4` includes the change from LLVM 23.1.6 with the
-register pair fixes.
+Original Plaits computes both signals every time. When OSC MIX uses only
+OUT, JamesOS can skip work specific to AUX.
 
 ### Per engine
 
-Time saved by `aca766c` compared with `a3cda75`. The last column
-compares each engine’s mean render time across the four settings.
-Dual Wave had the largest percentage drop at **30.3%**.
+The table shows render time saved over Mutable Instruments Plaits 1.2.
+JamesOS took less time in **95 of 96 cases**. With swept controls and
+both outputs, Wavefolder took **12.4% longer**.
 
-| Engine | Swept · both | Swept · main only | Held · both | Held · main only | Overall |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Analog VCF | 12.1% | 13.8% | 17.5% | 22.0% | **16.0%** |
-| Phase Distortion | 12.3% | 11.7% | 15.1% | 13.6% | **13.2%** |
-| FM Bank 1 | 2.9% | 2.9% | 3.7% | 3.7% | **3.3%** |
-| FM Bank 2 | 3.3% | 3.2% | 3.8% | 4.1% | **3.6%** |
-| FM Bank 3 | 2.5% | 2.5% | 3.1% | 3.0% | **2.8%** |
-| Wave Terrain | 4.1% | 4.6% | 6.6% | 7.9% | **5.7%** |
-| String Machine | 16.2% | 19.4% | 29.2% | 36.6% | **23.2%** |
-| Chip Chord | 4.8% | 6.7% | 4.5% | 7.0% | **5.5%** |
-| Dual Wave | 24.3% | 25.7% | 37.5% | 37.6% | **30.3%** |
-| Wavefolder | 10.7% | 13.6% | 13.4% | 17.1% | **13.2%** |
-| 2-op FM | 3.4% | 5.0% | 11.5% | 11.5% | **7.8%** |
-| Formant | 10.2% | 7.8% | 6.1% | 10.7% | **8.6%** |
-| Harmonic | 17.2% | 14.4% | 24.0% | 18.1% | **18.3%** |
-| Wavetable | 1.7% | 1.7% | 16.9% | 21.9% | **5.6%** |
-| Chords | 9.4% | 9.6% | 24.6% | 26.6% | **15.0%** |
-| Speech | 14.1% | 14.9% | 9.6% | 10.0% | **12.7%** |
-| Grain Cloud | 22.0% | 26.1% | 20.0% | 27.6% | **23.6%** |
-| Filter Noise | 22.0% | 19.0% | 24.5% | 22.6% | **22.1%** |
-| Particles | 21.9% | 22.8% | 23.8% | 24.9% | **23.3%** |
-| String | 1.7% | 1.5% | 2.1% | 2.0% | **1.8%** |
-| Modal | 13.1% | 13.3% | 10.6% | 10.7% | **12.2%** |
-| Kick | 6.7% | 7.4% | 8.2% | 9.1% | **7.7%** |
-| Snare | 6.9% | 9.1% | 8.9% | 12.5% | **8.8%** |
-| Hi-hat | 6.0% | 11.9% | 7.5% | 14.2% | **8.6%** |
+| Engine | Swept · OUT + AUX | Swept · OUT only | Held · OUT + AUX | Held · OUT only |
+| --- | ---: | ---: | ---: | ---: |
+| Analog VCF | 28.8% | 28.8% | 52.5% | 57.4% |
+| Phase Distortion | 47.0% | 66.5% | 67.7% | 78.4% |
+| FM Bank 1 | 42.2% | 42.2% | 42.0% | 42.0% |
+| FM Bank 2 | 42.9% | 42.9% | 44.1% | 44.1% |
+| FM Bank 3 | 40.1% | 40.0% | 43.4% | 43.4% |
+| Wave Terrain | 23.9% | 28.1% | 50.0% | 55.2% |
+| String Machine | 38.4% | 42.8% | 73.4% | 73.3% |
+| Chip Chord | 40.6% | 62.1% | 44.2% | 65.8% |
+| Dual Wave | 32.5% | 64.8% | 58.3% | 77.0% |
+| Wavefolder | -12.4% | 20.1% | 28.6% | 53.9% |
+| 2-op FM | 24.1% | 41.5% | 48.0% | 61.5% |
+| Formant | 35.7% | 65.4% | 53.8% | 76.0% |
+| Harmonic | 51.4% | 56.5% | 58.6% | 63.6% |
+| Wavetable | 28.4% | 29.7% | 78.7% | 80.0% |
+| Chords | 24.9% | 24.9% | 65.8% | 65.8% |
+| Speech | 46.0% | 45.9% | 16.6% | 16.7% |
+| Grain Cloud | 24.4% | 32.4% | 59.0% | 71.2% |
+| Filter Noise | 69.1% | 69.1% | 84.9% | 84.9% |
+| Particles | 55.2% | 55.2% | 55.7% | 55.7% |
+| String | 43.1% | 43.0% | 58.1% | 58.1% |
+| Modal | 41.6% | 41.7% | 60.9% | 60.8% |
+| Kick | 23.4% | 62.9% | 23.5% | 62.6% |
+| Snare | 40.1% | 65.3% | 53.6% | 76.1% |
+| Hi-hat | 38.6% | 71.7% | 42.3% | 73.9% |
 
-[Download all 96 cases](benchmarks.csv) in cycles and nanoseconds per
-sample, with the longest timed interval for each case in microseconds.
+[Download both sets of engine timings in nanoseconds per sample](benchmarks.csv).
 
 ### What the figures cover
 
-The timings cover one voice in 256-frame requests, including note events,
-synthesis, the low-pass gate, limiting, output mixing and sample conversion.
-They exclude track mixing and effects.
+Both implementations run the same notes and control sweeps. **Held** keeps
+pitch at MIDI note 48 with Harmonics, Timbre and Morph halfway up. **Swept**
+varies all three controls while the pitch moves between MIDI notes 36 and 84.
+Each engine and setting has equal weight. Savings compare the mean times
+before rounding.
 
-- **Held** uses MIDI note 48 with Harmonics, Timbre and Morph halfway up.
-- **Swept** varies all three controls while pitch moves between MIDI notes 36 and 84.
+The figures cover synthesis in 12-frame intervals. The original engines
+are configured for 44.1 kHz and compiled with `-O2` and floating-point
+contraction disabled. JamesOS uses its [FM-1 compiler settings](build/pi32v2.json).
+The comparison includes both engine and compiler optimisations.
 
-Each case uses the median of three runs. Each run starts with 3,072
-warm-up samples followed by 24,576 timed samples. The tables weight each
-case equally and calculate savings from the unrounded means.
+### Complete JamesOS voices
 
-A 24 MHz timer measures four 64-frame intervals per request. The first
-interval includes rendering all 256 frames. Each interval also includes
-converting 64 samples to floating point. The CSV’s `max_tile_us` columns
-give the longest interval across all three runs.
+A [complete JamesOS voice](voice-benchmarks.csv) averages **319.1 cycles
+per sample** in 256-frame requests. This includes the low-pass gate,
+limiting, output mixing and sample conversion. The voice can process
+longer runs between control updates. Its timings are separate from the
+engine comparison above.
 
-The earlier [comparison with original Plaits 1.2](https://github.com/aarongrando/jamesos-plaits/blob/e1a05337217a17c0892793acca19df44e094c4e7/README.md#performance-on-the-unit)
-and its [CSV](https://github.com/aarongrando/jamesos-plaits/blob/e1a05337217a17c0892793acca19df44e094c4e7/benchmarks.csv)
-cover the synthesis engines alone. Those times exclude the voice’s output
-stage and cannot be compared directly with the figures above.
+Each request spans four 64-frame intervals. The first includes rendering
+all 256 frames. The `max_tile_us` column gives the longest interval in
+microseconds.
 
 ## Sound
 
