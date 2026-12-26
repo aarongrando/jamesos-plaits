@@ -12,6 +12,23 @@ On the M-VAVE FM-1, a complete JamesOS Plaits voice uses **65.5% less
 render time** on average than the complete **Mutable Instruments Plaits 1.2**
 voice. The 24 engines on their own use **51.4% less**.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/savings-dark.svg">
+  <img src="charts/savings-light.svg" width="640" alt="Time saved against the original Plaits 1.2. Whole voice: 20% on Nov 30, 47% on Dec 13, 61% on Dec 22 and 65.5% on Dec 26. Engine only: 51.4% on Dec 26.">
+</picture>
+
+### Round by round
+
+Each bar shows how much of the original's time one round of optimisation
+removed, with the AI models used. November 30 covers the first two rounds
+together. The models up to December 13 are named from memory. The rounds add
+up to the combined saving before rounding.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/rounds-dark.svg">
+  <img src="charts/rounds-light.svg" width="640" alt="What each round removed from the original’s time. Nov 30, GPT-6.2 Astra + GPT-6.1 Terra, then Fable 5.2 + Opus 5.5: 20.0%; Dec 12–13, GPT-6.3 Astra: 26.9%; Dec 22, Opus 5.6: 14.2%; Dec 26, GPT-6.3 Astra + Opus 5.6: 4.5%; combined 65.5%, from 924 to 319 cycles per sample.">
+</picture>
+
 ### Complete voices
 
 A complete voice is the engine with its envelopes, low-pass gate, limiter,
@@ -32,8 +49,16 @@ OUT, JamesOS can skip work specific to AUX.
 
 ### Per engine
 
+The chart averages the four settings for each engine. Bar length is the time
+a complete voice takes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/engines-dark.svg">
+  <img src="charts/engines-light.svg" width="640" alt="Time saved in each engine’s voice. Filter Noise 85%, Dual Wave 84%, Phase Distortion 79%, Snare 73%, Analog VCF 72%, Harmonic 72%, String Machine 69%, Hi-hat 68%, Formant 67%, Particles 67%, Wavefolder 66%, Wavetable 64%, Speech 64%, 2-op FM 63%, Grain Cloud 63%, Chip Chord 63%, Chords 63%, String 62%, Wave Terrain 61%, Kick 58%, Modal 54%, FM Bank 2 50%, FM Bank 1 49%, FM Bank 3 49%.">
+</picture>
+
 The table shows the time a complete voice saves over Mutable Instruments
-Plaits 1.2. JamesOS took less time in all 96 cases.
+Plaits 1.2 in each setting. JamesOS took less time in all 96 cases.
 
 | Engine | Swept · OUT + AUX | Swept · OUT only | Held · OUT + AUX | Held · OUT only |
 | --- | ---: | ---: | ---: | ---: |

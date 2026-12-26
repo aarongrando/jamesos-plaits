@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="374" viewBox="0 0 640 374" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"><title>Time saved in each engine’s voice</title><desc>Filter Noise 85%, Dual Wave 84%, Phase Distortion 79%, Snare 73%, Analog VCF 72%, Harmonic 72%, String Machine 69%, Hi-hat 68%, Formant 67%, Particles 67%, Wavefolder 66%, Wavetable 64%, Speech 64%, 2-op FM 63%, Grain Cloud 63%, Chip Chord 63%, Chords 63%, String 62%, Wave Terrain 61%, Kick 58%, Modal 54%, FM Bank 2 50%, FM Bank 1 49%, FM Bank 3 49%</desc>
+<text x="0.0" y="16.0" font-size="16" text-anchor="start" fill="#1f2328" font-weight="600">Time saved in each engine’s voice</text>
+<path d="M0.0 31.0h9.0q3.0 0 3.0 3v6q0 3 -3.0 3h-9.0z" fill="#257de0"/>
+<text x="18.0" y="42.0" font-size="14" text-anchor="start" fill="#59636e">JamesOS</text>
+<path d="M92.0 31.0h9.0q3.0 0 3.0 3v6q0 3 -3.0 3h-9.0z" fill="#84b9f3"/>
+<text x="110.0" y="42.0" font-size="14" text-anchor="start" fill="#59636e">Original Plaits 1.2</text>
+<text x="0.0" y="77.0" font-size="14" text-anchor="start" fill="#1f2328">Filter Noise</text>
+<path d="M122.0 65.0h138.0q4.0 0 4.0 4v6q0 4 -4.0 4h-138.0z" fill="#84b9f3"/>
+<path d="M122.0 65.0h17.3q4.0 0 4.0 4v6q0 4 -4.0 4h-17.3z" fill="#257de0"/>
+<text x="310.0" y="77.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">85%</text>
+<text x="0.0" y="103.0" font-size="14" text-anchor="start" fill="#1f2328">Dual Wave</text>
+<path d="M122.0 91.0h86.8q4.0 0 4.0 4v6q0 4 -4.0 4h-86.8z" fill="#84b9f3"/>
+<path d="M122.0 91.0h10.2q4.0 0 4.0 4v6q0 4 -4.0 4h-10.2z" fill="#257de0"/>
+<text x="310.0" y="103.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">84%</text>
+<text x="0.0" y="129.0" font-size="14" text-anchor="start" fill="#1f2328">Phase Distortion</text>
+<path d="M122.0 117.0h105.1q4.0 0 4.0 4v6q0 4 -4.0 4h-105.1z" fill="#84b9f3"/>
+<path d="M122.0 117.0h19.1q4.0 0 4.0 4v6q0 4 -4.0 4h-19.1z" fill="#257de0"/>
+<text x="310.0" y="129.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">79%</text>
+<text x="0.0" y="155.0" font-size="14" text-anchor="start" fill="#1f2328">Snare</text>
+<path d="M122.0 143.0h106.6q4.0 0 4.0 4v6q0 4 -4.0 4h-106.6z" fill="#84b9f3"/>
+<path d="M122.0 143.0h26.3q4.0 0 4.0 4v6q0 4 -4.0 4h-26.3z" fill="#257de0"/>
+<text x="310.0" y="155.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">73%</text>
+<text x="0.0" y="181.0" font-size="14" text-anchor="start" fill="#1f2328">Analog VCF</text>
+<path d="M122.0 169.0h80.1q4.0 0 4.0 4v6q0 4 -4.0 4h-80.1z" fill="#84b9f3"/>
+<path d="M122.0 169.0h19.2q4.0 0 4.0 4v6q0 4 -4.0 4h-19.2z" fill="#257de0"/>
+<text x="310.0" y="181.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">72%</text>
+<text x="0.0" y="207.0" font-size="14" text-anchor="start" fill="#1f2328">Harmonic</text>
+<path d="M122.0 195.0h128.0q4.0 0 4.0 4v6q0 4 -4.0 4h-128.0z" fill="#84b9f3"/>
+<path d="M122.0 195.0h32.9q4.0 0 4.0 4v6q0 4 -4.0 4h-32.9z" fill="#257de0"/>
+<text x="310.0" y="207.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">72%</text>
+<text x="0.0" y="233.0" font-size="14" text-anchor="start" fill="#1f2328">String Machine</text>
+<path d="M122.0 221.0h116.6q4.0 0 4.0 4v6q0 4 -4.0 4h-116.6z" fill="#84b9f3"/>
+<path d="M122.0 221.0h32.8q4.0 0 4.0 4v6q0 4 -4.0 4h-32.8z" fill="#257de0"/>
+<text x="310.0" y="233.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">69%</text>
+<text x="0.0" y="259.0" font-size="14" text-anchor="start" fill="#1f2328">Hi-hat</text>
+<path d="M122.0 247.0h89.7q4.0 0 4.0 4v6q0 4 -4.0 4h-89.7z" fill="#84b9f3"/>
+<path d="M122.0 247.0h25.7q4.0 0 4.0 4v6q0 4 -4.0 4h-25.7z" fill="#257de0"/>
+<text x="310.0" y="259.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">68%</text>
+<text x="0.0" y="285.0" font-size="14" text-anchor="start" fill="#1f2328">Formant</text>
+<path d="M122.0 273.0h95.3q4.0 0 4.0 4v6q0 4 -4.0 4h-95.3z" fill="#84b9f3"/>
+<path d="M122.0 273.0h28.5q4.0 0 4.0 4v6q0 4 -4.0 4h-28.5z" fill="#257de0"/>
+<text x="310.0" y="285.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">67%</text>
+<text x="0.0" y="311.0" font-size="14" text-anchor="start" fill="#1f2328">Particles</text>
+<path d="M122.0 299.0h113.4q4.0 0 4.0 4v6q0 4 -4.0 4h-113.4z" fill="#84b9f3"/>
+<path d="M122.0 299.0h34.4q4.0 0 4.0 4v6q0 4 -4.0 4h-34.4z" fill="#257de0"/>
+<text x="310.0" y="311.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">67%</text>
+<text x="0.0" y="337.0" font-size="14" text-anchor="start" fill="#1f2328">Wavefolder</text>
+<path d="M122.0 325.0h59.3q4.0 0 4.0 4v6q0 4 -4.0 4h-59.3z" fill="#84b9f3"/>
+<path d="M122.0 325.0h17.6q4.0 0 4.0 4v6q0 4 -4.0 4h-17.6z" fill="#257de0"/>
+<text x="310.0" y="337.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">66%</text>
+<text x="0.0" y="363.0" font-size="14" text-anchor="start" fill="#1f2328">Wavetable</text>
+<path d="M122.0 351.0h82.4q4.0 0 4.0 4v6q0 4 -4.0 4h-82.4z" fill="#84b9f3"/>
+<path d="M122.0 351.0h26.8q4.0 0 4.0 4v6q0 4 -4.0 4h-26.8z" fill="#257de0"/>
+<text x="310.0" y="363.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">64%</text>
+<text x="330.0" y="77.0" font-size="14" text-anchor="start" fill="#1f2328">Speech</text>
+<path d="M452.0 65.0h47.1q4.0 0 4.0 4v6q0 4 -4.0 4h-47.1z" fill="#84b9f3"/>
+<path d="M452.0 65.0h14.6q4.0 0 4.0 4v6q0 4 -4.0 4h-14.6z" fill="#257de0"/>
+<text x="640.0" y="77.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">64%</text>
+<text x="330.0" y="103.0" font-size="14" text-anchor="start" fill="#1f2328">2-op FM</text>
+<path d="M452.0 91.0h97.7q4.0 0 4.0 4v6q0 4 -4.0 4h-97.7z" fill="#84b9f3"/>
+<path d="M452.0 91.0h33.6q4.0 0 4.0 4v6q0 4 -4.0 4h-33.6z" fill="#257de0"/>
+<text x="640.0" y="103.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">63%</text>
+<text x="330.0" y="129.0" font-size="14" text-anchor="start" fill="#1f2328">Grain Cloud</text>
+<path d="M452.0 117.0h99.1q4.0 0 4.0 4v6q0 4 -4.0 4h-99.1z" fill="#84b9f3"/>
+<path d="M452.0 117.0h34.4q4.0 0 4.0 4v6q0 4 -4.0 4h-34.4z" fill="#257de0"/>
+<text x="640.0" y="129.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">63%</text>
+<text x="330.0" y="155.0" font-size="14" text-anchor="start" fill="#1f2328">Chip Chord</text>
+<path d="M452.0 143.0h36.1q4.0 0 4.0 4v6q0 4 -4.0 4h-36.1z" fill="#84b9f3"/>
+<path d="M452.0 143.0h10.9q4.0 0 4.0 4v6q0 4 -4.0 4h-10.9z" fill="#257de0"/>
+<text x="640.0" y="155.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">63%</text>
+<text x="330.0" y="181.0" font-size="14" text-anchor="start" fill="#1f2328">Chords</text>
+<path d="M452.0 169.0h102.2q4.0 0 4.0 4v6q0 4 -4.0 4h-102.2z" fill="#84b9f3"/>
+<path d="M452.0 169.0h35.7q4.0 0 4.0 4v6q0 4 -4.0 4h-35.7z" fill="#257de0"/>
+<text x="640.0" y="181.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">63%</text>
+<text x="330.0" y="207.0" font-size="14" text-anchor="start" fill="#1f2328">String</text>
+<path d="M452.0 195.0h115.6q4.0 0 4.0 4v6q0 4 -4.0 4h-115.6z" fill="#84b9f3"/>
+<path d="M452.0 195.0h41.7q4.0 0 4.0 4v6q0 4 -4.0 4h-41.7z" fill="#257de0"/>
+<text x="640.0" y="207.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">62%</text>
+<text x="330.0" y="233.0" font-size="14" text-anchor="start" fill="#1f2328">Wave Terrain</text>
+<path d="M452.0 221.0h96.7q4.0 0 4.0 4v6q0 4 -4.0 4h-96.7z" fill="#84b9f3"/>
+<path d="M452.0 221.0h35.5q4.0 0 4.0 4v6q0 4 -4.0 4h-35.5z" fill="#257de0"/>
+<text x="640.0" y="233.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">61%</text>
+<text x="330.0" y="259.0" font-size="14" text-anchor="start" fill="#1f2328">Kick</text>
+<path d="M452.0 247.0h81.6q4.0 0 4.0 4v6q0 4 -4.0 4h-81.6z" fill="#84b9f3"/>
+<path d="M452.0 247.0h32.3q4.0 0 4.0 4v6q0 4 -4.0 4h-32.3z" fill="#257de0"/>
+<text x="640.0" y="259.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">58%</text>
+<text x="330.0" y="285.0" font-size="14" text-anchor="start" fill="#1f2328">Modal</text>
+<path d="M452.0 273.0h137.1q4.0 0 4.0 4v6q0 4 -4.0 4h-137.1z" fill="#84b9f3"/>
+<path d="M452.0 273.0h60.3q4.0 0 4.0 4v6q0 4 -4.0 4h-60.3z" fill="#257de0"/>
+<text x="640.0" y="285.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">54%</text>
+<text x="330.0" y="311.0" font-size="14" text-anchor="start" fill="#1f2328">FM Bank 2</text>
+<path d="M452.0 299.0h102.2q4.0 0 4.0 4v6q0 4 -4.0 4h-102.2z" fill="#84b9f3"/>
+<path d="M452.0 299.0h48.6q4.0 0 4.0 4v6q0 4 -4.0 4h-48.6z" fill="#257de0"/>
+<text x="640.0" y="311.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">50%</text>
+<text x="330.0" y="337.0" font-size="14" text-anchor="start" fill="#1f2328">FM Bank 1</text>
+<path d="M452.0 325.0h102.6q4.0 0 4.0 4v6q0 4 -4.0 4h-102.6z" fill="#84b9f3"/>
+<path d="M452.0 325.0h50.2q4.0 0 4.0 4v6q0 4 -4.0 4h-50.2z" fill="#257de0"/>
+<text x="640.0" y="337.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">49%</text>
+<text x="330.0" y="363.0" font-size="14" text-anchor="start" fill="#1f2328">FM Bank 3</text>
+<path d="M452.0 351.0h101.9q4.0 0 4.0 4v6q0 4 -4.0 4h-101.9z" fill="#84b9f3"/>
+<path d="M452.0 351.0h50.2q4.0 0 4.0 4v6q0 4 -4.0 4h-50.2z" fill="#257de0"/>
+<text x="640.0" y="363.0" font-size="14" text-anchor="end" fill="#1f2328" font-weight="600">49%</text></svg>
