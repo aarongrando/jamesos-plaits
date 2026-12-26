@@ -8,57 +8,88 @@ integer controls, resampling and 16-bit audio.
 
 ## Performance on the unit
 
-At **396 MHz** on the FM-1, JamesOS Plaits uses **41.00% less render time**
-than original Plaits 1.2 with the controls moving and **51.46% less** with
-them held. Both figures include OUT and AUX across all 24 engines.
+On the FM-1 at **396 MHz** and **44.1 kHz**, rendering one Plaits voice
+takes **11.8% less time** in `aca766c` than in `a3cda75`. The average
+fell from **361.7 to 319.1 cycles per sample** across 24 engines and
+four settings per engine. Both the median render time and the longest
+timed interval fell in all 96 cases.
 
 ### Render time across all 24 engines
 
-Both versions run at **396 MHz** with a **44.1 kHz** sample rate. Each total
-is the sum of 24 engine times in **µs per output sample**. Lower is better.
+The table shows mean CPU cycles per output sample. Lower is better.
+With OSC MIX centred, the voice mixes OUT and AUX. With OSC MIX at
+zero, it uses OUT alone.
 
-| Controls | Outputs used | Original Plaits 1.2 · 396 MHz | JamesOS Plaits · 396 MHz | Time saved |
-| --- | --- | ---: | ---: | ---: |
-| Swept | Both | 46.250 | **27.287** | 41.00% |
-| Swept | Main only | 46.236 | **22.874** | 50.53% |
-| Held | Both | 45.341 | **22.009** | 51.46% |
-| Held | Main only | 45.356 | **18.346** | 59.55% |
+| Controls | Outputs used | [`05905f4`](https://github.com/aarongrando/jamesos-plaits/tree/05905f442f499fa6587dab13fb6f07c934b90766) | [`a3cda75`](https://github.com/aarongrando/jamesos-plaits/tree/a3cda75e9213752ab242a27545dfb8297a8f0f07) | [`aca766c`](https://github.com/aarongrando/jamesos-plaits/tree/aca766cf615820a64138747f82078384f89a7fd5) | Saved vs `a3cda75` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Swept | Both | 576.0 | 445.0 | 399.5 | 10.2% |
+| Swept | Main only | 455.5 | 355.5 | 317.3 | 10.8% |
+| Held | Both | 524.1 | 364.4 | 317.5 | 12.9% |
+| Held | Main only | 410.4 | 281.7 | 242.1 | 14.1% |
+| **All cases** |  | **491.5** | **361.7** | **319.1** | **11.8%** |
 
-Original Plaits always computes both signals. When a voice uses only OUT,
-JamesOS can skip work specific to AUX. These figures cover synthesis.
-Voice allocation, resampling, mixing and effects also take processor time.
+Both `a3cda75` and `aca766c` use pi32v2 LLVM 23.1.8-4. The **35.1%**
+saving over `05905f4` includes the change from LLVM 23.1.6 with the
+register pair fixes.
 
 ### Per engine
 
-Render time saved by JamesOS compared with original Plaits 1.2 at 396 MHz.
-[Download the times for both versions in ns per sample](benchmarks.csv).
+Time saved by `aca766c` compared with `a3cda75`. The last column
+compares each engine’s mean render time across the four settings.
+Dual Wave had the largest percentage drop at **30.3%**.
 
-| Engine | Swept · both | Swept · main only | Held · both | Held · main only |
-| --- | ---: | ---: | ---: | ---: |
-| Analog VCF | 38.1% | 38.1% | 54.5% | 54.5% |
-| Phase Distortion | 51.2% | 68.3% | 61.7% | 74.7% |
-| FM Bank 1 | 42.4% | 42.4% | 41.6% | 41.6% |
-| FM Bank 2 | 42.9% | 42.9% | 44.0% | 44.0% |
-| FM Bank 3 | 40.0% | 40.0% | 43.8% | 43.7% |
-| Wave Terrain | 45.3% | 50.1% | 49.8% | 55.0% |
-| String Machine | 41.9% | 45.4% | 66.3% | 66.1% |
-| Chip Chord | 39.9% | 61.9% | 43.5% | 65.6% |
-| Dual Wave | 45.5% | 70.5% | 65.1% | 79.4% |
-| Wavefolder | 27.2% | 50.5% | 29.7% | 52.5% |
-| 2-op FM | 41.4% | 56.3% | 43.8% | 58.2% |
-| Formant | 31.3% | 65.8% | 55.0% | 75.8% |
-| Harmonic | 45.1% | 53.0% | 64.7% | 71.9% |
-| Wavetable | 23.1% | 23.0% | 42.8% | 42.7% |
-| Chords | 29.0% | 28.9% | 54.1% | 54.2% |
-| Speech | 47.0% | 47.0% | 19.2% | 19.2% |
-| Grain Cloud | 35.9% | 43.3% | 37.5% | 44.9% |
-| Filter Noise | 67.6% | 67.7% | 84.3% | 84.3% |
-| Particles | 48.9% | 48.9% | 48.8% | 48.8% |
-| String | 44.0% | 44.0% | 55.3% | 55.3% |
-| Modal | 30.7% | 30.7% | 52.5% | 52.5% |
-| Kick | 23.0% | 62.4% | 23.0% | 62.1% |
-| Snare | 42.5% | 67.3% | 49.4% | 71.2% |
-| Hi-hat | 38.9% | 72.3% | 42.7% | 74.5% |
+| Engine | Swept · both | Swept · main only | Held · both | Held · main only | Overall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Analog VCF | 12.1% | 13.8% | 17.5% | 22.0% | **16.0%** |
+| Phase Distortion | 12.3% | 11.7% | 15.1% | 13.6% | **13.2%** |
+| FM Bank 1 | 2.9% | 2.9% | 3.7% | 3.7% | **3.3%** |
+| FM Bank 2 | 3.3% | 3.2% | 3.8% | 4.1% | **3.6%** |
+| FM Bank 3 | 2.5% | 2.5% | 3.1% | 3.0% | **2.8%** |
+| Wave Terrain | 4.1% | 4.6% | 6.6% | 7.9% | **5.7%** |
+| String Machine | 16.2% | 19.4% | 29.2% | 36.6% | **23.2%** |
+| Chip Chord | 4.8% | 6.7% | 4.5% | 7.0% | **5.5%** |
+| Dual Wave | 24.3% | 25.7% | 37.5% | 37.6% | **30.3%** |
+| Wavefolder | 10.7% | 13.6% | 13.4% | 17.1% | **13.2%** |
+| 2-op FM | 3.4% | 5.0% | 11.5% | 11.5% | **7.8%** |
+| Formant | 10.2% | 7.8% | 6.1% | 10.7% | **8.6%** |
+| Harmonic | 17.2% | 14.4% | 24.0% | 18.1% | **18.3%** |
+| Wavetable | 1.7% | 1.7% | 16.9% | 21.9% | **5.6%** |
+| Chords | 9.4% | 9.6% | 24.6% | 26.6% | **15.0%** |
+| Speech | 14.1% | 14.9% | 9.6% | 10.0% | **12.7%** |
+| Grain Cloud | 22.0% | 26.1% | 20.0% | 27.6% | **23.6%** |
+| Filter Noise | 22.0% | 19.0% | 24.5% | 22.6% | **22.1%** |
+| Particles | 21.9% | 22.8% | 23.8% | 24.9% | **23.3%** |
+| String | 1.7% | 1.5% | 2.1% | 2.0% | **1.8%** |
+| Modal | 13.1% | 13.3% | 10.6% | 10.7% | **12.2%** |
+| Kick | 6.7% | 7.4% | 8.2% | 9.1% | **7.7%** |
+| Snare | 6.9% | 9.1% | 8.9% | 12.5% | **8.8%** |
+| Hi-hat | 6.0% | 11.9% | 7.5% | 14.2% | **8.6%** |
+
+[Download all 96 cases](benchmarks.csv) in cycles and nanoseconds per
+sample, with the longest timed interval for each case in microseconds.
+
+### What the figures cover
+
+The timings cover one voice in 256-frame requests, including note events,
+synthesis, the low-pass gate, limiting, output mixing and sample conversion.
+They exclude track mixing and effects.
+
+- **Held** uses MIDI note 48 with Harmonics, Timbre and Morph halfway up.
+- **Swept** varies all three controls while pitch moves between MIDI notes 36 and 84.
+
+Each case uses the median of three runs. Each run starts with 3,072
+warm-up samples followed by 24,576 timed samples. The tables weight each
+case equally and calculate savings from the unrounded means.
+
+A 24 MHz timer measures four 64-frame intervals per request. The first
+interval includes rendering all 256 frames. Each interval also includes
+converting 64 samples to floating point. The CSV’s `max_tile_us` columns
+give the longest interval across all three runs.
+
+The earlier [comparison with original Plaits 1.2](https://github.com/aarongrando/jamesos-plaits/blob/e1a05337217a17c0892793acca19df44e094c4e7/README.md#performance-on-the-unit)
+and its [CSV](https://github.com/aarongrando/jamesos-plaits/blob/e1a05337217a17c0892793acca19df44e094c4e7/benchmarks.csv)
+cover the synthesis engines alone. Those times exclude the voice’s output
+stage and cannot be compared directly with the figures above.
 
 ## Sound
 
