@@ -86,12 +86,14 @@ the drum and modal engines through their C++ headers.
    `plaits_port/plaits_port.h` beside the package directory or define
    `PLAITS_PORT_HEADER` as a quoted include path.
 4. Apply the [build manifest](build/manifest.json) for source order,
-   per-file optimisation levels, RAM sections and size limits. For
-   pi32v2-llvm on R3, define `FM1_TOOLCHAIN_PI32V2_LLVM=1` and use the
-   [DSP settings](build/pi32v2.json). Pass each listed source option
-   separately after `-mllvm`. Use the manifest’s `-Os` overrides in place
-   of the DSP default `-O3`. Keep the additive engine's unroll threshold
-   at 150 on FM-1 and 100 on SMK-37 Pro.
+   per-file optimisation levels, RAM sections and size limits. For R3,
+   define `FM1_TOOLCHAIN_PI32V2_LLVM=1` and use the [pi32v2-llvm 23.1.8-4
+   settings](build/pi32v2.json). For pi32v2-llvm 23.1.6 with the register
+   pair fixes, use the [legacy settings](build/pi32v2-23.1.6.json).
+   That compiler lacks `-pi32v2-enable-pair-sched`. Pass each listed
+   source option separately after `-mllvm`. Apply the manifest’s `-Os`
+   overrides in place of the DSP default `-O3`. Keep the additive engine's
+   unroll threshold at 150 on FM-1 and 100 on SMK-37 Pro.
 5. For the R3 instruction schedule used by JamesOS, compile each DSP
    source with `-save-temps=obj -mllvm -verify-machineinstrs`. Keep its
    assembly file beside the object, using the source stem for the assembly
@@ -105,6 +107,11 @@ the drum and modal engines through their C++ headers.
    with a `uint32_t crc` before starting audio. A zero return indicates
    failure. Use [the C interface](plaits_c_api.h) to initialise each voice,
    start a note and render audio.
+
+To compare the default DSP settings with a JamesOS checkout, run
+`JAMESOS_ROOT=/path/to/JamesOS python3 tools/test_pi32v2.py`. When Plaits
+is mounted at `firmware/plaits`, the comparison finds JamesOS automatically.
+It reads the firmware's build script and needs no cross-compiler.
 
 On FM-1 and SMK-37 Pro, `FM1_SIX_OP_PACK_BANKS=1` stores the 96 six-operator factory
 patches in three indexed banks and expands each patch when first selected.

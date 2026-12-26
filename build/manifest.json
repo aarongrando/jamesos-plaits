@@ -17,7 +17,7 @@
     }
   },
   "poly_size_os": {
-    "about": "FM-1 with polyphony only: units compiled at -Os so the image fits the app slot. Each entry is a timing change for the models that use it and must be measured on a unit.",
+    "about": "FM-1 and SMK-37 Pro with polyphony compile these units at -Os so the image fits the app slot. Each entry is a timing change for the models that use it and must be measured on a unit.",
     "sources": {
       "upstream/plaits/dsp/chords/chord_bank.cc": "chord table setup and inversion: per chord-engine block"
     }
