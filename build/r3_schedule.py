@@ -10,6 +10,7 @@ requires Python assertions, verified first-pass assembly and llvm-objdump.
 """
 import re
 import sys
+from bisect import bisect_right
 from pathlib import Path
 from functools import lru_cache
 from collections import deque, Counter, defaultdict
@@ -508,12 +509,27 @@ def reorder(src, frame=0):
     return (''.join(result), changes)
 
 def tables(asm):
+    """Pair every table entry with the instruction its source label names."""
+    if '.Ljts' not in asm:
+        return deque()
+    instructions = [line for line, _, _ in positions(asm)]
+    labels = {}
+    for i, line in enumerate(asm.splitlines()):
+        text = line.partition(';')[0].strip()
+        if text.endswith(':'):
+            labels[text[:-1]] = bisect_right(instructions, i)
     pending = []
-    for (kind, text) in re.findall('(?ms)^\\s*(tbb|tbh) \\[r\\d+\\]\\n\\.Ljts\\d+:\\n(.*?)^\\s*\\.p2align', asm):
-        directive = '.byte' if kind == 'tbb' else '.short'
-        lines = text.strip().splitlines()
-        assert lines and all((s.strip().startswith(directive) and '.Ljts' in s for s in lines))
-        pending.append((kind, len(lines)))
+    pattern = r'(?ms)^\s*(tbb|tbh) \[r\d+\]\n(\.Ljts\d+):\n(.*?)^\s*\.p2align'
+    for kind, base, text in re.findall(pattern, asm):
+        directive = 'byte' if kind == 'tbb' else 'short'
+        targets = []
+        for line in text.strip().splitlines():
+            entry = re.fullmatch(rf'\.{directive}\s+\(([\w.$]+)-{re.escape(base)}\)/2',
+                                 line.partition(';')[0].strip())
+            assert entry and entry[1] in labels, (base, line)
+            targets.append(labels[entry[1]])
+        assert targets, base
+        pending.append((kind, tuple(targets)))
     return deque(pending)
 
 def filter_tables(records, asm):
@@ -529,21 +545,27 @@ def filter_tables(records, asm):
         rows.append(src[:5])
         if not op.startswith(('tbb ', 'tbh ')):
             continue
-        (kind, count) = queue.popleft()
+        (kind, expected) = queue.popleft()
         assert op.startswith(kind + ' ')
         base = pc + w
         width = 1 if kind == 'tbb' else 2
-        size = width * count
+        size = width * len(expected)
         raw = b''
         while len(raw) < size:
             (sec, addr, _, _, rel, part) = next(all_rows)
             assert sec == section and addr == base + len(raw) and (rel is None)
             raw += part
         assert len(raw) == size + size % 2, (len(raw), size)
-        jump_tables[len(rows) - 1] = [(section, base + 2 * int.from_bytes(raw[i:i + width], 'little')) for i in range(0, size, width)]
+        targets = [(section, base + 2 * int.from_bytes(raw[i:i + width], 'little'))
+                   for i in range(0, size, width)]
+        jump_tables[len(rows) - 1] = (targets, expected)
     assert not queue
-    for (seq, targets) in jump_tables.items():
-        rows[seq][-1] = tuple((addresses[target] for target in targets))
+    for seq, (targets, expected) in jump_tables.items():
+        # An overflowing byte offset can wrap to another valid instruction
+        # in both objects. Comparing the two disassemblies alone misses it.
+        actual = tuple(addresses.get(target) for target in targets)
+        assert actual == expected, ('jump table destinations', seq, expected, actual)
+        rows[seq][-1] = actual
     return (rows, addresses)
 
 def decode(tc, obj, source):
@@ -885,6 +907,8 @@ def _schedule(tc, obj, stem):
     original = src.read_text()
     (revised, count) = rewrite(original)
     if not count:
+        if '.Ljts' in original:
+            decode(tc, obj, original)
         return
     temp = folder / (stem + '.paired.s')
     plain = folder / (stem + '.before.o.bin')

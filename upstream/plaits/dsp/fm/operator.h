@@ -342,15 +342,21 @@ __attribute__((always_inline)) inline void RenderOperatorBlock(
         older = newer;
         newer = tmp;
       }
-      if (partial == 1) goto last_1;
-      if (partial == 2) goto last_2;
-      if (partial == 3) goto last_3;
-      if (wide) {
-        if (partial == 4) goto last_4;
-        if (partial == 5) goto last_5;
-        if (partial == 6) goto last_6;
-        if (partial == 7) goto last_7;
+      // A byte table cannot reach the last samples of a two-operator
+      // group on older R3 compilers. Branch by bits for the short prefix.
+      if (wide && (partial & 4)) {
+        if (partial & 2) {
+          if (partial & 1) goto last_7;
+          goto last_6;
+        }
+        if (partial & 1) goto last_5;
+        goto last_4;
       }
+      if (partial & 2) {
+        if (partial & 1) goto last_3;
+        goto last_2;
+      }
+      goto last_1;
     }
     do {
       if (wide) {

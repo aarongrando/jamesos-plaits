@@ -7,6 +7,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'build'))
 import r3_schedule as s
 
 
+class JumpTableTests(unittest.TestCase):
+    def table(self, kind, raw, distance):
+        directive = '.byte' if kind == 'tbb' else '.short'
+        # Both a valid short target and a target 256 halfwords farther on
+        # have the same low byte. The overflow still lands on an instruction.
+        asm = (f'\t{kind} [r0]\n.Ljts0:\n'
+               f'\t{directive}\t(.LBB0_1-.Ljts0)/2\n\t.p2align\t1, 0x0\n'
+               + '\tr0 = r1\n' * distance + '.LBB0_1: ; target\n\trts\n')
+        rows = [[1, 0, 2, kind + ' [r0]', None, b'\0\0'],
+                [1, 2, 2, '<unknown>', None, raw]]
+        rows.extend([1, 4 + 2 * i, 2, 'r0 = r1', None, b'\0\0']
+                    for i in range(distance))
+        rows.append([1, 4 + 2 * distance, 2, 'rts', None, b'\0\0'])
+        return s.filter_tables(rows, asm)[0][0][-1]
+
+    def test_byte_and_halfword_targets(self):
+        self.assertEqual(self.table('tbb', b'\x01\x00', 0), (1,))
+        self.assertEqual(self.table('tbb', b'\xff\x00', 254), (255,))
+        self.assertEqual(self.table('tbh', b'\x01\x01', 256), (257,))
+
+    def test_wrapped_target_is_not_a_valid_short_jump(self):
+        with self.assertRaisesRegex(AssertionError, 'jump table destinations'):
+            self.table('tbb', b'\x01\x00', 256)
+
+
 class PacketTests(unittest.TestCase):
     def test_schedule_profiles_do_not_share_cached_classifications(self):
         op = 'r3 = sat16(r1) (s)'
