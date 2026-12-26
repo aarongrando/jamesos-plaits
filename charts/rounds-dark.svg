@@ -1,33 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="640" height="302" viewBox="0 0 640 302" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"><title>What each round removed from the original’s time</title><desc>Nov 30, GPT-6.2 Astra + GPT-6.1 Terra, then Fable 5.2 + Opus and Sonnet 5.5: 20.0%; Dec 12–13, GPT-6.3 Astra: 26.9%; Dec 22, Opus 5.6: 14.2%; Dec 26, GPT-6.3 Astra + Opus 5.6: 4.5%; combined 65.5%, from 924 to 319 cycles per sample.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="402" viewBox="0 0 640 402" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"><title>What each round removed from the original’s time</title><desc>Nov 18, GPT-6.2 Astra + GPT-6.1 Terra: 8.8%; Nov 22, Opus 5.5 + Sonnet 5.5: 5.0%; Nov 25, Fable 5.2 + Opus 5.5: 6.1%; Dec 12–13, GPT-6.3 Astra: 26.9%; Dec 22, Opus 5.6: 14.2%; Dec 26, GPT-6.3 Astra + Opus 5.6: 4.5%; combined 65.5%, from 924 to 319 cycles per sample. The steps within November are calculated.</desc>
 <text x="0.0" y="16.0" font-size="16" text-anchor="start" fill="#f0f6fc" font-weight="600">What each round removed from the original’s time</text>
 <text x="640.0" y="44.0" font-size="13" text-anchor="end" fill="#9198a1">Cycles per sample</text>
 <path d="M0.0 54.0L640.0 54.0" stroke="#2a313a" stroke-width="1"/>
-<text x="0.0" y="72.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Nov 30</text>
-<text x="0.0" y="89.0" font-size="13" text-anchor="start" fill="#9198a1">GPT-6.2 Astra + GPT-6.1 Terra,</text>
-<text x="0.0" y="105.0" font-size="13" text-anchor="start" fill="#9198a1">then Fable 5.2 + Opus and Sonnet 5.5</text>
-<path d="M236.0 77.0h61.8q4.0 0 4.0 4v8q0 4 -4.0 4h-61.8z" fill="#338ced"/>
-<text x="516.0" y="90.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">20.0%</text>
-<text x="640.0" y="90.0" font-size="14" text-anchor="end" fill="#9198a1">924 → 740</text>
-<path d="M0.0 116.0L640.0 116.0" stroke="#2a313a" stroke-width="1"/>
-<text x="0.0" y="135.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Dec 12–13</text>
-<text x="0.0" y="153.0" font-size="13" text-anchor="start" fill="#9198a1">GPT-6.3 Astra</text>
-<path d="M301.8 131.0h84.6q4.0 0 4.0 4v8q0 4 -4.0 4h-84.6z" fill="#338ced"/>
-<text x="516.0" y="144.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">26.9%</text>
-<text x="640.0" y="144.0" font-size="14" text-anchor="end" fill="#9198a1">740 → 492</text>
-<path d="M0.0 162.0L640.0 162.0" stroke="#2a313a" stroke-width="1"/>
-<text x="0.0" y="181.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Dec 22</text>
-<text x="0.0" y="199.0" font-size="13" text-anchor="start" fill="#9198a1">Opus 5.6</text>
-<path d="M390.4 177.0h42.8q4.0 0 4.0 4v8q0 4 -4.0 4h-42.8z" fill="#338ced"/>
-<text x="516.0" y="190.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">14.2%</text>
-<text x="640.0" y="190.0" font-size="14" text-anchor="end" fill="#9198a1">492 → 360</text>
-<path d="M0.0 208.0L640.0 208.0" stroke="#2a313a" stroke-width="1"/>
-<text x="0.0" y="227.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Dec 26</text>
-<text x="0.0" y="245.0" font-size="13" text-anchor="start" fill="#9198a1">GPT-6.3 Astra + Opus 5.6</text>
-<path d="M437.2 223.0h10.8q4.0 0 4.0 4v8q0 4 -4.0 4h-10.8z" fill="#338ced"/>
-<text x="516.0" y="236.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">4.5%</text>
-<text x="640.0" y="236.0" font-size="14" text-anchor="end" fill="#9198a1">360 → 319</text>
-<path d="M0.0 254.0L640.0 254.0" stroke="#656c76" stroke-width="1"/>
-<text x="0.0" y="282.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Combined</text>
-<path d="M236.0 269.0h212.0q4.0 0 4.0 4v8q0 4 -4.0 4h-212.0z" fill="#338ced"/>
-<text x="516.0" y="282.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">65.5%</text>
-<text x="640.0" y="282.0" font-size="14" text-anchor="end" fill="#f0f6fc">924 → 319</text></svg>
+<text x="0.0" y="73.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Nov 18</text>
+<text x="0.0" y="91.0" font-size="13" text-anchor="start" fill="#9198a1">GPT-6.2 Astra + GPT-6.1 Terra</text>
+<path d="M236.0 69.0h25.0q4.0 0 4.0 4v8q0 4 -4.0 4h-25.0z" fill="#338ced"/>
+<text x="516.0" y="82.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">8.8%</text>
+<text x="640.0" y="82.0" font-size="14" text-anchor="end" fill="#9198a1">924 → 843</text>
+<path d="M0.0 100.0L640.0 100.0" stroke="#2a313a" stroke-width="1"/>
+<text x="0.0" y="119.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Nov 22</text>
+<text x="0.0" y="137.0" font-size="13" text-anchor="start" fill="#9198a1">Opus 5.5 + Sonnet 5.5</text>
+<path d="M265.0 115.0h12.6q4.0 0 4.0 4v8q0 4 -4.0 4h-12.6z" fill="#338ced"/>
+<text x="516.0" y="128.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">5.0%</text>
+<text x="640.0" y="128.0" font-size="14" text-anchor="end" fill="#9198a1">843 → 796</text>
+<path d="M0.0 146.0L640.0 146.0" stroke="#2a313a" stroke-width="1"/>
+<text x="0.0" y="165.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Nov 25</text>
+<text x="0.0" y="183.0" font-size="13" text-anchor="start" fill="#9198a1">Fable 5.2 + Opus 5.5</text>
+<path d="M281.7 161.0h16.2q4.0 0 4.0 4v8q0 4 -4.0 4h-16.2z" fill="#338ced"/>
+<text x="516.0" y="174.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">6.1%</text>
+<text x="640.0" y="174.0" font-size="14" text-anchor="end" fill="#9198a1">796 → 740</text>
+<path d="M0.0 192.0L640.0 192.0" stroke="#2a313a" stroke-width="1"/>
+<text x="0.0" y="211.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Dec 12–13</text>
+<text x="0.0" y="229.0" font-size="13" text-anchor="start" fill="#9198a1">GPT-6.3 Astra</text>
+<path d="M301.8 207.0h84.6q4.0 0 4.0 4v8q0 4 -4.0 4h-84.6z" fill="#338ced"/>
+<text x="516.0" y="220.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">26.9%</text>
+<text x="640.0" y="220.0" font-size="14" text-anchor="end" fill="#9198a1">740 → 492</text>
+<path d="M0.0 238.0L640.0 238.0" stroke="#2a313a" stroke-width="1"/>
+<text x="0.0" y="257.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Dec 22</text>
+<text x="0.0" y="275.0" font-size="13" text-anchor="start" fill="#9198a1">Opus 5.6</text>
+<path d="M390.4 253.0h42.8q4.0 0 4.0 4v8q0 4 -4.0 4h-42.8z" fill="#338ced"/>
+<text x="516.0" y="266.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">14.2%</text>
+<text x="640.0" y="266.0" font-size="14" text-anchor="end" fill="#9198a1">492 → 360</text>
+<path d="M0.0 284.0L640.0 284.0" stroke="#2a313a" stroke-width="1"/>
+<text x="0.0" y="303.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Dec 26</text>
+<text x="0.0" y="321.0" font-size="13" text-anchor="start" fill="#9198a1">GPT-6.3 Astra + Opus 5.6</text>
+<path d="M437.2 299.0h10.8q4.0 0 4.0 4v8q0 4 -4.0 4h-10.8z" fill="#338ced"/>
+<text x="516.0" y="312.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">4.5%</text>
+<text x="640.0" y="312.0" font-size="14" text-anchor="end" fill="#9198a1">360 → 319</text>
+<path d="M0.0 330.0L640.0 330.0" stroke="#656c76" stroke-width="1"/>
+<text x="0.0" y="358.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Combined</text>
+<path d="M236.0 345.0h212.0q4.0 0 4.0 4v8q0 4 -4.0 4h-212.0z" fill="#338ced"/>
+<text x="516.0" y="358.0" font-size="15" text-anchor="end" fill="#f0f6fc" font-weight="600">65.5%</text>
+<text x="640.0" y="358.0" font-size="14" text-anchor="end" fill="#f0f6fc">924 → 319</text>
+<text x="0.0" y="392.0" font-size="13" text-anchor="start" fill="#9198a1">The steps within November are calculated. The rest is measured.</text></svg>
