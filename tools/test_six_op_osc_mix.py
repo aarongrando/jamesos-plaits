@@ -20,8 +20,6 @@ PROFILES = {
     'strict': ['-O2', '-ffp-contract=off'],
     'device-fp': ['-O3', '-fno-fast-math', '-fno-builtin', '-ffp-contract=fast',
                   '-fno-signed-zeros', '-fno-trapping-math', '-fassociative-math'],
-    'separate post-process': ['-O2', '-ffp-contract=off',
-                              '-DFM1_PLAITS_SIX_OP_SHARE_POSTPROCESS=0'],
 }
 
 

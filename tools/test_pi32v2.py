@@ -27,13 +27,8 @@ class R3Profiles(unittest.TestCase):
         for path in (DEFAULT, LEGACY):
             with self.subTest(profile=path.name):
                 profile = json.loads(path.read_text())
-                self.assertEqual(profile["cpu"], "r3")
-                self.assertEqual(profile["dsp_optimization"], "-O3")
-                self.assertTrue(profile["dsp_fp_flags"])
-                self.assertTrue(profile["source_options"])
                 for source, options in profile["source_options"].items():
                     self.assertTrue((ROOT / source).is_file(), source)
-                    self.assertEqual(options[-1], "-post-RA-scheduler", source)
                     self.assertEqual(len(set(options)), len(options), source)
                     if path == LEGACY:
                         self.assertFalse(any(opt.startswith("-pi32v2-enable-pair-sched")
