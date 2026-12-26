@@ -665,7 +665,8 @@ def choose(fn):
                 count[regs] += weight * 2
             else:
                 hard.update(regs)
-        if re.search('\\.[bh][0-9]', op):
+        # Subword extracts only encode r0-r7 for source and destination.
+        if re.search(r'\.(?:[bh][0-9]|l)\b', op):
             hard.update((v for v in regs if v < 8))
         if regs and '[r' in op and (kind(regno.sub('r0', op)) == 'b'):
             count[regs] += weight

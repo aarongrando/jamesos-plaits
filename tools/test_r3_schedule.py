@@ -213,6 +213,25 @@ rts
         self.assertFalse(s.choose(body.replace("{r9-r4} = [sp++]", "{r7-r4} = [sp++]")))
         self.assertFalse(s.choose(body.replace("test:", "test:\nr1 = r8")))
 
+    def test_halfword_extract_stays_in_low_bank(self):
+        # The R3 assembler encodes both operands of a .l extract in 3 bits.
+        # The loads would otherwise promote r8 and evict one of r4-r7.
+        for sign in ('s', 'u'):
+            for operands in ('r4 = r5.l', 'r5 = r4.l'):
+                body = f"""test:
+[--sp] = {{r8-r4}}
+{operands} ({sign})
+r6 = r7.b0 (u)
+r8 = [r0+4]
+[r0+8] = r8
+{{r8-r4}} = [sp++]
+rts
+.size test, .-test
+"""
+                self.assertFalse(s.choose(body), body)
+                free = body.replace(f"{operands} ({sign})", "r4 = r5")
+                self.assertIn(8, s.choose(free))
+
     def test_canonical_forms(self):
         self.assertEqual(s.canon('r2 = r2 & 0xFF00'), s.canon('r2 = r2 & 65280'))
         self.assertEqual(s.canon('r9 = r1 + r9'), s.canon('r9 = r9 + r1'))
