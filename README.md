@@ -8,16 +8,67 @@ integer controls, resampling and 16-bit audio.
 
 ## Performance on the unit
 
-On the M-VAVE FM-1, JamesOS Plaits uses **51.4% less render time** on
-average than the original **Mutable Instruments Plaits 1.2** engines.
-With both outputs in use, JamesOS saves **38.4%** while the controls move
-and **55.4%** while they stay fixed.
+On the M-VAVE FM-1, a complete JamesOS Plaits voice uses **65.5% less
+render time** on average than the complete **Mutable Instruments Plaits 1.2**
+voice. The 24 engines on their own use **51.4% less**.
 
-### Render time across all 24 engines
+### Complete voices
 
-Both versions run on the FM-1 at **396 MHz** and **44.1 kHz**. The table
-shows the mean time for one engine in **microseconds per sample**.
-Lower is better.
+A complete voice is the engine with its envelopes, low-pass gate, limiter,
+output mixing and 16-bit conversion. Both versions run on the FM-1 at
+**396 MHz** and **44.1 kHz**. The table shows the mean time for one voice in
+**microseconds per sample**. Lower is better.
+
+| Controls | Outputs used | Original Plaits 1.2 | JamesOS Plaits | Time saved |
+| --- | --- | ---: | ---: | ---: |
+| Swept | OUT + AUX | 2.363 | 1.009 | **57.3%** |
+| Swept | OUT only | 2.331 | 0.801 | **65.6%** |
+| Held | OUT + AUX | 2.336 | 0.802 | **65.7%** |
+| Held | OUT only | 2.304 | 0.611 | **73.5%** |
+| **All settings** | | **2.333** | **0.806** | **65.5%** |
+
+Original Plaits computes both signals every time. When OSC MIX uses only
+OUT, JamesOS can skip work specific to AUX.
+
+### Per engine
+
+The table shows the time a complete voice saves over Mutable Instruments
+Plaits 1.2. JamesOS took less time in all 96 cases.
+
+| Engine | Swept · OUT + AUX | Swept · OUT only | Held · OUT + AUX | Held · OUT only |
+| --- | ---: | ---: | ---: | ---: |
+| Analog VCF | 66.7% | 72.7% | 71.6% | 78.4% |
+| Phase Distortion | 71.0% | 83.1% | 76.4% | 84.9% |
+| FM Bank 1 | 49.5% | 49.3% | 49.0% | 48.8% |
+| FM Bank 2 | 50.2% | 49.9% | 50.9% | 50.8% |
+| FM Bank 3 | 47.4% | 47.2% | 50.5% | 50.2% |
+| Wave Terrain | 55.4% | 61.4% | 60.1% | 66.6% |
+| String Machine | 56.5% | 61.9% | 77.1% | 82.7% |
+| Chip Chord | 54.1% | 70.9% | 55.1% | 71.7% |
+| Dual Wave | 74.4% | 87.9% | 84.3% | 91.4% |
+| Wavefolder | 55.7% | 73.3% | 58.9% | 75.7% |
+| 2-op FM | 53.8% | 68.6% | 58.5% | 71.4% |
+| Formant | 53.6% | 76.3% | 61.0% | 78.4% |
+| Harmonic | 63.6% | 69.5% | 75.4% | 79.9% |
+| Wavetable | 41.1% | 44.5% | 84.1% | 88.2% |
+| Chords | 43.8% | 45.8% | 77.4% | 79.7% |
+| Speech | 65.7% | 68.2% | 55.3% | 57.9% |
+| Grain Cloud | 53.4% | 61.6% | 62.4% | 73.9% |
+| Filter Noise | 82.5% | 85.9% | 84.1% | 87.4% |
+| Particles | 65.9% | 67.8% | 66.8% | 68.7% |
+| String | 57.1% | 57.8% | 65.6% | 66.4% |
+| Modal | 45.3% | 45.8% | 63.0% | 63.7% |
+| Kick | 42.5% | 73.2% | 42.5% | 72.9% |
+| Snare | 61.4% | 80.8% | 64.7% | 83.7% |
+| Hi-hat | 54.1% | 81.4% | 56.1% | 82.0% |
+
+[Download both sets of voice timings](voice-benchmarks.csv).
+
+### Engines on their own
+
+These times leave out everything after the engine. JamesOS took less time in
+**95 of 96 cases**. With swept controls and both outputs, the Wavefolder
+engine took **12.4% longer**.
 
 | Controls | Outputs used | Original Plaits 1.2 | JamesOS Plaits | Time saved |
 | --- | --- | ---: | ---: | ---: |
@@ -26,42 +77,6 @@ Lower is better.
 | Held | OUT + AUX | 1.889 | 0.843 | **55.4%** |
 | Held | OUT only | 1.890 | 0.682 | **63.9%** |
 | **All settings** | | **1.908** | **0.927** | **51.4%** |
-
-Original Plaits computes both signals every time. When OSC MIX uses only
-OUT, JamesOS can skip work specific to AUX.
-
-### Per engine
-
-The table shows render time saved over Mutable Instruments Plaits 1.2.
-JamesOS took less time in **95 of 96 cases**. With swept controls and
-both outputs, Wavefolder took **12.4% longer**.
-
-| Engine | Swept · OUT + AUX | Swept · OUT only | Held · OUT + AUX | Held · OUT only |
-| --- | ---: | ---: | ---: | ---: |
-| Analog VCF | 28.8% | 28.8% | 52.5% | 57.4% |
-| Phase Distortion | 47.0% | 66.5% | 67.7% | 78.4% |
-| FM Bank 1 | 42.2% | 42.2% | 42.0% | 42.0% |
-| FM Bank 2 | 42.9% | 42.9% | 44.1% | 44.1% |
-| FM Bank 3 | 40.1% | 40.0% | 43.4% | 43.4% |
-| Wave Terrain | 23.9% | 28.1% | 50.0% | 55.2% |
-| String Machine | 38.4% | 42.8% | 73.4% | 73.3% |
-| Chip Chord | 40.6% | 62.1% | 44.2% | 65.8% |
-| Dual Wave | 32.5% | 64.8% | 58.3% | 77.0% |
-| Wavefolder | -12.4% | 20.1% | 28.6% | 53.9% |
-| 2-op FM | 24.1% | 41.5% | 48.0% | 61.5% |
-| Formant | 35.7% | 65.4% | 53.8% | 76.0% |
-| Harmonic | 51.4% | 56.5% | 58.6% | 63.6% |
-| Wavetable | 28.4% | 29.7% | 78.7% | 80.0% |
-| Chords | 24.9% | 24.9% | 65.8% | 65.8% |
-| Speech | 46.0% | 45.9% | 16.6% | 16.7% |
-| Grain Cloud | 24.4% | 32.4% | 59.0% | 71.2% |
-| Filter Noise | 69.1% | 69.1% | 84.9% | 84.9% |
-| Particles | 55.2% | 55.2% | 55.7% | 55.7% |
-| String | 43.1% | 43.0% | 58.1% | 58.1% |
-| Modal | 41.6% | 41.7% | 60.9% | 60.8% |
-| Kick | 23.4% | 62.9% | 23.5% | 62.6% |
-| Snare | 40.1% | 65.3% | 53.6% | 76.1% |
-| Hi-hat | 38.6% | 71.7% | 42.3% | 73.9% |
 
 [Download both sets of engine timings in nanoseconds per sample](benchmarks.csv).
 
@@ -73,22 +88,19 @@ varies all three controls while the pitch moves between MIDI notes 36 and 84.
 Each engine and setting has equal weight. Savings compare the mean times
 before rounding.
 
-The figures cover synthesis in 12-frame intervals. The original engines
-are configured for 44.1 kHz and compiled with `-O2` and floating-point
-contraction disabled. JamesOS uses its [FM-1 compiler settings](build/pi32v2.json).
-The comparison includes both engine and compiler optimisations.
+Complete voices are timed over requests of 256 frames, with the same mix of
+OUT and AUX to one channel. The original renders in its own 12-frame blocks.
+JamesOS can render longer runs between control updates. Engines on their own
+are timed in 12-frame intervals.
 
-### Complete JamesOS voices
+The original is configured for 44.1 kHz and compiled with `-O2` and
+floating-point contraction disabled. JamesOS uses its [FM-1 compiler
+settings](build/pi32v2.json). The comparison includes both code and compiler
+optimisations.
 
-A [complete JamesOS voice](voice-benchmarks.csv) averages **319.1 cycles
-per sample** in 256-frame requests. This includes the low-pass gate,
-limiting, output mixing and sample conversion. The voice can process
-longer runs between control updates. Its timings are separate from the
-engine comparison above.
-
-Each request spans four 64-frame intervals. The first includes rendering
-all 256 frames. The `max_tile_us` column gives the longest interval in
-microseconds.
+In the voice timings, `jamesos_max_tile_us` is the longest of the four
+64-frame intervals in a request, in microseconds. The first interval includes
+rendering all 256 frames.
 
 ## Sound
 
