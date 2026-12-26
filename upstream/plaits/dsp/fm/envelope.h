@@ -81,7 +81,7 @@ class Envelope {
       level_[i] = 1.0f / float(1 << i);
     }
     level_[num_stages - 1] = 0.0f;
-    steady_ = false;
+    steady_gate_ = kMoving;
     linear_release_ = false;
   }
 
@@ -89,7 +89,7 @@ class Envelope {
   void Set(const float increment[num_stages], const float level[num_stages]) {
     std::copy(&increment[0], &increment[num_stages], &increment_[0]);
     std::copy(&level[0], &level[num_stages], &level_[0]);
-    steady_ = false;
+    steady_gate_ = kMoving;
     linear_release_ = false;
   }
   
@@ -149,7 +149,7 @@ class Envelope {
     // pinned at 1.0 and value() is constant, so skip the stage logic. The phase
     // update is evaluated exactly as below; anything else takes the full path
     // with untouched state.
-    if (steady_ && gate == steady_gate_) {
+    if (gate == steady_gate_) {
       // SixOpEngine advances DX envelopes with nonnegative increments
       // and bounded controls. Once pinned, phase cannot fall below 1.
       if (forward) return cached_value_;
@@ -185,9 +185,9 @@ class Envelope {
     }
     
     const float result = value();
-    steady_ = stage_ >= num_stages - 2 && phase_ == 1.0f && \
+    const bool steady = stage_ >= num_stages - 2 && phase_ == 1.0f && \
         start_ == PREVIOUS_LEVEL;
-    steady_gate_ = gate;
+    steady_gate_ = steady ? gate : kMoving;
     // An explicit start excludes a steady segment. Pitch releases are
     // always linear. Operator releases are linear only when falling or
     // flat. Reuse the cache for their slope until the stage or patch changes.
@@ -219,9 +219,9 @@ class Envelope {
   uint8_t stage_;
   
  protected:
-  bool steady_;
-  bool steady_gate_;
-  bool linear_release_;  // Uses the last padding byte before phase_.
+  static constexpr uint8_t kMoving = 2;  // Neither gate state is cached.
+  uint8_t steady_gate_;
+  bool linear_release_;
   
  private:
   float phase_;
@@ -275,7 +275,7 @@ class OperatorEnvelope : public Envelope<4, true> {
       }
       increment_[i] = increment * scale;
     }
-    steady_ = false;
+    steady_gate_ = kMoving;
     linear_release_ = false;
   }
 };
@@ -301,7 +301,7 @@ class PitchEnvelope : public Envelope<4, false> {
       }
       increment_[i] = increment * scale;
     }
-    steady_ = false;
+    steady_gate_ = kMoving;
     linear_release_ = false;
   }
 };

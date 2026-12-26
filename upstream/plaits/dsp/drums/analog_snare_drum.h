@@ -183,17 +183,21 @@ class AnalogSnareDrum {
       }
       muted_frames_ = 0;
     }
-    for (int i = 0; i < kNumModes; ++i) {
-      if (sustain || filters_changed) {
+    if (sustain || filters_changed) {
+      // Share the coefficient calculation across modes on a cache miss.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang loop unroll(disable)
+#endif
+      for (int i = 0; i < kNumModes; ++i) {
         f[i] = FiniteMin(f0 * kModeFrequencies[i], 0.499f);
-      }
-      if (filters_changed) {
-        resonator_[i].set_f_q_uncached<stmlib::FREQUENCY_FAST>(
-            f[i],
-            1.0f + f[i] * (i == 0 ? q : q * 0.25f));
+        if (filters_changed) {
+          resonator_[i].set_f_q_uncached<stmlib::FREQUENCY_FAST>(
+              f[i],
+              1.0f + f[i] * (i == 0 ? q : q * 0.25f));
+        }
       }
     }
-    
+
     if (tone < 0.666667f) {
       // 808-style (2 modes)
       tone *= 1.5f;
@@ -285,8 +289,10 @@ class AnalogSnareDrum {
     // pulse train. Accumulate in the original mode order before clipping.
     if (!sustain) {
       while (size) {
-        const size_t n = std::min(size, size_t(kMaxRunSize));
-        float excitation[kMaxRunSize];
+        // Bound the excitation scratch on the audio thread's stack.
+        constexpr size_t kExcitationSize = 4 * kBlockSize;
+        static_assert(kExcitationSize == 48, "snare excitation scratch");
+        float excitation[kExcitationSize];
         // With no pulse pending, equal pulse and low-pass states stay
         // equal once the pulse decay itself has reached a fixed point.
         // If the larger 0.026 drive rounds to zero, so does 0.006.
@@ -294,6 +300,9 @@ class AnalogSnareDrum {
         const bool settled = !pulse_remaining_samples_ && pulse_ == pulse_lp_ &&
             pulse_ * (1.0f - 1.0f / kPulseDecayTime) == pulse_ &&
             0.026f * pulse_ == 0.0f;
+        // A settled pulse needs no excitation scratch. Let the resonators
+        // ring for the entire remaining run without saving between chunks.
+        const size_t n = settled ? size : std::min(size, kExcitationSize);
         stmlib::Svf::BandPass fundamental(resonator_[0]);
         if (settled) {
           const auto ring = [&](size_t frames) __attribute__((always_inline)) {
@@ -304,7 +313,7 @@ class AnalogSnareDrum {
           };
           size_t left = n;
           float* const start = out;
-          for (; left >= 12; left -= 12, out += 12) ring(12);
+          for (; left >= 6; left -= 6, out += 6) ring(6);
           if (__builtin_expect(left != 0, 0)) ring(left);
           out = start;
         } else {

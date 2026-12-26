@@ -300,25 +300,46 @@ static inline float DifferenceGain(float f0) {
 
 __attribute__((noinline)) void WavetableEngine::RenderBlend(
     float f0, float* out, float* aux, size_t size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // R3 applies the pitch fade before the division. Preserve that
+  // rounding in both loops: AUX truncates the resulting main sample.
+  const float gain = 0.95f * kTableSizeF - f0;
+  const float denominator = f0 * 131072.0f;
+#else
   const float gain = DifferenceGain(f0);
+#endif
   const float cutoff = FiniteMin(f0, 1.0f);
   const Cell* const cells = cells_;
   Differentiator difference = diff_out_;
   float phase = phase_;
-  float* const end = out + size;
-  do {
-    phase += f0;
-    if (__builtin_expect(phase >= kTableSizeF, 0)) phase -= kTableSizeF;
-    const int p = static_cast<int>(phase);
-    const float f = phase - static_cast<float>(p);
-    const Cell* const cell = cells + p;
-    const float mix = difference.Process(
-        cutoff, ((cell->a * f - cell->b) * f + cell->c) * f + cell->d) * gain;
-    *out++ = mix;
-    if (aux) {
-      *aux++ = static_cast<float>(static_cast<int>(mix * 32.0f)) / 32.0f;
-    }
-  } while (out != end);
+  // Select the output count once for the entire held run.
+  const auto render = [&](bool with_aux) __attribute__((always_inline)) {
+    float* const end = out + size;
+    do {
+      phase += f0;
+      if (__builtin_expect(phase >= kTableSizeF, 0)) phase -= kTableSizeF;
+      const int p = static_cast<int>(phase);
+      const float f = phase - static_cast<float>(p);
+      const Cell* const cell = cells + p;
+      float mix = difference.Process(
+          cutoff, ((cell->a * f - cell->b) * f + cell->c) * f + cell->d) * gain;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      {
+#pragma clang fp reassociate(off)
+        mix /= denominator;
+      }
+#endif
+      *out++ = mix;
+      if (with_aux) {
+        *aux++ = static_cast<float>(static_cast<int>(mix * 32.0f)) / 32.0f;
+      }
+    } while (out != end);
+  };
+  if (aux) {
+    render(true);
+  } else {
+    render(false);
+  }
   phase_ = phase;
   diff_out_ = difference;
 }

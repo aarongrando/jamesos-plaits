@@ -123,8 +123,11 @@ __attribute__((always_inline)) inline float FiniteClamp(
 }
 
 const size_t kMaxBlockSize = 24;
-const size_t kMaxRunSize = 48;
 const size_t kBlockSize = 12;
+// A 256-frame request spans at most 22 chunks, including its tail.
+const size_t kMaxRunSize = 22 * kBlockSize;
+// String interpolates over four-chunk runs, including on retriggers.
+const size_t kStringRunSize = 4 * kBlockSize;
 
 }  // namespace plaits
 

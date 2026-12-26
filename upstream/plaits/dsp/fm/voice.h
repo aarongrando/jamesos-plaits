@@ -141,7 +141,10 @@ class Voice {
       // the fixed frequency, already normalized to the sample rate.
       const float ratio = FrequencyRatio(op);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      control_[i].ratio = op.mode == 0 ? ratio : -one_hz_ * ratio;
+      // Scale once per patch. The binary exponent shift commutes with
+      // multiplication by f0, including at the Nyquist clamp.
+      control_[i].ratio = kFrequencyScale *
+          (op.mode == 0 ? ratio : -one_hz_ * ratio);
 #else
       control_[i].ratio = op.mode == 0 ? ratio : -ratio;
 #endif
@@ -182,7 +185,8 @@ class Voice {
 
 #if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
   /* Only SixOp's own allocator supplies the disjoint scratch contract. */
-  inline void RenderSixOp(const Parameters& parameters, float* temp, size_t size) {
+  __attribute__((always_inline)) inline void RenderSixOp(
+      const Parameters& parameters, float* temp, size_t size) {
     float* buffers[4] = { temp, temp + size, temp + 2 * size, temp + 2 * size };
     RenderBlock<true, true>(parameters, buffers, size);
   }
@@ -211,7 +215,7 @@ class Voice {
   // A generic caller can have disjoint buffers and still need the full
   // envelope update for a negative rate.
   template<bool internal_six, bool forward = false>
-  inline void RenderBlock(
+  __attribute__((always_inline)) inline void RenderBlock(
       const Parameters& parameters,
       float* buffers[4],
       size_t size) {
@@ -228,10 +232,11 @@ class Voice {
     }
     
     const float envelope_rate = float(size);
-    const float ad_scale = Pow2Fast<1>(
-        (0.5f - parameters.envelope_control) * 8.0f);
-    const float r_scale = Pow2Fast<1>(
-        -__builtin_fabsf(parameters.envelope_control - 0.3f) * 8.0f);
+    // A true gate always advances an attack or decay stage. Releasing
+    // first selects the last stage, so only one rate is used per block.
+    const float envelope_scale = parameters.gate
+        ? Pow2Fast<1>((0.5f - parameters.envelope_control) * 8.0f)
+        : Pow2Fast<1>(-__builtin_fabsf(parameters.envelope_control - 0.3f) * 8.0f);
     const float gate_duration = 1.5f * sample_rate_;
     const float envelope_sample = gate_duration * parameters.envelope_control;
     
@@ -241,8 +246,8 @@ class Voice {
         : pitch_envelope_.Render<forward>(
               parameters.gate,
               envelope_rate,
-              ad_scale,
-              r_scale);
+              envelope_scale,
+              envelope_scale);
     const float pitch_mod = pitch_envelope + parameters.pitch_mod;
     const float f0 = a0_ * stmlib::SemitonesToRatioSafe(
         parameters.note - 9.0f + pitch_mod * 12.0f);
@@ -319,8 +324,8 @@ class Voice {
           : control_[i].envelope.template Render<forward>(
                 parameters.gate,
                 envelope_rate * rate_scaling,
-                ad_scale,
-                r_scale);
+                envelope_scale,
+                envelope_scale);
       const float key_offset = control_[i].key_offset;
       const uint32_t masked = brightness_bits & control_[i].brightness_mask;
       float brightness;

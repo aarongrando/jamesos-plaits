@@ -192,11 +192,19 @@ class LPCSpeechSynthController {
   
   void Init(LPCSpeechSynthWordBank* word_bank);
   
-  // Whether the next kMaxRunSize frames play the current frame, or scan to
-  // the same position in every block. A new frame starts with a block.
-  bool keeps_frame() const {
-    return remaining_frame_samples_ > kMaxRunSize - kBlockSize ||
-        (playback_frame_ == -1 && !remaining_frame_samples_);
+  // A new frame starts on a twelve-sample boundary. Once the trigger
+  // and controls have settled, render up to that boundary in one call.
+  // A stationary scan can use the whole run. Play the first block of
+  // a new frame separately so it sets up the new duration and pitch.
+  size_t LimitRun(size_t frames) const {
+    if (frames <= kBlockSize) return frames;
+    if (!remaining_frame_samples_) {
+      return playback_frame_ == -1 ? frames : kBlockSize;
+    }
+    if (remaining_frame_samples_ >= frames) return frames;
+    const size_t boundary =
+        (remaining_frame_samples_ + kBlockSize - 1) / kBlockSize * kBlockSize;
+    return boundary < frames ? boundary : frames;
   }
 
   void Render(

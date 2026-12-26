@@ -55,21 +55,19 @@ class StringMachineEngine : public Engine {
   
   Ensemble ensemble_;
   StringSynthOscillator divide_down_voice_[kChordNumNotes];
-  // Same arithmetic as stmlib::NaiveSvf (low-pass), with state exposed so the
-  // mixdown loop can keep it in registers.
+  // The mixdown loop uses a low-pass state variable filter with unit
+  // damping. Keep both states in registers until the end of the block.
   struct MixSvf {
     float f_;
-    float damp_;
     float lp_;
     float bp_;
     void Init() {
-      set_f_q(0.01f, 100.0f);
+      set_f(0.01f);
       lp_ = bp_ = 0.0f;
     }
-    inline void set_f_q(float f, float resonance) {
+    inline void set_f(float f) {
       f = f < 0.158f ? f : 0.158f;
       f_ = 2.0f * M_PI_F * f;
-      damp_ = stmlib::PositiveReciprocal(resonance);
     }
   };
   MixSvf svf_[2];

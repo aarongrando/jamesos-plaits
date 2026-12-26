@@ -276,7 +276,7 @@ class ZOscillator {
 #endif
   }
 
-  __attribute__((noinline)) static float Z(
+  __attribute__((always_inline)) static float Z(
       float c, float d, float f, float shape, float mode) {
     float ramp_down = 0.5f * (1.0f + SamplePhase<false>(0.5f * d + 0.25f));
     

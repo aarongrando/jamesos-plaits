@@ -96,15 +96,14 @@ static __attribute__((noinline)) float MixDualWave(
     VariableShapeOscillator* oscillator, float master_frequency,
     float frequency, float pw, float waveshape, RunMode mode, float gain,
     float step, float* temp, float* out, size_t size) {
-  if (RoundedSum(gain, step) == gain &&
-      VariableShapeOscillator::TryHeld<true>(
-          oscillator, master_frequency, frequency, pw, waveshape, mode, gain,
-          out, size)) {
-    return gain;
-  }
-  if (!VariableShapeOscillator::TryHeld<true>(
-          oscillator, master_frequency, frequency, pw, waveshape, RUN_WRITE,
-          1.0f, temp, size)) {
+  // Whether the oscillator can run held is independent of its destination.
+  const bool fixed = RoundedSum(gain, step) == gain;
+  if (VariableShapeOscillator::TryHeld<true>(
+          oscillator, master_frequency, frequency, pw, waveshape,
+          fixed ? mode : RUN_WRITE, fixed ? gain : 1.0f,
+          fixed ? out : temp, size)) {
+    if (fixed) return gain;
+  } else {
     oscillator->RenderDualWave(
         master_frequency, frequency, pw, waveshape, temp, size);
   }
@@ -312,17 +311,16 @@ void VirtualAnalogEngine::Render(
   auxiliary_amount_ = MixDualWave(
       &sync_, primary_f, square_sync_f, square_pw, 1.0f, RUN_WRITE,
       auxiliary_amount_, square_step, temp_buffer_, out, size);
-  if (RoundedSum(xmod_amount_, saw_step) != xmod_amount_ ||
-      !variable_saw_.TryHeld(auxiliary_f, saw_pw, saw_shape, RUN_ADD,
-                             xmod_amount_, out, size)) {
-    if (!variable_saw_.TryHeld(auxiliary_f, saw_pw, saw_shape, RUN_WRITE,
-                               1.0f, temp_buffer_, size)) {
-      variable_saw_.Render(
-          auxiliary_f, saw_pw, saw_shape, temp_buffer_, size);
-    }
-    xmod_amount_ = Mix(
-        temp_buffer_, RUN_ADD, xmod_amount_, saw_step, out, size);
+  const bool fixed = RoundedSum(xmod_amount_, saw_step) == xmod_amount_;
+  if (variable_saw_.TryHeld(auxiliary_f, saw_pw, saw_shape,
+                            fixed ? RUN_ADD : RUN_WRITE,
+                            fixed ? xmod_amount_ : 1.0f,
+                            fixed ? out : temp_buffer_, size)) {
+    if (fixed) return;
+  } else {
+    variable_saw_.Render(auxiliary_f, saw_pw, saw_shape, temp_buffer_, size);
   }
+  xmod_amount_ = Mix(temp_buffer_, RUN_ADD, xmod_amount_, saw_step, out, size);
 
 #endif  // VA_VARIANT values
 

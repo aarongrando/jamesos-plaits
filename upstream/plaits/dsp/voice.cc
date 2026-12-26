@@ -37,30 +37,25 @@ namespace plaits {
 using namespace std;
 using namespace stmlib;
 
+// Only the active engine needs a mutable copy of its settings.
+static const PostProcessingSettings kModelPostProcessing[kMaxEngines] = {
+  {1.0f, 1.0f, false}, {0.7f, 0.7f, false},
+  {1.0f, 1.0f, true}, {1.0f, 1.0f, true},
+  {1.0f, 1.0f, true}, {0.7f, 0.7f, false},
+  {0.8f, 0.8f, false}, {0.5f, 0.5f, false},
+  {0.8f, 0.8f, false}, {0.7f, 0.6f, false},
+  {0.6f, 0.6f, false}, {0.7f, 0.6f, false},
+  {0.8f, 0.8f, false}, {0.6f, 0.6f, false},
+  {0.8f, 0.8f, false}, {-0.7f, 0.8f, false},
+  {-3.0f, 1.0f, false}, {-1.0f, -1.0f, false},
+  {-2.0f, 1.0f, false}, {-1.0f, 0.8f, true},
+  {-1.0f, 0.8f, true}, {0.8f, 0.8f, true},
+  {0.8f, 0.8f, true}, {0.8f, 0.8f, true},
+};
+
 PLAITS_COLD_INIT_ATTR void Voice::Init(BufferAllocator* allocator) {
   allocator_ = allocator;
   active_engine_ = NULL;
-  static const float out_gain[kMaxEngines] = {
-    1.0f, 0.7f, 1.0f, 1.0f, 1.0f, 0.7f, 0.8f, 0.5f,
-    0.8f, 0.7f, 0.6f, 0.7f, 0.8f, 0.6f, 0.8f, -0.7f,
-    -3.0f, -1.0f, -2.0f, -1.0f, -1.0f, 0.8f, 0.8f, 0.8f
-  };
-  static const float aux_gain[kMaxEngines] = {
-    1.0f, 0.7f, 1.0f, 1.0f, 1.0f, 0.7f, 0.8f, 0.5f,
-    0.8f, 0.6f, 0.6f, 0.6f, 0.8f, 0.6f, 0.8f, 0.8f,
-    1.0f, -1.0f, 1.0f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f
-  };
-  static const bool already_enveloped[kMaxEngines] = {
-    false, false, true, true, true, false, false, false,
-    false, false, false, false, false, false, false, false,
-    false, false, false, true, true, true, true, true
-  };
-  for (int i = 0; i < kMaxEngines; ++i) {
-    model_post_processing_[i].out_gain = out_gain[i];
-    model_post_processing_[i].aux_gain = aux_gain[i];
-    model_post_processing_[i].already_enveloped = already_enveloped[i];
-  }
-
   engine_quantizer_.Init(kMaxEngines, 0.05f, true);
   previous_engine_index_ = -1;
   reload_user_data_ = false;
@@ -90,6 +85,7 @@ PLAITS_COLD_INIT_ATTR void Voice::Init(BufferAllocator* allocator) {
   compressed_level_ = 0.0f;
   level_velocity_ = 0;
   direct_state_ = DIRECT_CHANGED;
+  held_chunks_ = 0;
   limited_outputs_ = 0;
   silenced_outputs_ = 0;
   trigger_history_ = 0;
@@ -118,7 +114,7 @@ PLAITS_COLD_INIT_ATTR void Voice::DestroyActiveEngine() {
     case 17: engine_storage_.noise.~NoiseEngine(); break;
     case 18: engine_storage_.particle.~ParticleEngine(); break;
     case 19: engine_storage_.string.~StringEngine(); break;
-    case 20: engine_storage_.modal.~ModalEngine(); break;
+    case 20: static_cast<ModalEngine*>(active_engine_)->~ModalEngine(); break;
     case 21: engine_storage_.bass_drum.~BassDrumEngine(); break;
     case 22: engine_storage_.snare_drum.~SnareDrumEngine(); break;
     case 23: engine_storage_.hi_hat.~HiHatEngine(); break;
@@ -150,7 +146,13 @@ PLAITS_COLD_INIT_ATTR Engine* Voice::ActivateEngine(int index) {
     case 17: active_engine_ = ::new (&engine_storage_.noise) NoiseEngine(); break;
     case 18: active_engine_ = ::new (&engine_storage_.particle) ParticleEngine(); break;
     case 19: active_engine_ = ::new (&engine_storage_.string) StringEngine(); break;
-    case 20: active_engine_ = ::new (&engine_storage_.modal) ModalEngine(); break;
+    case 20:
+      // The resonator needs little scratch. Use that model's arena for
+      // the filters as well, keeping the header within the chord slot.
+      static_assert(sizeof(ModalEngine) + kMaxBlockSize * sizeof(float) <= 8192,
+                    "modal engine and scratch must fit the compact arena");
+      active_engine_ = ::new (allocator_->Allocate<ModalEngine>()) ModalEngine();
+      break;
     case 21: active_engine_ = ::new (&engine_storage_.bass_drum) BassDrumEngine(); break;
     case 22: active_engine_ = ::new (&engine_storage_.snare_drum) SnareDrumEngine(); break;
     default: active_engine_ = ::new (&engine_storage_.hi_hat) HiHatEngine(); break;
@@ -160,15 +162,16 @@ PLAITS_COLD_INIT_ATTR Engine* Voice::ActivateEngine(int index) {
   if (index >= 2 && index <= 4) data = fm_patches_table[index - 2];
   active_engine_->LoadUserData(data);
   active_engine_->Reset();
-  active_engine_->post_processing_settings = model_post_processing_[index];
+  active_engine_->post_processing_settings = kModelPostProcessing[index];
 #if FM1_PLAITS_DIRECT_OUTPUT
   // The trigger is patched and TIMBRE has no modulation: the chiptune engine
   // runs its own envelope with shape 0 for as long as it is selected.
   if (index == 7) engine_storage_.chiptune.set_envelope_shape(0.0f);
   direct_state_ = DIRECT_CHANGED;
+  held_chunks_ = 0;
   limited_outputs_ =
-      (model_post_processing_[index].out_gain < 0.0f ? ENGINE_SKIP_OUT : 0) |
-      (model_post_processing_[index].aux_gain < 0.0f ? ENGINE_SKIP_AUX : 0);
+      (kModelPostProcessing[index].out_gain < 0.0f ? ENGINE_SKIP_OUT : 0) |
+      (kModelPostProcessing[index].aux_gain < 0.0f ? ENGINE_SKIP_AUX : 0);
 #endif
   return active_engine_;
 }
@@ -189,6 +192,10 @@ void Voice::Render(
     const Modulations& modulations,
     Frame* frames,
     size_t size) {
+#if FM1_PLAITS_DIRECT_OUTPUT
+  float* const out_buffer_ = raw_buffer_;
+  float* const aux_buffer_ = raw_buffer_ + kRawFrames;
+#endif
   // Trigger, LPG, internal envelope.
 
   // Patching is fixed by the only caller in this firmware (plaits_config.h);
@@ -568,15 +575,15 @@ __attribute__((noinline)) void Voice::PrepareDirect(
       ? DIRECT_CHANGED : DIRECT_GATED;
 }
 
-__attribute__((noinline)) void Voice::LimitDirect(
+inline __attribute__((always_inline)) void Voice::LimitDirect(
     uint8_t outputs, size_t size) {
   const PostProcessingSettings& settings =
       active_engine_->post_processing_settings;
   if (outputs & ENGINE_SKIP_OUT) {
-    out_post_processor_.Limit(-settings.out_gain, out_buffer_, size);
+    out_post_processor_.Limit(-settings.out_gain, raw_buffer_, size);
   }
   if (outputs & ENGINE_SKIP_AUX) {
-    aux_post_processor_.Limit(-settings.aux_gain, aux_buffer_, size);
+    aux_post_processor_.Limit(-settings.aux_gain, raw_buffer_ + kRawFrames, size);
   }
 }
 
@@ -585,8 +592,8 @@ namespace {
 /* Raw frames of an engine with its own envelope, one output. `share` applies
  * the 32767/32768 of a mix that reads this signal at full weight. */
 template<bool share>
-__attribute__((noinline)) void WriteOne(const float* in, float gain,
-                                        int16_t* out, size_t size) {
+inline __attribute__((always_inline)) void WriteOne(
+    const float* in, float gain, int16_t* out, size_t size) {
   auto next = [&]() __attribute__((always_inline)) {
     int32_t x = VoiceSample(*in++ * gain);
     if (share) x = (x * 32767) >> 15;
@@ -597,9 +604,9 @@ __attribute__((noinline)) void WriteOne(const float* in, float gain,
 }
 
 /* Both outputs. AUX is kRawFrames after OUT. */
-__attribute__((noinline)) void WriteTwo(const float* in, const float* gains,
-                                        int16_t* out, size_t size,
-                                        int32_t aux_mix) {
+inline __attribute__((always_inline)) void WriteTwo(
+    const float* in, const float* gains, int16_t* out, size_t size,
+    int32_t aux_mix) {
   const float gain = gains[0];
   const float gain2 = gains[1];
   const int32_t out_mix = 32767 - aux_mix;
@@ -613,6 +620,14 @@ __attribute__((noinline)) void WriteTwo(const float* in, const float* gains,
   for (size &= 3; size; --size) next();
 }
 
+// Keep the full delay even when a 24-frame engine reads a shorter history.
+// Once these bits all match the gate, shifting in more copies changes none.
+inline __attribute__((always_inline)) bool TriggerRests(
+    uint32_t history, uint32_t gate) {
+  static_assert(kTriggerDelay <= 8, "trigger history must fit in a byte");
+  return ((history + gate) & ((1u << kTriggerDelay) - 1u)) == 0;
+}
+
 }  // namespace
 
 /* `size` of the raw frames from `position` to `end`, gated and mixed. */
@@ -623,9 +638,7 @@ inline __attribute__((always_inline)) void Voice::WriteDirect(
     size_t end,
     uint8_t unread,
     int32_t aux_mix) {
-  static_assert(sizeof(out_buffer_) == kRawFrames * sizeof(float),
-                "AUX follows OUT");
-  const float* const in = &out_buffer_[position];
+  const float* const in = raw_buffer_ + position;
   const int only = unread & ENGINE_SKIP_OUT ? 1 : 0;
   if (!chunk_enveloped_) {
     if (__builtin_expect(chunk_moving_, 0)) {
@@ -658,6 +671,14 @@ uint32_t Voice::RenderDirect(
     const DirectRequest& request,
     int16_t* out,
     size_t n) {
+  float* const main = raw_buffer_;
+  float* const aux = raw_buffer_ + kRawFrames;
+  // String interpolates its delay across a run. Preserve its four-chunk
+  // boundaries even on short requests, retriggers and changes of pitch.
+  // Keep Snare runs short enough for the bounded hold path and the
+  // silent resonator updates, whose grouping affects their rounding.
+  const size_t capacity = request.engine == 19 ? kStringRunSize
+      : request.engine == 22 ? 11 * kBlockSize : kRawFrames;
   const uint8_t unread = !request.aux_mix ? ENGINE_SKIP_AUX
       : request.aux_mix >= 32767u ? ENGINE_SKIP_OUT : 0;
   const int32_t aux_mix = request.aux_mix < 32767u ? request.aux_mix : 32767;
@@ -669,8 +690,8 @@ uint32_t Voice::RenderDirect(
       rendered_output_skip_ & ~(unread | silenced_outputs_);
   if (__builtin_expect(returning, 0)) {
     const bool out_returns = returning & ENGINE_SKIP_OUT;  // Never both.
-    float* const buffer = out_returns ? out_buffer_ : aux_buffer_;
-    const float* const other = out_returns ? aux_buffer_ : out_buffer_;
+    float* const buffer = out_returns ? main : aux;
+    const float* const other = out_returns ? aux : main;
     for (size_t i = raw_position_; i < raw_end_; ++i) {
       buffer[i] = chunk_twin_ ? other[i] : 0.0f;
     }
@@ -681,12 +702,16 @@ uint32_t Voice::RenderDirect(
 
   EngineParameters p;
   const size_t size = request.chunk;
-  // The reference lag of kTriggerDelay - 1 chunks of kBlockSize frames.
-  const uint32_t lag = size == kBlockSize
-      ? kTriggerDelay - 1 : (kTriggerDelay - 1) * kBlockSize / size;
   const uint32_t gate = request.gate ? 1 : 0;
+  // Preserve the reference lag of kTriggerDelay - 1 twelve-frame chunks.
+  const uint32_t lag = size == kBlockSize
+      ? kTriggerDelay - 1 : (kTriggerDelay - 1) / 2;
   uint32_t trigger = request.low_first ? 0 : gate;
+  uint32_t history = trigger_history_;
   uint32_t chunks = 0;
+  uint32_t held = 0;  // prior chunks with the same controls and outputs
+  // The trigger, the outputs and the output stage repeat the last chunk.
+  bool settled = false;
   // The first pass writes the frames left from the last request.
   size_t position = raw_position_;
   size_t end = raw_end_;
@@ -698,15 +723,14 @@ uint32_t Voice::RenderDirect(
       n -= count;
       position += count;
     }
-    if (!n) {
-      raw_position_ = position;
-      raw_end_ = end;
-      return chunks;
-    }
+    if (!n) break;
 
     // Whether the outputs the engine renders change after this chunk.
     bool outputs_change = false;
     if (!chunks) {
+      // String is sensitive to grouping after a retrigger. Keep its two
+      // short calls at each request boundary.
+      held = request.held && request.engine != 19 ? held_chunks_ : 0;
       if (__builtin_expect(request.velocity != level_velocity_, 0)) {
         const float level =
             static_cast<float>(request.velocity) * (1.0f / 127.0f);
@@ -714,15 +738,12 @@ uint32_t Voice::RenderDirect(
         compressed_level_ = 1.3f * level / (0.3f + level);
         CONSTRAIN(compressed_level_, 0.0f, 1.0f);
         direct_state_ = DIRECT_CHANGED;
+        held = 0;
       }
-      p.note = request.note;
-      CONSTRAIN(p.note, -119.0f, 120.0f);
-      p.harmonics = request.harmonics;
-      CONSTRAIN(p.harmonics, 0.0f, 1.0f);
-      p.timbre = request.timbre;
-      CONSTRAIN(p.timbre, 0.0f, 1.0f);
-      p.morph = request.morph;
-      CONSTRAIN(p.morph, 0.0f, 1.0f);
+      p.note = FiniteClamp(request.note, -119.0f, 120.0f);
+      p.harmonics = FiniteClamp(request.harmonics, 0.0f, 1.0f);
+      p.timbre = FiniteClamp(request.timbre, 0.0f, 1.0f);
+      p.morph = FiniteClamp(request.morph, 0.0f, 1.0f);
       p.accent = compressed_level_;
       p.note_frequency = 0.0f;
       p.note_frequency_cached = false;
@@ -737,15 +758,21 @@ uint32_t Voice::RenderDirect(
         rendered_output_skip_ = 0;
         p.skip = p.resume = p.suspend = 0;
         outputs_change = unread != 0;
+        held = 0;
       } else {
         p.skip = unread;
         p.resume = rendered_output_skip_ & ~unread;
         p.suspend = unread & ~rendered_output_skip_;
         rendered_output_skip_ = unread;
         outputs_change = (p.resume | p.suspend) != 0;
+        if (outputs_change) held = 0;
       }
       silenced_outputs_ = 0;
-    } else if (rendered_output_skip_ != unread) {
+      // The speech engine takes its first chunk by itself, see below.
+      settled = !outputs_change && direct_state_ != DIRECT_CHANGED &&
+          trigger == gate && trigger_state_ == request.gate &&
+          TriggerRests(history, gate) && request.engine != 15;
+    } else if (__builtin_expect(rendered_output_skip_ != unread, 0)) {
       p.skip = p.suspend = rendered_output_skip_ = unread;
       outputs_change = true;
     } else {
@@ -756,54 +783,70 @@ uint32_t Voice::RenderDirect(
     // setting and the raw buffers hold them. Only the speech engine can
     // switch between its own envelope and the gate, in the first chunk that
     // has new controls.
-    const bool together = !outputs_change && (request.engine != 15 || chunks);
-    const uint32_t trigger_window = (2u << lag) - 1u;
     Engine* const e = active_engine_;
-    uint32_t history = trigger_history_;
-    bool high = trigger_state_;
-    bool again;
+    bool enveloped = e->post_processing_settings.already_enveloped;
+    bool again = true;
     position = end = 0;
-    do {
-      history = (history << 1) | trigger;
-      trigger = gate;
-      const bool was_high = high;
-      high = (history >> lag) & 1u;
-      p.trigger = !high ? TRIGGER_LOW
-          : was_high ? TRIGGER_HIGH : TRIGGER_RISING_EDGE | TRIGGER_HIGH;
-
-      bool enveloped = e->post_processing_settings.already_enveloped;
-      size_t run = size;
-      if (e->steady && !outputs_change && chunks > 1 && was_high == high &&
-          direct_state_ != DIRECT_CHANGED &&
-          ((history & trigger_window) == 0 ||
-           (history & trigger_window) == trigger_window)) {
-        const size_t wanted = n - end;
-        const size_t space =
-            kMaxRunSize < kRawFrames - end ? kMaxRunSize : kRawFrames - end;
-        // The last short call would render the frames up to a full chunk.
-        run = (wanted + kBlockSize - 1) / kBlockSize * kBlockSize;
-        if (run > space) run = space;
-      }
-      p.in_blocks = run != size;
-      e->Render(p, &out_buffer_[end], &aux_buffer_[end], run, &enveloped);
-      ++chunks;
-      end += run;
-      again = together && end < n && end + size <= kRawFrames;
-      if (__builtin_expect(
-              direct_state_ != (enveloped ? DIRECT_ENVELOPED : DIRECT_GATED),
-              0)) {
-        PrepareDirect(e->post_processing_settings, enveloped, size, p.skip);
-        if (unread && !p.skip) {
-          output_gate_.Settle(unread & ENGINE_SKIP_OUT ? 0 : 1);
+    if (!settled) {
+      const bool together = !outputs_change && (request.engine != 15 || chunks);
+      p.in_blocks = false;
+      do {
+        history = (history << 1) | trigger;
+        trigger = gate;
+        const bool was_high = trigger_state_;
+        const bool high = (history >> lag) & 1u;
+        trigger_state_ = high;
+        p.trigger = !high ? TRIGGER_LOW
+            : was_high ? TRIGGER_HIGH : TRIGGER_RISING_EDGE | TRIGGER_HIGH;
+        e->Render(p, &main[end], &aux[end], size, &enveloped);
+        ++chunks;
+        end += size;
+        again = together && end < n && end + size <= capacity;
+        if (__builtin_expect(
+                direct_state_ != (enveloped ? DIRECT_ENVELOPED : DIRECT_GATED),
+                0)) {
+          PrepareDirect(e->post_processing_settings, enveloped, size, p.skip);
+          if (unread && !p.skip) {
+            output_gate_.Settle(unread & ENGINE_SKIP_OUT ? 0 : 1);
+          }
+          again = again && direct_state_ != DIRECT_CHANGED;
         }
-        again = again && direct_state_ != DIRECT_CHANGED;
-      }
-    } while (again);
+        settled = rendered_output_skip_ == unread &&
+            direct_state_ != DIRECT_CHANGED && TriggerRests(history, gate);
+      } while (again && !settled);
+    }
+    if (again) {
+      // The delay and output stage are settled for the rest of this request.
+      // Engines may still need short calls to finish their control ramps.
+      p.trigger = gate ? TRIGGER_HIGH : TRIGGER_LOW;
+      do {
+        size_t run = size;
+        if (e->steady && size == kBlockSize && held + chunks > 1) {
+          // The last short call renders the frames up to a full chunk.
+          static_assert(kRawFrames <= kMaxRunSize && kRawFrames <= 65535 &&
+                        kRawFrames % kBlockSize == 0, "one run fills the rest");
+          run = capacity - end;
+          if (n - end < run) {
+            run = (n - end + kBlockSize - 1) / kBlockSize * kBlockSize;
+          }
+        }
+        p.in_blocks = run != size;
+        e->Render(p, &main[end], &aux[end], run, &enveloped);
+        ++chunks;
+        end += run;
+      } while (end < n && end + size <= capacity);
+    }
     const uint8_t limited = limited_outputs_ & ~p.skip;
     if (limited) LimitDirect(limited, end);
-    trigger_history_ = history;
-    trigger_state_ = high;
   }
+  raw_position_ = position;
+  raw_end_ = end;
+  if (chunks) {
+    trigger_history_ = history;
+    held += chunks;
+    held_chunks_ = held < 2 ? held : 2;
+  }
+  return chunks;
 }
 #endif  // FM1_PLAITS_DIRECT_OUTPUT
 

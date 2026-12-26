@@ -55,7 +55,7 @@ PLAITS_COLD_INIT_ATTR void PhaseDistortionEngine::Reset() {
 // One output: a sine read a quarter cycle ahead at twice the sample rate.
 // A BLEP correction can leave a negative phase, which wraps in the word.
 template<bool enable_sync>
-static __attribute__((noinline)) void RenderOutput(
+static __attribute__((always_inline)) inline void RenderOutput(
     VariableShapeOscillator* oscillator, float f0, float modulator_f,
     float pw, float amount, float* phase, float* out, size_t size) {
   if (oscillator->TryPhaseDistortionHeld<enable_sync>(

@@ -37,8 +37,9 @@ using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void SwarmEngine::Init(BufferAllocator* allocator) {
   swarm_voice_ = allocator->Allocate<SwarmVoice>(kNumSwarmVoices);
-  previous_f0_ = 0.0f;
-  previous_spread_ = 0.0f;
+  // No parameter takes this value.
+  note_ = timbre_ = morph_ = harmonics_ = 1.0e9f;
+  size_ = 0;
 }
 
 PLAITS_COLD_INIT_ATTR void SwarmEngine::Reset() {
@@ -49,28 +50,57 @@ PLAITS_COLD_INIT_ATTR void SwarmEngine::Reset() {
   }
 }
 
+// Add a cubic by its differences.
+template<bool cubic>
+static inline __attribute__((always_inline)) void AddCurve(
+    const float* curve, float bend, float* out) {
+  float value = curve[0];
+  float slope = curve[1] + curve[2];
+  float second = curve[2] * 2.0f;
+  if (cubic) {
+    slope += curve[3];
+    second += bend;
+  }
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+  for (size_t i = 0; i < kBlockSize; ++i) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+    out[i] += value;
+    value += slope;
+    slope += second;
+    if (cubic) second += bend;
+  }
+}
+
 void SwarmEngine::Render(
     const EngineParameters& parameters,
     float* out,
     float* aux,
     size_t size,
     bool* already_enveloped) {
-  float f0 = NoteToFrequency(parameters.note);
-  const float control_rate = static_cast<float>(size);
-  float density = NoteToFrequency(parameters.timbre * 120.0f) * \
-      0.025f * control_rate;
-  const float spread = parameters.harmonics * parameters.harmonics * \
-      parameters.harmonics;
-  float size_ratio = 0.25f * SemitonesToRatio(
-      (1.0f - parameters.morph) * 84.0f);
-  
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Inlining the voice must not regroup these two pitch-table products
-  // with the oscillator detuning and grain envelope increments.
-  __asm__("" : "+r"(f0), "+r"(density));
-#endif
-
   const bool start_burst = parameters.trigger & TRIGGER_RISING_EDGE;
+  const float harmonics = parameters.harmonics;
+  // The pitch of a grain only depends on the note and on the spread.
+  bool settled = !start_burst && size == kBlockSize && harmonics == harmonics_;
+  harmonics_ = harmonics;
+  if (parameters.note != note_) {
+    note_ = parameters.note;
+    f0_ = NoteToFrequency(note_);
+    settled = false;
+  }
+  if (parameters.timbre != timbre_ || size != size_) {
+    timbre_ = parameters.timbre;
+    size_ = size;
+    density_ = NoteToFrequency(timbre_ * 120.0f) * 0.025f *
+        static_cast<float>(size);
+  }
+  if (parameters.morph != morph_) {
+    morph_ = parameters.morph;
+    size_ratio_ = 0.25f * SemitonesToRatio((1.0f - morph_) * 84.0f);
+  }
 
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   // For twelve frames, clear only the mixes that will be rendered.
@@ -94,40 +124,25 @@ void SwarmEngine::Render(
     }
   }
   
-  const bool same_controls = f0 == previous_f0_ && spread == previous_spread_;
-  previous_f0_ = f0;
-  previous_spread_ = spread;
+  SwarmBlock block = {
+      f0_, density_, harmonics * harmonics * harmonics, start_burst,
+      out, aux, size, { 0.0f, 0.0f, 0.0f, 0.0f } };
   SwarmVoice* voice = swarm_voice_;
-  SwarmCurve curve = { 0.0f, 0.0f, 0.0f, 0.0f };
-  for (int i = 0; i < kNumSwarmVoices; ++i) {
-    voice[i].Render(
-        f0,
-        density,
-        start_burst,
-        same_controls,
-        spread,
-        size_ratio,
-        out,
-        aux,
-        size,
-        &curve);
+  SwarmVoice* const end = voice + kNumSwarmVoices;
+  float size_ratio = size_ratio_;
+  do {
+    if (!settled || !voice->RenderSettled(size_ratio, &block)) {
+      voice->Render(size_ratio, &block);
+    }
     size_ratio *= 0.97f;
-  }
+  } while (++voice != end);
   // Only blocks of kBlockSize frames contribute to the curve.
   if (size == kBlockSize) {
-    out[0] += curve.first;
-    float value = curve.value;
-    float slope = curve.slope;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (size_t i = 1; i < kBlockSize; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-      out[i] += value;
-      value += slope;
-      slope += curve.bend;
+    const float bend = block.curve[3] * 6.0f;
+    if (bend != 0.0f) {
+      AddCurve<true>(block.curve, bend, out);
+    } else {
+      AddCurve<false>(block.curve, bend, out);
     }
   }
 }

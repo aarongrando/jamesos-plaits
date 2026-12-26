@@ -154,73 +154,77 @@ class Particle {
   
 #if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
 #define FM1_PARTICLE_HAS_TAIL_BLOCK 1
-  // Scan consecutive impulse-free voices together. The first event
-  // leaves the stream at the start of that voice for the regular path.
-  template<int num_particles>
-  __attribute__((noinline)) static int RenderTails(
-      Particle* particles, int i, uint32_t threshold,
-      float* __restrict out, uint32_t* __restrict local_random_state) {
-    uint32_t rng = *local_random_state;
-    while (i < num_particles &&
-           particles[i].TryRenderTailBlock(threshold, out, &rng)) {
-      ++i;
-    }
-    *local_random_state = rng;
-    return i;
-  }
-
-  // Probe one ordinary block before touching the filter or the shared RNG.
-  // On the first impulse, Render must replay from the original word because
-  // randomizing the cutoff consumes another draw. Keep this loop separate
-  // from the engine so both integrators fit in registers.
-  __attribute__((always_inline)) bool TryRenderTailBlock(
-      uint32_t threshold, float* __restrict out,
-      uint32_t* __restrict local_random_state) {
-    // One branch for three consecutive draws. A failure discards all
-    // speculative draws so the impulse path sees the original stream.
-    const size_t group = 3;
-    static_assert(kBlockSize % group == 0, "incomplete particle gate group");
-    uint32_t rng = *local_random_state;
+  // A block of a particle is quiet when none of its draws makes an impulse.
+  // Take the draws of up to `limit` such blocks, in the order in which the
+  // particles share the random sequence. The first event leaves the sequence
+  // at the start of its block for Render(), which replays it.
+  static inline __attribute__((always_inline)) int SkipQuietBlocks(
+      int limit, uint32_t threshold, uint32_t* random_state) {
+    uint32_t rng = *random_state;
+    int quiet = 0;
+    while (quiet < limit) {
+      const uint32_t start = rng;
+      uint32_t lowest = ParticleRandomWord(&rng);
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
-    for (size_t i = 0; i < kBlockSize; i += group) {
-      uint32_t lowest = ParticleRandomWord(&rng);
-#pragma clang loop unroll(full)
-      for (size_t j = 1; j < group; ++j) {
+      for (size_t i = 1; i < kBlockSize; ++i) {
         lowest = std::min(lowest, ParticleRandomWord(&rng));
       }
-      if (lowest <= threshold) return false;
+      if (lowest <= threshold) {
+        rng = start;
+        break;
+      }
+      // Render also draws once after the final sample.
+      ParticleRandomWord(&rng);
+      ++quiet;
     }
-    // Render also draws once after the final sample.
-    *local_random_state = ParticleRandomWord(&rng);
-    if (pre_gain_ == 0.0f) return true;
+    *random_state = rng;
+    return quiet;
+  }
+
+  // Add the ringing of consecutive particles over quiet blocks. Kept apart
+  // from the engine so that both integrators fit in registers.
+  static __attribute__((noinline)) void RenderTails(
+      Particle* particle, int count, float* out, size_t blocks) {
+    const Particle* const end = particle + count;
+    do {
+      if (particle->pre_gain_ != 0.0f) particle->RenderTail(out, blocks);
+    } while (++particle != end);
+  }
+
+  inline __attribute__((always_inline)) void RenderTail(
+      float* __restrict out, size_t blocks) {
     if (!ringing_) BeginRinging();
     float y = state_1_;
     float d = state_2_;
     const float damping = damping_;
     const float stiffness = stiffness_;
+    // Six filters below this level add up to a twentieth of a 16-bit step.
+    const float quiet = 1.0e-7f;
+    do {
 #if defined(__clang__)
-#pragma clang loop unroll_count(12)
+#pragma clang loop unroll(full)
 #endif
-    for (size_t i = 0; i < kBlockSize; ++i) {
+      for (size_t i = 0; i < kBlockSize; ++i) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
 #endif
-      out[i] += y;
-      y += d;
-      d -= d * damping + y * stiffness;
-    }
-    // Six filters below this level add up to a twentieth of a 16-bit step.
-    const float quiet = 1.0e-7f;
-    if (__builtin_fabsf(y) < quiet && d * d < stiffness * (quiet * quiet)) {
-      y = d = 0.0f;
-      pre_gain_ = 0.0f;
-      ringing_ = false;
-    }
+        out[i] += y;
+        y += d;
+        d -= d * damping + y * stiffness;
+      }
+      out += kBlockSize;
+      if (__builtin_expect(__builtin_fabsf(y) < quiet, 0) &&
+          d * d < stiffness * (quiet * quiet)) {
+        y = d = 0.0f;
+        pre_gain_ = 0.0f;
+        ringing_ = false;
+        break;
+      }
+    } while (--blocks);
     state_1_ = y;
     state_2_ = d;
-    return true;
   }
 #endif
 

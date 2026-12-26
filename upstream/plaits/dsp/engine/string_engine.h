@@ -56,7 +56,12 @@ class StringEngine : public Engine {
   float f0_[kNumStrings];
   DelayLine<float, 16> f0_delay_;
   int active_string_;
+  void RenderRun(const EngineParameters& parameters,
+                 float* out, float* aux, size_t size);
   float* temp_buffer_;
+  String::Parameters shared_;
+  float last_note_, last_accent_, last_harmonics_, last_timbre_, last_morph_;
+  bool cached_;
   
   DISALLOW_COPY_AND_ASSIGN(StringEngine);
 };

@@ -26,10 +26,7 @@
 //
 // Virtual analog with VCF.
 
-/* Limit the forced-inline helper to this translation unit and only when the
- * VCF RAM placement experiment is enabled. The oscillator specialization
- * emitted below must not call the XIP copy of ParameterInterpolator's size
- * constructor. */
+// Keep the VCF's DSP helpers inline in this translation unit.
 #ifndef FM1_PLAITS_VCF_RENDER_RAM
 #define FM1_PLAITS_VCF_RENDER_RAM 1
 #endif
@@ -53,23 +50,6 @@ namespace plaits {
 using namespace std;
 using namespace stmlib;
 
-#if FM1_PLAITS_VCF_RENDER_RAM
-/* This is the only oscillator template mode moved with the VCF. The matching
- * extern-template declaration in variable_shape_oscillator.h prevents other
- * translation units from emitting an XIP duplicate. */
-template FM1_PLAITS_VCF_RAM_CODE
-void VariableShapeOscillator::Render<false, false, false>(
-    float master_frequency,
-    float frequency,
-    float pw,
-    float waveshape,
-    float phase_modulation_amount,
-    float* out,
-    size_t size);
-#endif
-
-/* stmlib::PositiveReciprocal with forced inlining: the filter coefficient
- * setup below runs in the relocated render, which cannot call the XIP copy. */
 static __attribute__((always_inline)) inline float VcfReciprocal(float x) {
   return 1.0f / x;
 }
@@ -166,12 +146,9 @@ static __attribute__((noinline)) void RenderOscillator(
           oscillator, 0.0f, f, pw, shape, mode, gain, out, size)) {
     return;
   }
-  // The moving renderer can live in RAM, out of direct call range.
-  void (VariableShapeOscillator::* volatile moving)(
-      float, float, float, float, float, float*, size_t) =
-          &VariableShapeOscillator::Render<false, false, false>;
-  (oscillator->*moving)(0.0f, f, pw, shape, 0.0f, temp, size);
-  if (mode == RUN_SKIP) return;
+  const bool direct = mode == RUN_WRITE && gain == 1.0f;
+  oscillator->RenderMovingVcf(f, pw, shape, direct ? out : temp, size);
+  if (direct || mode == RUN_SKIP) return;
   for (size_t i = 0; i < size; ++i) {
     const float x = temp[i] * gain;
     out[i] = mode == RUN_ADD ? out[i] + x : x;
@@ -234,7 +211,10 @@ __attribute__((noinline)) bool VirtualAnalogVCFEngine::Prepare(
       gain_modulation.subsample(1.0f) == self->previous_gain_ &&
       sub_gain_modulation.subsample(1.0f) == self->previous_sub_gain_ &&
       stage2_gain_modulation.subsample(1.0f) == self->previous_stage2_gain_;
-  float temp[kMaxRunSize];
+  // The filter writes AUX after the oscillators, so the held mix can
+  // use it for scratch. With a moving filter both oscillators write
+  // at unity gain directly into their respective buffers.
+  float* const temp = aux;
   if (held) {
     gain = gain_modulation.Next();
     c->gain = gain;

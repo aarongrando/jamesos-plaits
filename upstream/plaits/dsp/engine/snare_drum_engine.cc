@@ -64,21 +64,11 @@ void SnareDrumEngine::Render(
   const fm1_drum_profile_scope_t main_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_MAIN, static_cast<uint32_t>(size));
 #endif
-  // A fixed trip count lets LLVM compose twelve LCG draws into one
-  // multiply and add. Keep the remaining draws for short kit chunks.
   const auto skip_noise = [&]() {
-    if (size == 12) {
-      // Twelve KitRandomWord steps composed modulo 2^32.
-      local_random_state = local_random_state * 2941245873u + 3167820124u;
-      return;
-    }
     size_t n = size;
-    while (n >= 12) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll(full)
-#endif
-      for (int j = 0; j < 12; ++j) KitRandomWord(&local_random_state);
-      n -= 12;
+    while (n >= kBlockSize) {
+      local_random_state = SkipRandomBlock(local_random_state);
+      n -= kBlockSize;
     }
     while (n--) KitRandomWord(&local_random_state);
   };
@@ -92,7 +82,7 @@ void SnareDrumEngine::Render(
   if (parameters.resume & ENGINE_SKIP_AUX) synthetic_snare_drum_.Init();
   const uint32_t first_random_state = local_random_state;
   if (parameters.skip & ENGINE_SKIP_OUT) {
-    skip_noise();
+    if (!parameters.in_blocks) skip_noise();
   } else {
     // This instance never sustains, so it need not advance the ramp
     // read only by a subsequent sustained render.
@@ -108,6 +98,9 @@ void SnareDrumEngine::Render(
         &local_random_state,
         parameters.in_blocks);
   }
+  // In a run the analog loop already skipped every synthetic block.
+  // Reuse its final state even when the synthetic snare is also audible.
+  const uint32_t after_analog = local_random_state;
   if (parameters.in_blocks) {
     local_random_state = SkipRandomBlock(first_random_state);
   }
@@ -118,7 +111,7 @@ void SnareDrumEngine::Render(
 #endif
   
   if (parameters.skip & ENGINE_SKIP_AUX) {
-    skip_noise();
+    if (!parameters.in_blocks) skip_noise();
   } else
   synthetic_snare_drum_.Render(
       sustain,
@@ -133,7 +126,9 @@ void SnareDrumEngine::Render(
       , &local_random_state
       , parameters.in_blocks
       );
-  if (parameters.in_blocks) {
+  if (parameters.in_blocks && !(parameters.skip & ENGINE_SKIP_OUT)) {
+    local_random_state = after_analog;
+  } else if (parameters.in_blocks) {
     local_random_state = first_random_state;
     for (size_t i = 0; i < size; i += kBlockSize) {
       local_random_state =

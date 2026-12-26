@@ -95,7 +95,7 @@ class StringVoice {
   // RenderHeld is used after checking this filter and ruling out a trigger.
   // Only the excitation is held. Run the string and its RNG as usual.
   inline bool excitation_held() const { return excitation_held_; }
-  inline bool bursting() const { return remaining_noise_samples_ != 0; }
+  inline size_t noise_samples_left() const { return remaining_noise_samples_; }
   inline float excitation_sample() const { return constant_excitation_; }
 
   inline void RenderHeld(float f0, const String::Parameters& controls,
@@ -109,7 +109,7 @@ class StringVoice {
   float constant_excitation_;
   bool excitation_held_;
   // Stored inside Voice's engine union. No extra arena allocation.
-  float held_input_[kMaxRunSize];
+  float held_input_[kStringRunSize];
   
   DISALLOW_COPY_AND_ASSIGN(StringVoice);
 };

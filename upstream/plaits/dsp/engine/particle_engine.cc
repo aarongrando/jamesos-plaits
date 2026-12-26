@@ -42,6 +42,7 @@ PLAITS_COLD_INIT_ATTR void ParticleEngine::Init(BufferAllocator* allocator) {
   diffuser_.Init(allocator->Allocate<uint16_t>(8192));
   post_filter_.Init();
   post_state_1_ = post_state_2_ = 0.0f;
+  steady = true;
 }
 
 PLAITS_COLD_INIT_ATTR void ParticleEngine::Reset() {
@@ -63,6 +64,9 @@ void ParticleEngine::Render(
   density *= kSampleRate * (1.0f / 44100.0f);
 
   const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
+  // The particles take turns drawing from the random sequence, and pick a new
+  // cutoff at the first impulse of a block.
+  const size_t block = parameters.in_blocks ? kBlockSize : size;
 #if FM1_PARTICLE_FAST_RANDOM_GATE && 1
   const ParticleRandomGate random_gate = PrepareParticleRandomGate(density, sync);
 #endif
@@ -80,72 +84,101 @@ void ParticleEngine::Render(
     fill(&aux[0], &aux[size], 0.0f);
     const float gain = 1.0f / density;
     uint32_t state = Random::state();
+    for (size_t start = 0; start < size; start += block) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Keep one copy of the AUX gate and its RNG state in the loop.
+      // Keep one copy of the AUX gate and its RNG state in the loop.
 #pragma clang loop unroll(disable)
 #endif
-    for (int i = 0; i < kNumParticles; ++i) {
-      particle_[i].RenderAuxOnly(random_gate, gain, aux, size, &state);
+      for (int i = 0; i < kNumParticles; ++i) {
+        particle_[i].RenderAuxOnly(
+            random_gate, gain, aux + start, block, &state);
+      }
     }
     Random::Seed(state);
     return;
   }
 #endif
-  if (size == kBlockSize) {
-    for (size_t i = 0; i < kBlockSize; ++i) out[i] = aux[i] = 0.0f;
-  } else {
-    fill(&out[0], &out[size], 0.0f);
-    fill(&aux[0], &aux[size], 0.0f);
-  }
+  // Impulses accumulate into AUX, including when only OUT is requested.
+#if defined(__clang__)
+#pragma clang loop unroll_count(12)
+#endif
+  for (size_t i = 0; i < size; ++i) out[i] = aux[i] = 0.0f;
   uint32_t local_random_state = Random::state();
   
-  // Probe the leading run before computing parameters used only by
-  // new impulses. Impulse-free blocks still advance every active filter.
-  int i = 0;
+  // Particle by particle and block by block. Blocks without an impulse only
+  // let the filters ring, so consecutive ones are rendered in one stretch.
+  // The parameters of new impulses are computed when the first one comes.
 #ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-  const bool can_render_tails = size == kBlockSize &&
+  const bool can_be_quiet = block == kBlockSize &&
       !random_gate.force_first_event && !random_gate.always &&
       !random_gate.disable;
-  if (can_render_tails) {
-    i = Particle::RenderTails<kNumParticles>(
-        particle_, 0, random_gate.threshold, out, &local_random_state);
-  }
 #endif
-  if (i < kNumParticles) {
-    const float gain = 1.0f / density;
-    float density_sqrt_for_gain = 0.0f;
-    bool density_sqrt_ready = false;
-    const float q_sqrt = SemitonesToRatio(parameters.morph >= 0.5f
-        ? (parameters.morph - 0.5f) * 120.0f
-        : 0.0f);
-    const float q = 0.5f + q_sqrt * q_sqrt;
-    const float spread = 48.0f * parameters.harmonics * parameters.harmonics;
-    do {
-      particle_[i].Render(
-#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
-          random_gate,
-#else
-          sync,
-          density,
-#endif
-          &density_sqrt_for_gain,
-          &density_sqrt_ready,
-          gain,
-          f0,
-          spread,
-          q,
-          out,
-          aux,
-          size,
-          &local_random_state);
-      ++i;
+  float gain = 0.0f;
+  float density_sqrt_for_gain = 0.0f;
+  bool density_sqrt_ready = false;
+  float q = 0.0f;
+  float spread = 0.0f;
+  float* o = out;
+  float* a = aux;
+  size_t left = size;
+  int i = 0;
+  while (true) {
 #ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-      if (can_render_tails && i < kNumParticles) {
-        i = Particle::RenderTails<kNumParticles>(
-            particle_, i, random_gate.threshold, out, &local_random_state);
+    if (can_be_quiet) {
+      int quiet = Particle::SkipQuietBlocks(
+          static_cast<int>(left / kBlockSize) * kNumParticles - i,
+          random_gate.threshold, &local_random_state);
+      while (quiet) {
+        // Only whole blocks can share a tail pass. A partial block
+        // either finishes the current mix or ends at the next event.
+        const int particles = min(quiet, kNumParticles - i);
+        const int blocks = particles == kNumParticles
+            ? quiet / kNumParticles : 1;
+        Particle::RenderTails(&particle_[i], particles, o, blocks);
+        quiet -= particles * blocks;
+        i += particles;
+        if (i == kNumParticles) {
+          i = 0;
+          o += blocks * kBlockSize;
+          a += blocks * kBlockSize;
+          left -= blocks * kBlockSize;
+        }
       }
+      if (!left) break;
+    }
 #endif
-    } while (i < kNumParticles);
+    if (gain == 0.0f) {
+      gain = 1.0f / density;
+      const float q_sqrt = SemitonesToRatio(parameters.morph >= 0.5f
+          ? (parameters.morph - 0.5f) * 120.0f
+          : 0.0f);
+      q = 0.5f + q_sqrt * q_sqrt;
+      spread = 48.0f * parameters.harmonics * parameters.harmonics;
+    }
+    particle_[i].Render(
+#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
+        random_gate,
+#else
+        sync,
+        density,
+#endif
+        &density_sqrt_for_gain,
+        &density_sqrt_ready,
+        gain,
+        f0,
+        spread,
+        q,
+        o,
+        a,
+        block,
+        &local_random_state);
+    if (++i == kNumParticles) {
+      i = 0;
+      o += block;
+      a += block;
+      left -= block;
+      if (!left) break;
+    }
   }
 
   // With a fixed resonance and a cubic tangent approximation, compute
@@ -159,22 +192,24 @@ void ParticleEngine::Render(
     const float h = post_filter_.h();
     float state_1 = post_state_1_;
     float state_2 = post_state_2_;
-    float* p = out;
-    size_t n = size;
+    for (size_t start = 0; start < size; start += block) {
+      float* p = out + start;
+      size_t n = block;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang loop unroll_count(4)
 #endif
-    while (n--) {
-      const float in = *p;
-      const float hp = (in - r * state_1 - g * state_1 - state_2) * h;
-      const float bp = g * hp + state_1;
-      state_1 = g * hp + bp;
-      const float lp = g * bp + state_2;
-      state_2 = g * bp + lp;
-      *p++ = lp;
+      while (n--) {
+        const float in = *p;
+        const float hp = (in - r * state_1 - g * state_1 - state_2) * h;
+        const float bp = g * hp + state_1;
+        state_1 = g * hp + bp;
+        const float lp = g * bp + state_2;
+        state_2 = g * bp + lp;
+        *p++ = lp;
+      }
+      if (__builtin_fabsf(state_1) < 1.0e-20f) state_1 = 0.0f;
+      if (__builtin_fabsf(state_2) < 1.0e-20f) state_2 = 0.0f;
     }
-    if (__builtin_fabsf(state_1) < 1.0e-20f) state_1 = 0.0f;
-    if (__builtin_fabsf(state_2) < 1.0e-20f) state_2 = 0.0f;
     post_state_1_ = state_1;
     post_state_2_ = state_2;
   }

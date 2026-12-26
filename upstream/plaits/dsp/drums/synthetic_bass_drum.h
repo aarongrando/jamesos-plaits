@@ -294,7 +294,6 @@ class SyntheticBassDrum {
     const float f0_target = rate2 ? 2.0f * f0 : f0;
     const float f0_increment = (f0_target - f0_value) /
         static_cast<float>(updates);
-    if (rate2) click_.SetRate2(); else click_.SetFullRate();
 
     // All per-sample state lives in locals and is written back below. The
     // arithmetic and its order are those of the member version.
@@ -315,9 +314,19 @@ class SyntheticBassDrum {
     float click_hp = click_.hp_;
     float click_s1 = click_.state_1_;
     float click_s2 = click_.state_2_;
-    const float click_g = click_.filter_.g();
-    const float click_r = click_.filter_.r();
-    const float click_h = click_.filter_.h();
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Both rates have fixed click coefficients. Let R3 fold the
+    // existing SVF calculation, with no per-block cache lookup.
+    stmlib::Svf click_filter;
+    click_filter.set_f_q_uncached<stmlib::FREQUENCY_FAST>(
+        (rate2 ? 10000.0f : 5000.0f) / kSampleRate, 2.0f);
+#else
+    if (rate2) click_.SetRate2(); else click_.SetFullRate();
+    const stmlib::Svf& click_filter = click_.filter_;
+#endif
+    const float click_g = click_filter.g();
+    const float click_r = click_filter.r();
+    const float click_h = click_filter.h();
     float noise_lp = noise_.lp_;
     float noise_hp = noise_.hp_;
 

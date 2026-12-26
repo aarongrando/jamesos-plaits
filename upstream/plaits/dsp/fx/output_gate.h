@@ -22,9 +22,9 @@
 
 namespace plaits {
 
-/* Raw frames of one output that the voice keeps: up to four engine chunks go
+/* Raw frames of one output that the voice keeps: one run goes
  * through the output stage together. AUX is stored right after OUT. */
-const size_t kRawFrames = 2 * kMaxBlockSize;
+const size_t kRawFrames = kMaxRunSize;
 
 inline __attribute__((always_inline)) int32_t VoiceSample(float x) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
@@ -37,8 +37,8 @@ inline __attribute__((always_inline)) int32_t VoiceSample(float x) {
 }
 
 /* stmlib::Limiter without its output gain of `pre_gain` times 0.8, which the
- * caller folds into the next gain. A sample is only written when the limiter
- * reduces it. Returns the new peak, the limiter's own state. */
+ * caller folds into the next gain. Returns the new peak, the limiter's own
+ * state. */
 template<bool unity>
 __attribute__((noinline)) float LimitInPlace(
     float peak, float pre_gain, float* in_out, size_t size) {
@@ -47,8 +47,7 @@ __attribute__((noinline)) float LimitInPlace(
     const float s = *in_out;
     const float error = __builtin_fabsf(unity ? s : s * pre_gain) - peak;
     peak += (error > 0.0f ? 0.05f : 0.00002f) * error;
-    if (__builtin_expect(peak > 1.0f, 0)) *in_out = s / peak;
-    ++in_out;
+    *in_out++ = s / FiniteMax(1.0f, peak);
   };
   for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
   for (size &= 3; size; --size) next();
@@ -105,8 +104,8 @@ class OutputGate {
   void Settle(int channel) { channel_[channel].gain = channel_[channel].target; }
 
   /* One output, gain at rest. */
-  __attribute__((noinline)) void One(int channel, const float* in,
-                                     int16_t* out, size_t size) {
+  __attribute__((always_inline)) void One(
+      int channel, const float* in, int16_t* out, size_t size) {
     Channel& c = channel_[channel];
     const float a = a_;
     const float b = b_;

@@ -43,6 +43,7 @@ using namespace stmlib;
 // Scaling by a power of two is exact, so callers fold it into their
 // multiplicands (amount * 2^26 * modulator + 2^31 equals
 // (amount * modulator + 32) * 2^26 bit for bit).
+template<bool plain = false>
 static inline __attribute__((always_inline)) float FmSine(
     uint32_t phase, float pm_arg) {
   phase += static_cast<uint32_t>(pm_arg) * 64u;
@@ -51,8 +52,9 @@ static inline __attribute__((always_inline)) float FmSine(
     !FM1_SIX_OP_SINE_SLOPE_TEST
   // Split the phase word once. Keep the two table indices identical and
   // the unsigned fraction conversion independent of the indexed loads.
-  // Finish the sum first: the two shifts would each repeat it.
-  __asm__("" : "+r"(phase));
+  // Finish the PM sum before the two shifts. Without PM there is no
+  // sum to repeat, so let both shifts read the accumulator directly.
+  if (!plain) __asm__("" : "+r"(phase));
   uint32_t integral = phase >> (32 - kSineLUTBits);
   uint32_t fraction = phase << kSineLUTBits;
   __asm__("" : "+r"(integral), "+r"(fraction));
@@ -102,9 +104,9 @@ struct FMControls {
   uint32_t modulator_increment;
 };
 
-// Render a run in which every control holds. The sign of the feedback
-// selects exactly one feedback route, so each route has its own loop.
-template<bool frequency_feedback, bool with_sub>
+// Specialize both feedback routes for MAIN and MAIN+AUX. When feedback
+// rounds away, share one loop and use a null AUX for MAIN alone.
+template<FMEngine::Feedback route, bool with_sub>
 __attribute__((noinline)) void FMEngine::RenderRun(
     const FMControls& c, float* out, float* aux, size_t size) {
   // Oscillator state in locals: stores through out/aux may alias the float
@@ -148,15 +150,15 @@ __attribute__((noinline)) void FMEngine::RenderRun(
 #pragma clang loop unroll(full)
 #endif
       for (size_t j = 0; j < kOversampling; ++j) {
-        modulator_phase += frequency_feedback
+        modulator_phase += route == FREQUENCY
             ? static_cast<uint32_t>(
                   modulator_step * (1.0f + previous_sample * phase_feedback))
             : modulator_increment;
         carrier_phase += carrier_increment;
-        const float modulator = FmSine(modulator_phase,
-            frequency_feedback ? kPmOffset
-                               : modulator_feedback_pm * previous_sample +
-                                     kPmOffset);
+        const float modulator = FmSine<route != PHASE>(
+            modulator_phase, route == PHASE
+                ? modulator_feedback_pm * previous_sample + kPmOffset
+                : kPmOffset);
         const float carrier = FmSine(carrier_phase,
                                      amount_pm * modulator + kPmOffset);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
@@ -178,7 +180,7 @@ __attribute__((noinline)) void FMEngine::RenderRun(
       accumulate(carrier_head, carrier_tail, j, samples[j]);
     }
     const uint32_t sub_increment = carrier_increment >> 1;
-    if (with_sub) {
+    if (route == NONE ? aux != nullptr : with_sub) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
       // Finish the carrier FIR before the sub lookups to limit spills.
       __asm__ volatile("" : "+r"(carrier_head), "+r"(carrier_tail),
@@ -207,7 +209,7 @@ __attribute__((noinline)) void FMEngine::RenderRun(
   sub_phase_ = sub_phase;
   previous_sample_ = previous_sample;
   carrier_fir_ = carrier_head;
-  sub_fir_ = with_sub ? sub_head : 0.0f;
+  sub_fir_ = sub_head;
 }
 
 void FMEngine::Render(
@@ -276,19 +278,29 @@ void FMEngine::Render(
       holds(previous_amount_, amount_modulation.subsample(1.0f)) &&
       holds(previous_feedback_, feedback_modulation.subsample(1.0f));
   const bool render_sub = !(parameters.skip & ENGINE_SKIP_AUX);
+  // For |feedback| < 2^-13, even allowing |previous_sample| up to 2,
+  // the frequency multiplier changes by less than 2^-26 (half a step
+  // below 1). The PM offset changes by less than 1 (half a step is 64).
+  // Both round away. Keep the filter running for later feedback changes.
+  if (held && size && __builtin_fabsf(previous_feedback_) < 1.0f / 8192.0f) {
+    FMControls c;
+    next_controls(&c);
+    RenderRun<NONE>(c, out, render_sub ? aux : nullptr, size);
+    return;
+  }
   const size_t run = held ? size : 1;
   for (size_t i = 0; i < size; i += run) {
     FMControls c;
     if (next_controls(&c)) {
       if (render_sub) {
-        RenderRun<true, true>(c, out + i, aux + i, run);
+        RenderRun<FREQUENCY, true>(c, out + i, aux + i, run);
       } else {
-        RenderRun<true, false>(c, out + i, aux + i, run);
+        RenderRun<FREQUENCY, false>(c, out + i, aux + i, run);
       }
     } else if (render_sub) {
-      RenderRun<false, true>(c, out + i, aux + i, run);
+      RenderRun<PHASE, true>(c, out + i, aux + i, run);
     } else {
-      RenderRun<false, false>(c, out + i, aux + i, run);
+      RenderRun<PHASE, false>(c, out + i, aux + i, run);
     }
   }
 }

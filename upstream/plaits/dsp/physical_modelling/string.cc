@@ -67,14 +67,15 @@ void String::Reset() {
 // Hoisting the shared controls changes how LLVM groups products and
 // sums. Keep the target's rounded intermediates explicit, including the
 // two pitch table factors that multiply each voice's own f0.
-String::Parameters::Parameters(float amount, float b, float damping)
-    : non_linearity(amount), brightness(b) {
+void String::Parameters::Update(float amount, float b, float damping) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang fp reassociate(off)
   float cutoff = min((b * 24.0f + 12.0f) + damping * damping * 60.0f, 84.0f);
 #else
   float cutoff = min(12.0f + damping * damping * 60.0f + b * 24.0f, 84.0f);
 #endif
+  non_linearity = amount;
+  brightness = b;
   // SemitonesToRatio, before the infinite-decay crossfade.
   float pitch = cutoff + 128.0f;
   MAKE_INTEGRAL_FRACTIONAL(pitch)

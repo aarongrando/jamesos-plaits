@@ -69,7 +69,10 @@ class SpeechEngine : public Engine {
   LPCSpeechSynthController lpc_speech_synth_controller_;
   LPCSpeechSynthWordBank lpc_speech_synth_word_bank_;
   
-  float* temp_buffer_[2];
+  // The word bank and one run fill the arena. Keep the other channel
+  // in the storage shared by the engines.
+  float* temp_aux_;
+  float temp_out_[kMaxRunSize];
   float prosody_amount_;
   float speed_;
   

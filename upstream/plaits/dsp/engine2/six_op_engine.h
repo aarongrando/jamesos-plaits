@@ -103,7 +103,9 @@ class SixOpEngine : public Engine {
   
  private:
   stmlib::HysteresisQuantizer2 patch_index_quantizer_;
+#if !FM1_PLAITS_DIRECT_OUTPUT || UINTPTR_MAX > UINT32_MAX
   fm::Algorithms<6> algorithms_;
+#endif
   fm::Patch* patches_;
 #if FM1_SIX_OP_PACK_BANKS
   struct BankCache {

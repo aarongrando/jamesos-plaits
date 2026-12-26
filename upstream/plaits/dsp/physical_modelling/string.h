@@ -59,7 +59,11 @@ class String {
 
   // Pitch-independent part of the per-block resonator setup.
   struct Parameters {
-    Parameters(float amount, float brightness, float damping);
+    Parameters() { }
+    Parameters(float amount, float brightness, float damping) {
+      Update(amount, brightness, damping);
+    }
+    void Update(float amount, float brightness, float damping);
 
     float non_linearity;
     float brightness;

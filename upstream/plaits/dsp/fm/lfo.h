@@ -173,6 +173,10 @@ class Lfo {
     return FiniteMax(0.0f, (delay_phase_ - 0.5f) * 2.0f);
   }
   
+  inline bool modulated() const {
+    return delay_phase_ > 0.5f && (pitch_mod_depth_ != 0.0f || amp_mod_depth_ != 0.0f);
+  }
+
   inline float pitch_mod() const {
     return (value_ - 0.5f) * delay_ramp() * pitch_mod_depth_;
   }

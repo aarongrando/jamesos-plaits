@@ -230,6 +230,7 @@ class Voice {
     size_t chunk;         // frames per engine call: 12 or 24
     bool gate;
     bool low_first;       // the first chunk rendered sees the gate low
+    bool held = false;    // same four controls as the last rendered chunk
   };
   /* Write n mixed 16-bit samples. The controls hold for the whole request.
    * Returns the number of engine chunks rendered; frames of the last one
@@ -291,7 +292,6 @@ class Voice {
     NoiseEngine noise;
     ParticleEngine particle;
     StringEngine string;
-    ModalEngine modal;
     BassDrumEngine bass_drum;
     SnareDrumEngine snare_drum;
     HiHatEngine hi_hat;
@@ -304,7 +304,6 @@ class Voice {
   } engine_storage_;
   Engine* active_engine_;
   stmlib::BufferAllocator* allocator_;
-  PostProcessingSettings model_post_processing_[kMaxEngines];
 
   stmlib::HysteresisQuantizer2 engine_quantizer_;
   
@@ -340,8 +339,8 @@ class Voice {
   ChannelPostProcessor aux_post_processor_;
   
 #if FM1_PLAITS_DIRECT_OUTPUT
-  float out_buffer_[kRawFrames];
-  float aux_buffer_[kRawFrames];
+  // OUT and AUX share one array so a pointer into OUT can also index AUX.
+  float raw_buffer_[2 * kRawFrames];
 
   /* What RenderDirect has prepared for the chunks of this engine. */
   enum DirectState {
@@ -362,8 +361,9 @@ class Voice {
   uint8_t limited_outputs_;   // ENGINE_SKIP_* bits of outputs with a limiter
   uint8_t silenced_outputs_;  // back in the mix, not yet rendered
   uint8_t trigger_history_;   // bit k: the trigger k chunks ago
-  uint8_t raw_position_;      // the queued frames of the raw buffers
-  uint8_t raw_end_;
+  uint16_t raw_position_;      // the queued frames of the raw buffers
+  uint16_t raw_end_;
+  uint8_t held_chunks_;       // rendered with the present controls, up to 2
   bool chunk_enveloped_;
   bool chunk_moving_;         // a gate gain moves during the chunk
   bool chunk_twin_;           // the engine wrote the same signal to both

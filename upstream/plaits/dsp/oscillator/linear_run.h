@@ -30,7 +30,7 @@ static inline __attribute__((always_inline)) uint32_t FloatBits(float x) {
 // The value after n rounded additions of a positive increment. All of them
 // add the same amount while the phase stays inside one binade: a tie can
 // only change the parity, hence the amount, of the first one.
-static inline __attribute__((noinline)) float AdvancePhase(
+static inline __attribute__((always_inline)) float AdvancePhase(
     float phase, float increment, size_t n) {
   if (n >= 6) {
     const float first = RoundedSum(phase, increment);
@@ -55,7 +55,7 @@ static inline __attribute__((noinline)) float AdvancePhase(
 // phase on. Returns the phase after them. The line restarts from the phase
 // every twelve frames, which bounds the rounding of its additions.
 template<bool add>
-static __attribute__((noinline)) float RenderLine(
+static __attribute__((always_inline)) float RenderLine(
     float phase, float increment, float base, float gain, float offset,
     float* out, size_t n) {
   while (n) {

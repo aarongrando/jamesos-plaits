@@ -49,7 +49,8 @@ class ClockedNoise {
     frequency_ = 0.001f;
   }
 
-  void Render(bool sync, float frequency, float* out, size_t size) {
+  __attribute__((always_inline)) void Render(
+      bool sync, float frequency, float* out, size_t size) {
     frequency = FiniteClamp(frequency, 0.0f, 1.0f);
     
     const float previous = frequency_;

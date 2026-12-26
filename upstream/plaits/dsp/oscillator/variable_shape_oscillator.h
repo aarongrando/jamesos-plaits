@@ -52,13 +52,6 @@
 #define FM1_PLAITS_VCF_RAM_CODE
 #endif
 
-/* Free-running audio render (the Analog VCF's two oscillators): decide once
- * per call whether every control holds its stored value. If so, run the held
- * loop (RenderHeld, placed with the caller); if not, run the plain
- * interpolated loop as its own function in ordinary XIP code, reached through
- * a register-indirect call. 0 restores the single merged loop (kQuietRun).
- * Same float operations either way. */
-
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
@@ -160,25 +153,11 @@ class VariableShapeOscillator {
                       (!enable_sync && !output_phase),
                   "constant-shape hoist is only valid for free-running audio");
     if (!enable_sync && !output_phase && !hoist_constant_shape_controls) {
-      // Control conditioning of RenderImpl, on copies: the moving path
-      // below receives the original arguments and conditions them itself.
-      const float held_frequency = FiniteMin(frequency, kMaxFrequency);
-      const float held_pw = FiniteClamp(pw, held_frequency * 2.0f,
-          1.0f - 2.0f * held_frequency);
-      if (size && Holds(slave_frequency_, held_frequency, size) &&
-          Holds(pw_, held_pw, size) && Holds(waveshape_, waveshape, size)) {
-        auto render = &RenderHeld<false>;
-        __asm__ volatile("" : "+r"(render));
-        render(this, RUN_WRITE, 1.0f, out, size);
-        return;
+      if (!TryHeld<false>(this, master_frequency, frequency, pw, waveshape,
+                          RUN_WRITE, 1.0f, out, size)) {
+        RenderMovingXip(this, master_frequency, frequency, pw, waveshape,
+                        phase_modulation_amount, out, size);
       }
-      // The moving loop lives in XIP; this function may be relocated to RAM,
-      // out of direct call range, so the address goes through a register.
-      void (*moving)(VariableShapeOscillator*, float, float, float, float,
-                     float, float*, size_t) = &RenderMovingXip;
-      __asm__ volatile("" : "+r"(moving));
-      moving(this, master_frequency, frequency, pw, waveshape,
-             phase_modulation_amount, out, size);
       return;
     }
     RenderImpl<enable_sync, output_phase, hoist_constant_shape_controls, false,
@@ -224,7 +203,7 @@ class VariableShapeOscillator {
       // 24 samples.
       auto run = [&](bool descending)
           __attribute__((always_inline)) {
-#pragma clang loop unroll_count(3)
+#pragma clang loop unroll(disable)
         for (size_t i = 0; i < 24; ++i) {
           {
 #pragma clang fp reassociate(off)
@@ -321,26 +300,23 @@ class VariableShapeOscillator {
         master_limit = BinadeEnd(mp);
         slave_limit = FiniteMin(slave_limit, BinadeEnd(sp));
       }
-      // The margin covers the rounding of 96 additions and of this bound.
+      // 264 additions below one round by at most 264 * 2^-25.
+      // Leave room also for rounding the bound and the reciprocal.
       const float steps = FiniteMin(
           FiniteMin((master_limit - 0.00001f - mp) * per_master,
                     (slave_limit - 0.00001f - sp) * per_slave),
           static_cast<float>(size));
-      size_t n = steps < 4.0f || (high_ && sp < pw)
+      size_t n = steps < 2.0f || (high_ && sp < pw)
           ? 0 : static_cast<size_t>(static_cast<int32_t>(steps)) >> 1;
       if (n > frames) n = frames;
       if (!n) {
-        float phase[4];
-        n = frames < 2 ? frames : 2;
-        stmlib::ParameterInterpolator phase_modulation(
-            &phase_modulation_, amount, size);
+        float phase[2];
+        n = 1;
         RenderPhaseDistortionLoop<enable_sync, true>(
-            nullptr, nullptr, nullptr, &phase_modulation, slope_up,
-            slope_down, phase, 2 * n);
-        for (size_t i = 0; i < n; ++i) {
-          out[i] = 0.5f * (SinePhaseWord<true>(word(phase[2 * i] * kUnits)) +
-              SinePhaseWord<true>(word(phase[2 * i + 1] * kUnits)));
-        }
+            nullptr, nullptr, nullptr, nullptr, slope_up,
+            slope_down, phase, 2);
+        *out = 0.5f * (SinePhaseWord<true>(word(phase[0] * kUnits)) +
+                       SinePhaseWord<true>(word(phase[1] * kUnits)));
       } else {
         const float gain = high_ ? -slope_down : slope_up;
         const float offset = high_ ? 1.0f + pw * slope_down : 0.0f;
@@ -382,6 +358,12 @@ class VariableShapeOscillator {
     return true;
   }
 
+  // The VCF has already ruled out a held block in TryHeld.
+  void RenderMovingVcf(float frequency, float pw, float waveshape,
+                       float* out, size_t size) {
+    RenderMovingXip(this, 0.0f, frequency, pw, waveshape, 0.0f, out, size);
+  }
+
   // Dual Wave runs three synced oscillators. See TryHeld for held controls.
   void RenderDualWave(float master_frequency, float frequency, float pw,
                       float waveshape, float* out, size_t size) {
@@ -392,7 +374,7 @@ class VariableShapeOscillator {
   // Render, add or skip a scaled block whose controls all hold their stored
   // values. Returns false, with nothing rendered, if one of them moves.
   template<bool enable_sync>
-  static __attribute__((noinline)) bool TryHeld(
+  static __attribute__((always_inline)) inline bool TryHeld(
       VariableShapeOscillator* self, float master_frequency, float frequency,
       float pw, float waveshape, RunMode mode, float gain, float* out,
       size_t size) {
@@ -441,8 +423,6 @@ class VariableShapeOscillator {
   }
 
  private:
-  // Always inlined: a caller relocated to RAM cannot reach an XIP copy with
-  // a direct call.
   static __attribute__((always_inline)) inline bool Holds(
       float current, float target, size_t size) {
     const float first = current + (target - current) / static_cast<float>(size);
@@ -512,7 +492,6 @@ class VariableShapeOscillator {
 #endif
 
   // Free-running audio with moving controls.
-  // Never inlined, so it keeps its own (XIP) section.
   static __attribute__((noinline)) void RenderMovingXip(
       VariableShapeOscillator* self, float master_frequency, float frequency,
       float pw, float waveshape, float phase_modulation_amount, float* out,
@@ -640,7 +619,7 @@ class VariableShapeOscillator {
 
     do {
       // Frames that stay clear of the next reset and of the next edge, with
-      // a margin for the rounding of 48 additions and of this bound.
+      // a margin for rounding up to kMaxRunSize additions and this bound.
       float steps = ((high ? 1.0f : pw) - 0.00001f - slave_phase) * per_slave;
       if (enable_sync) {
         steps = FiniteMin(steps,
@@ -1178,6 +1157,9 @@ class VariableShapeOscillator {
     const float held_pw = pw_;
 
     float* const end = out + size;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
     while (out != end) {
       bool reset = false;
       bool transition_during_reset = false;
@@ -1290,7 +1272,8 @@ class VariableShapeOscillator {
       }
 
       float phasor = master_phase;
-      const float phase_modulation = phase_modulation_p->Next();
+      const float phase_modulation =
+          steady ? phase_modulation_ : phase_modulation_p->Next();
       if (enable_sync) {
         const float w = 4.0f * (1.0f - master_phase) * master_phase;
         const float p2 = phasor * phasor;
@@ -1388,20 +1371,6 @@ class VariableShapeOscillator {
 #undef PLAITS_VSO_MAX
 #undef PLAITS_VSO_VCF_INLINE
 
-/* With RAM placement enabled, keep only the free-running, non-phase-output
- * instantiation in the dedicated translation unit below. Other template
- * modes remain ordinary XIP code. */
-#if FM1_PLAITS_VCF_RENDER_RAM
-extern template void VariableShapeOscillator::Render<false, false, false>(
-    float master_frequency,
-    float frequency,
-    float pw,
-    float waveshape,
-    float phase_modulation_amount,
-    float* out,
-    size_t size);
-#endif
-  
 }  // namespace plaits
 
 #endif  // PLAITS_DSP_OSCILLATOR_VARIABLE_SHAPE_OSCILLATOR_H_

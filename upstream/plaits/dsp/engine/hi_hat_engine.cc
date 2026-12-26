@@ -130,25 +130,25 @@ void HiHatEngine::Render(
         temp_buffer_, temp_buffer_ + size, aux, size);
   }
   // The hats take turns drawing from the random sequence.
+  HatNoise noise(f0, parameters.harmonics);
   const size_t block = parameters.in_blocks ? kBlockSize : size;
   for (size_t i = 0; i < size; i += block) {
     const float before = hi_hat_1_.noise_clock();
     if (read[0]) {
       hi_hat_1_.RenderNoise(
-          sustain, parameters.accent, f0, decay, coefficients,
-          parameters.harmonics, out + i, block);
+          sustain, parameters.accent, decay, coefficients, noise, out + i, block);
     } else {
-      hi_hat_1_.SkipRender(f0, parameters.harmonics, block);
+      hi_hat_1_.SkipRender(noise, block);
     }
     if (read[1]) {
       hi_hat_2_.RenderNoise(
-          sustain, parameters.accent, f0, decay, coefficients,
-          parameters.harmonics, aux + i, block);
+          sustain, parameters.accent, decay, coefficients, noise, aux + i, block);
     } else {
       hi_hat_2_.SkipRender(
-          f0, parameters.harmonics, block, before, hi_hat_1_.noise_clock());
+          noise, block, before, hi_hat_1_.noise_clock());
     }
   }
+  Random::Seed(noise.rng);
   if (read[0]) hi_hat_1_.RenderHighPass(out, size);
   if (read[1]) hi_hat_2_.RenderHighPass(aux, size);
 #if FM1_DRUM_PROFILE

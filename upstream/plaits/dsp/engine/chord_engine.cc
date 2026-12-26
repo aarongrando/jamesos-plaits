@@ -112,22 +112,23 @@ void ChordEngine::Render(
   }
 
   // Check the filtered controls and the quantized chord each block.
-  // A hit reuses only the settled ramps. All voices still render in
-  // order and any new target takes the ordinary path.
+  // A hit reuses only the settled ramps. New targets take the ordinary path.
   steady = false;
   if (__builtin_expect(settled_ &&
       settled_note_ == parameters.note && settled_morph_ == morph_lp_ &&
       settled_chord_ == chords_.chord_index() &&
       settled_timbre_ == timbre_lp_, 0)) {
     steady = true;
+    if (settled_divide_) {
+      StringSynthOscillator::RenderVoices(
+          divide_down_voice_, settled_divide_, settled_aux_,
+          NULL, NULL, NULL, out, aux, size);
+    }
     for (int note = 0; note < kChordNumVoices; ++note) {
       const int bit = 1 << note;
-      float* destination = bit & settled_aux_ ? aux : out;
       if (bit & settled_wave_) {
-        wavetable_voice_[note].RenderSettled(wavetable, destination, size);
-      }
-      if (bit & settled_divide_) {
-        divide_down_voice_[note].RenderSettled(destination, size);
+        wavetable_voice_[note].RenderSettled(
+            wavetable, bit & settled_aux_ ? aux : out, size);
       }
     }
   } else {
@@ -135,7 +136,6 @@ void ChordEngine::Render(
     int wave_mask = 0;
     int divide_mask = 0;
     StringSynthOscillator::Drawbars drawbars;
-    float note_amplitudes[kChordNumVoices];
 
     // Outside the five staggered crossfades all notes use one oscillator
     // family. Leave a rounding margin beyond the last fade (0.55 + 0.02).
@@ -146,68 +146,75 @@ void ChordEngine::Render(
           registration * (kRegistrationTableSize - 1.001f), registrations);
     }
 
-    float ratios[kChordNumVoices];
-    int aux_note_mask = chords_.ComputeChordInversion(
-        timbre_lp_,
-        ratios,
-        note_amplitudes);
+    // Start with ratios and note amplitudes, then scale them in place.
+    float frequency[kChordNumVoices];
+    float wavetable_gain[kChordNumVoices];
+    const int aux_note_mask = chords_.ComputeChordInversion(
+        timbre_lp_, frequency, wavetable_gain);
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Keep the target's pitch rounding. Apply the detune to the whole
+    // semitone before multiplying by the fractional pitch and chord ratio.
+    float f0;
+    {
+#pragma clang fp reassociate(off)
+      const float note = FiniteClamp(parameters.note - 9.0f, -128.0f, 127.0f);
+      const int cell = static_cast<int>((note + 128.0f) * 256.0f);
+      f0 = (a0 * 0.25f * 0.998f) * lut_pitch_ratio_high[cell >> 8] *
+          lut_pitch_ratio_low[cell & 255];
+    }
+#else
     const float f0 = NoteToFrequency(parameters.note) * 0.998f;
+#endif
     const float waveform = FiniteMax((morph_lp_ - 0.535f) * 2.15f, 0.0f);
 
-    enum Blend { DIVIDE_ONLY, MIXED, WAVE_ONLY };
-    const auto render = [&](Blend blend) __attribute__((always_inline)) {
-      const bool wave_only = blend == WAVE_ONLY;
-      const bool divide_only = blend == DIVIDE_ONLY;
-      for (int note = 0; note < kChordNumVoices; ++note) {
-        float wavetable_amount = wave_only ? 1.0f : divide_only ? 0.0f :
-            50.0f * (morph_lp_ - fade_point[note]);
-        if (blend == MIXED) {
-          wavetable_amount = FiniteClamp(wavetable_amount, 0.0f, 1.0f);
-        }
-
-        float divide_down_amount = 1.0f - wavetable_amount;
-        float* destination = (1 << note) & aux_note_mask ? aux : out;
-
-        float note_f0 = f0 * ratios[note];
+    const auto note_pitch = [&](int note) __attribute__((always_inline)) {
+      float note_f0 = f0 * frequency[note];
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // Round the note pitch before applying the wavetable detune.
-        if (wave_only) __asm__("" : "+r"(note_f0));
+      // Round the note pitch before applying the wavetable detune.
+      __asm__("" : "+r"(note_f0));
 #endif
-        float divide_down_gain = 4.0f - note_f0 * 32.0f;
-        divide_down_gain = FiniteClamp(divide_down_gain, 0.0f, 1.0f);
-        divide_down_amount *= divide_down_gain;
-
-        if (wavetable_amount) {
-          wave_mask |= 1 << note;
-          settled &= wavetable_voice_[note].RenderChord(
-              note_f0 * 1.004f,
-              note_amplitudes[note] * wavetable_amount,
-              waveform,
-              wavetable,
-              destination,
-              size);
-        }
-
-        if (!wave_only && divide_down_amount) {
-          divide_mask |= 1 << note;
-          settled &= divide_down_voice_[note].RenderPrepared(
-              note_f0,
-              &drawbars,
-              note_amplitudes[note] * divide_down_amount,
-              destination,
-              size);
-        }
-      }
+      return note_f0;
     };
-    if (wavetable_only) {
-      render(WAVE_ONLY);
-    } else if (morph_lp_ <= 0.47f) {
-      render(DIVIDE_ONLY);
-    } else {
-      render(MIXED);
-    }
+    const auto render_wave = [&](int note, float note_f0)
+        __attribute__((always_inline)) {
+      settled &= wavetable_voice_[note].RenderChord(
+          note_f0 * 1.004f, wavetable_gain[note], waveform, wavetable,
+          (1 << note) & aux_note_mask ? aux : out, size);
+    };
 
+    if (wavetable_only) {
+      // No string mix needs the pitches. Apply the wavetable detune
+      // directly, with the same rounding as the original wave-only path.
+      wave_mask = (1 << kChordNumVoices) - 1;
+      for (int note = 0; note < kChordNumVoices; ++note) {
+        render_wave(note, note_pitch(note));
+      }
+    } else {
+      float divide_down_gain[kChordNumVoices];
+      for (int note = 0; note < kChordNumVoices; ++note) {
+        const float note_f0 = note_pitch(note);
+        frequency[note] = note_f0;
+        const float wavetable_amount = FiniteClamp(
+            50.0f * (morph_lp_ - fade_point[note]), 0.0f, 1.0f);
+        const float divide_down_amount = (1.0f - wavetable_amount) *
+            FiniteClamp(4.0f - note_f0 * 32.0f, 0.0f, 1.0f);
+        if (wavetable_amount) wave_mask |= 1 << note;
+        if (divide_down_amount) divide_mask |= 1 << note;
+        const float amplitude = wavetable_gain[note];
+        wavetable_gain[note] = amplitude * wavetable_amount;
+        divide_down_gain[note] = amplitude * divide_down_amount;
+      }
+      // The string voices need silent outputs, so they come first.
+      if (divide_mask) {
+        settled = StringSynthOscillator::RenderVoices(
+            divide_down_voice_, divide_mask, aux_note_mask,
+            frequency, divide_down_gain, &drawbars, out, aux, size);
+      }
+      for (int note = 0; note < kChordNumVoices; ++note) {
+        if (wave_mask & (1 << note)) render_wave(note, frequency[note]);
+      }
+    }
     settled_ = settled;
     if (settled) {
       settled_note_ = parameters.note;

@@ -98,14 +98,14 @@ struct PlaitsState {
       : allocator(arena, arena_bytes), random_state(seed ? seed : 1u),
         model(0), pitch_q7(69 * 128), timbre_q15(0),
         morph_q15(0), harmonics_q15(0), velocity(127), gate(0),
-        fifo_count(0), phase_q16(0), quiet_frames(kQuietFrames),
+        phase_q16(0), quiet_frames(kQuietFrames),
         last_rendered_gate(0), retrigger_low_pending(0), arena_capacity(arena_bytes) {
 #else
   explicit PlaitsState(uint32_t seed)
       : allocator(arena, sizeof(arena)), random_state(seed ? seed : 1u),
         model(0), pitch_q7(69 * 128), timbre_q15(0),
         morph_q15(0), harmonics_q15(0), velocity(127), gate(0),
-        fifo_count(0), phase_q16(0), quiet_frames(kQuietFrames),
+        phase_q16(0), quiet_frames(kQuietFrames),
         last_rendered_gate(0), retrigger_low_pending(0) {
 #endif
 #if FM1_PLAITS_CACHE_FLOAT_CONTROLS
@@ -140,7 +140,11 @@ struct PlaitsState {
 #endif
   uint32_t velocity;
   uint32_t gate;
-  uint32_t fifo_count;
+#if FM1_PLAITS_DIRECT_OUTPUT
+  bool controls_moved = true;  // cleared only after rendering a new chunk
+#else
+  uint32_t fifo_count = 0;
+#endif
   uint32_t phase_q16;
   uint32_t quiet_frames;
 #if BR_POLY_SUPPORT
@@ -178,6 +182,8 @@ inline uint32_t RenderFramesForModel(uint32_t model) {
 static_assert(((sizeof(PlaitsState) + 7u) & ~size_t(7u)) + 16384u <= PLAITS_STATE_BYTES,
               "increase PLAITS_STATE_BYTES for the Plaits reference state");
 #if defined(FM1_DEVICE) && defined(FM1_PATTERN_DEVICE) && FM1_PATTERN_DEVICE
+static_assert(sizeof(PlaitsState) <= 4096u,
+              "the fixed Plaits chord voice header is 4096 bytes");
 static_assert(6u * (((sizeof(PlaitsState) + 7u) & ~size_t(7u)) + 8192u) <= 4u * PLAITS_STATE_BYTES,
               "six compact voices do not fit the four existing DSP slots");
 #endif
@@ -266,7 +272,18 @@ __attribute__((always_inline)) inline void UpdateControls(
   if (morph_q15 > 32767u) morph_q15 = 32767u;
   if (harmonics_q15 > 32767u) harmonics_q15 = 32767u;
   s->model = model;
-#if FM1_PLAITS_CACHE_FLOAT_CONTROLS
+#if FM1_PLAITS_DIRECT_OUTPUT
+  // A request can apply new controls without consuming a new engine chunk.
+  if (s->pitch_q7 == pitch_q7 && s->timbre_q15 == timbre_q15 &&
+      s->morph_q15 == morph_q15 && s->harmonics_q15 == harmonics_q15) return;
+  s->controls_moved = true;
+#endif
+#if FM1_PLAITS_CACHE_FLOAT_CONTROLS && FM1_PLAITS_DIRECT_OUTPUT
+  s->note = PitchQ7(pitch_q7);
+  s->timbre = UnitQ15(timbre_q15);
+  s->morph = UnitQ15(morph_q15);
+  s->harmonics = UnitQ15(harmonics_q15);
+#elif FM1_PLAITS_CACHE_FLOAT_CONTROLS
   if (s->pitch_q7 != pitch_q7) s->note = PitchQ7(pitch_q7);
   if (s->timbre_q15 != timbre_q15) s->timbre = UnitQ15(timbre_q15);
   if (s->morph_q15 != morph_q15) s->morph = UnitQ15(morph_q15);
@@ -520,6 +537,7 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
   request.chunk = RenderFramesForModel(s->model);
   request.gate = s->gate != 0u;
   request.low_first = s->retrigger_low_pending != 0u;
+  request.held = !s->controls_moved;
   // The random sequence belongs to the voice; the caller's is put back.
   const uint32_t previous_rng = stmlib::Random::state();
   stmlib::Random::Seed(s->random_state);
@@ -530,6 +548,7 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
     s->last_rendered_gate =
         request.gate && !(request.low_first && chunks == 1u) ? 1u : 0u;
     s->retrigger_low_pending = 0u;
+    s->controls_moved = false;
   }
   if (!s->gate) {
     s->quiet_frames += n;

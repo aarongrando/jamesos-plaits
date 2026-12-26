@@ -101,6 +101,13 @@ inline float InterpolateIntegratedWave(
 
 #define DIFFERENTIATE_WAVE_DATA
 
+const int kBankSamples = 64 * (128 + 4);
+#ifdef DIFFERENTIATE_WAVE_DATA
+const float kTerrainScale = 1.0f / 1024.0f;
+#else
+const float kTerrainScale = 1.0f / 32768.0f;
+#endif
+
 // Keep the overshoot path out of the per-sample lookup.
 static __attribute__((noinline)) float TerrainEdge(
     int offset, float sample) {
@@ -111,13 +118,14 @@ static __attribute__((noinline)) float TerrainEdge(
   const int16_t* last = wav_integrated_waves + end_row * table_size_full;
   const float position = min(max(sample, 0.0f), float(table_size));
   MAKE_INTEGRAL_FRACTIONAL(position);
-  return InterpolateIntegratedWave(
-      last, position_integral, position_fractional) * (1.0f / 1024.0f);
+  // The edge always uses differentiated data, even in integrated mode.
+  return InterpolateIntegratedWave(last, position_integral, position_fractional) *
+      ((1.0f / 1024.0f) / kTerrainScale);
 }
 
 // Lookup from the wavetable data re-interpreted as a terrain. :facepalm:
 inline __attribute__((always_inline)) float TerrainLookupWT(
-    float x, float y, int bank) {
+    float x, float y, int bank_offset) {
   const int table_size = 128;
   const int table_size_full = table_size + 4;  // Includes 4 wrapped samples
   const int num_waves = 64;
@@ -136,11 +144,11 @@ inline __attribute__((always_inline)) float TerrainLookupWT(
   // the coordinates before either three-sample stencil is loaded.
   int start = wt_integral * table_size_full;
   __asm__("" : "+r"(start));
-  start += bank * num_waves * table_size_full;
+  start += bank_offset;
   const int offset = start + sample_integral;
   __asm__("" : : "r"(sample_fractional), "r"(wt_fractional));
 #else
-  const int start = (bank * num_waves + wt_integral) * table_size_full;
+  const int start = bank_offset + wt_integral * table_size_full;
   const int offset = start + sample_integral;
 #endif
   if (__builtin_expect(static_cast<unsigned>(offset) >
@@ -150,7 +158,6 @@ inline __attribute__((always_inline)) float TerrainLookupWT(
   const int16_t* waves = wav_integrated_waves + offset;
   
 #if defined(DIFFERENTIATE_WAVE_DATA) && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  const float value_scale = 1.0f / 1024.0f;
   // Differences of three int16 samples fit exactly in both int32 and float.
   // The second row in the R3 mix subtracts the rounded first row before
   // adding its own interpolation term. Preserve that order.
@@ -164,45 +171,60 @@ inline __attribute__((always_inline)) float TerrainLookupWT(
   float low = float(d) + float(dd) * sample_fractional;
   float delta = float(b[1]) - (low + float(b[0]));
   __asm__("" : "+r"(delta));
-  return (low + (delta + float(db) * sample_fractional) * wt_fractional) *
-      value_scale;
+  return low + (delta + float(db) * sample_fractional) * wt_fractional;
 #else
   float xy[2];
 #ifdef DIFFERENTIATE_WAVE_DATA
-  const float value_scale = 1.0f / 1024.0f;
   xy[0] = InterpolateIntegratedWave(waves, 0, sample_fractional);
   waves += table_size_full;
   xy[1] = InterpolateIntegratedWave(waves, 0, sample_fractional);
 #else
-  const float value_scale = 1.0f / 32768.0f;
   xy[0] = InterpolateWave(waves, 0, sample_fractional);
   waves += table_size_full;
   xy[1] = InterpolateWave(waves, 0, sample_fractional);
 #endif  // DIFFERENTIATE_WAVE_DATA
-  return (xy[0] + (xy[1] - xy[0]) * wt_fractional) * value_scale;
+  return xy[0] + (xy[1] - xy[0]) * wt_fractional;
 #endif
 }
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_SIX_OP_SINE_SLOPE_TABLE && FM1_PLAITS_SCALE_SINE_SLOPES && \
+    !FM1_SIX_OP_SINE_SLOPE_TEST
+#define PLAITS_TERRAIN_SLOPES 1
+#else
+#define PLAITS_TERRAIN_SLOPES 0
+#endif
+
 // With positive phase and a power-of-two table size, scaling before
 // wrapping preserves the fractional cell position exactly.
-inline float TerrainSine(float phase, float* delta = nullptr) {
+inline float TerrainSine(
+    float phase, float* delta = nullptr, bool use_slopes = false) {
   const float cell = phase * kSineLUTSize;
   MAKE_INTEGRAL_FRACTIONAL(cell);
   const int index = cell_integral & ((1 << kSineLUTBits) - 1);
   const float a = lut_sine[index];
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Use two constant bases for adjacent samples of the same cell.
-  const float* second = lut_sine + 1;
-  __asm__("" : "+r"(second));
-  const float b = second[index];
-#else
-  const float b = lut_sine[index + 1];
+  float term;
+#if PLAITS_TERRAIN_SLOPES
+  if (use_slopes) {
+    // Share surface 4's slope table base. Scaling the signed fraction
+    // by a power of two also preserves extrapolation on overshoot.
+    float scaled = cell_fractional * 4294967296.0f;
+    __asm__("" : "+r"(scaled));
+    term = fm1_sine_slopes[index] * scaled;
+  } else
 #endif
+  {
+    const float* second = lut_sine + 1;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    __asm__("" : "+r"(second));
+#endif
+    term = (second[index] - a) * cell_fractional;
+  }
   if (delta) {
-    *delta = (b - a) * cell_fractional;
+    *delta = term;
     return a;
   }
-  return a + (b - a) * cell_fractional;
+  return a + term;
 }
 
 // A fast jump between terrains can push the auxiliary phase below zero.
@@ -213,18 +235,10 @@ static __attribute__((noinline)) float WrapNegative(float phase) {
   return phase < 0.0f ? phase + 1.0f : phase;
 }
 
-inline float TerrainAuxSine(float phase) {
+inline float TerrainAuxSine(float phase, bool use_slopes = false) {
   if (__builtin_expect(phase < 0.0f, 0)) phase = WrapNegative(phase);
-  return TerrainSine(phase);
+  return TerrainSine(phase, nullptr, use_slopes);
 }
-
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
-    FM1_SIX_OP_SINE_SLOPE_TABLE && FM1_PLAITS_SCALE_SINE_SLOPES && \
-    !FM1_SIX_OP_SINE_SLOPE_TEST
-#define PLAITS_TERRAIN_SLOPES 1
-#else
-#define PLAITS_TERRAIN_SLOPES 0
-#endif
 
 // The outer sine on surfaces 1 and 2 has an offset of 4, with a
 // displacement bounded by 0.159 / 0.2 times the inner sine. Even a
@@ -291,7 +305,7 @@ inline float Terrain(float x, float y, const int8_t* user_terrain,
 #endif
         const float xys = (x - 0.25f) * (y + 0.25f);
         return TerrainSine(
-            k + xy / (2.0f + __builtin_fabsf(5.0f * xys)) * 6.366f, delta);
+            k + xy / (2.0f + __builtin_fabsf(5.0f * xys)) * 6.366f, delta, true);
       }
       break;
     case 4:
@@ -333,7 +347,8 @@ inline float Terrain(float x, float y, const int8_t* user_terrain,
     case 6:
     case 7:
       {
-        return TerrainLookupWT(x, y, 2 - (terrain_index - 5));
+        return TerrainLookupWT(x, y, (7 - terrain_index) * kBankSamples) *
+            kTerrainScale;
       }
       break;
     case 8:
@@ -350,6 +365,7 @@ struct Place {
   float x_offset;
   float x_scale;
   float z_fractional;
+  int bank_offset;
 };
 
 // Renders samples at one place between the surfaces lo and lo + 1, both
@@ -373,6 +389,7 @@ __attribute__((noinline)) void RenderPair(
   const float x_offset = place.x_offset;
   const float x_scale = place.x_scale;
   const float z_fractional = place.z_fractional;
+  const int bank = place.bank_offset;
 
   for (size_t i = 0; i < size; ++i) {
     const float x0 = path_x[2 * i] * x_scale + x_offset;
@@ -384,23 +401,24 @@ __attribute__((noinline)) void RenderPair(
     // Share the rounded path coordinates across both surfaces.
     __asm__("" : : "r"(x0), "r"(x1));
 #endif
-    const float low0 = Terrain<lo>(x0, y0, user_terrain);
-    // Keep the two wavetable banks of one position together so both
-    // lookups can share the coordinate conversion and sample fractions.
-    float low1, high0;
     // R3 mixes the upper surface's base and its interpolation term at
     // different points. Keep those roundings with the shorter lookups.
     constexpr bool separate = PLAITS_TERRAIN_SLOPES && lo >= 1 && lo <= 3;
     float term0, term1;
-    if (lo >= 5) {
-      high0 = Terrain<lo + 1>(x0, y0, user_terrain);
-      low1 = Terrain<lo>(x1, y1, user_terrain);
+    float low0, low1, high0, high1;
+    if (lo == 5) {
+      // Pairs 5 and 6 differ only in their bank offset. Keep both
+      // banks together so they share each position's coordinates.
+      low0 = TerrainLookupWT(x0, y0, bank);
+      high0 = TerrainLookupWT(x0, y0, bank - kBankSamples);
+      low1 = TerrainLookupWT(x1, y1, bank);
+      high1 = TerrainLookupWT(x1, y1, bank - kBankSamples);
     } else {
+      low0 = Terrain<lo>(x0, y0, user_terrain);
       low1 = Terrain<lo>(x1, y1, user_terrain);
       high0 = Terrain<lo + 1>(x0, y0, user_terrain, separate ? &term0 : nullptr);
+      high1 = Terrain<lo + 1>(x1, y1, user_terrain, separate ? &term1 : nullptr);
     }
-    const float high1 = Terrain<lo + 1>(
-        x1, y1, user_terrain, separate ? &term1 : nullptr);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     if (separate) {
 #pragma clang fp reassociate(off)
@@ -412,24 +430,31 @@ __attribute__((noinline)) void RenderPair(
       const float sum = low + delta * z_fractional;
       out[i] = kScale * sum;
       if (with_aux) {
-        aux[i] = TerrainAuxSine(1.0f + 0.25f * ((y0 + y1) + sum));
+        aux[i] = TerrainAuxSine(1.0f + 0.25f * ((y0 + y1) + sum), lo == 3);
       }
       continue;
     }
     if (lo >= 4) {
 #pragma clang fp reassociate(off)
-      // Preserve the compiler's two-sample blend from the out-of-line
-      // wavetable path even when the two lookups are inlined.
+      // The four wavetable lookups in pairs 5 and 6 have the same
+      // power-of-two scale. Apply it once after the rounded blend.
       const float delta = (high0 - low0) + (high1 - low1);
-      const float sum = (low0 + low1) + delta * z_fractional;
+      const float sum = ((low0 + low1) + delta * z_fractional) *
+          (lo == 5 ? kTerrainScale : 1.0f);
       out[i] = kScale * sum;
       if (__builtin_expect(with_aux, 1)) {
         const float aux_s = (y0 + y1) + sum;
-        aux[i] = TerrainAuxSine(1.0f + 0.5f * kScale * aux_s);
+        aux[i] = TerrainAuxSine(1.0f + 0.5f * kScale * aux_s, lo == 4);
       }
       continue;
     }
 #endif
+    if (lo == 5) {
+      low0 *= kTerrainScale;
+      low1 *= kTerrainScale;
+      high0 *= kTerrainScale;
+      high1 *= kTerrainScale;
+    }
     float out_s = 0.0f;
     float aux_s = 0.0f;
     const float z0 = low0 + (high0 - low0) * z_fractional;
@@ -452,7 +477,7 @@ static void (* const kPairs[8])(
     const Place&, const float*, const float*, const int8_t*, float*, float*,
     size_t, bool) = {
   &RenderPair<0>, &RenderPair<1>, &RenderPair<2>, &RenderPair<3>,
-  &RenderPair<4>, &RenderPair<5>, &RenderPair<6>, &RenderPair<7>
+  &RenderPair<4>, &RenderPair<5>, &RenderPair<5>, &RenderPair<7>
 };
 
 static inline bool Holds(float value, float increment) {
@@ -505,8 +530,10 @@ void WaveTerrainEngine::Render(
     const float z = terrain_;
     MAKE_INTEGRAL_FRACTIONAL(z);
     const float x_scale = 1.0f - __builtin_fabsf(x_offset);
-    const Place place = { x_offset, x_scale, z_fractional };
     if (static_cast<uint32_t>(z_integral) < 8) {
+      const Place place = {
+        x_offset, x_scale, z_fractional, (7 - z_integral) * kBankSamples
+      };
       kPairs[z_integral](
           place, path_x + kOversampling * i, path_y + kOversampling * i,
           user_terrain_, out + i, aux + i, run, render_aux);

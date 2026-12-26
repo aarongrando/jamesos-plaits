@@ -253,12 +253,31 @@ void Resonator::Process(
   }
 #endif
   if (bounded_hit) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Driven direct modes mix in order on hits and misses. Cached
+    // decay rounds each pair together, so keep it on the paired path.
+    if (drive && size == kMaxBlockSize) {
+      const int count = resolution_ / kModeBatchSize;
+      int k = 0;
+      while (k < count && mode_filters_[k].AllDirect()) ++k;
+      if (k == count) {
+        ResonatorSvf<kModeBatchSize>::RenderFullBatches(
+            mode_filters_, count, coefficient_mode_f_, coefficient_mode_q_,
+            mode_amplitude_, coefficient_cache_, process_input, out, drive, true);
+        return;
+      }
+    }
+    ResonatorSvf<kModeBatchSize>::RenderCachedBatches(
+        mode_filters_, resolution_ / kModeBatchSize, coefficient_cache_,
+        process_input, out, size, zero_block, drive);
+#else
     for (int batch = 0; batch < resolution_ / kModeBatchSize; ++batch) {
       const int offset = batch * kModeBatchSize;
       mode_filters_[batch].ProcessCached<FILTER_MODE_BAND_PASS, true>(
           &coefficient_cache_[offset], process_input, out, size,
           zero_block, drive);
     }
+#endif
     return;
   }
   coefficient_cache_valid_ = false;
@@ -310,13 +329,9 @@ void Resonator::Process(
     decay = history == 0;
   }
   if (__builtin_expect(full && (drive || decay), 1)) {
-    const bool zero_history = decay ||
-        (FloatBits(mode_filters_[0].input_x1_) |
-         FloatBits(mode_filters_[0].input_x2_)) == 0;
-    ResonatorSvf<kModeBatchSize>::RenderFreshBatches(
+    ResonatorSvf<kModeBatchSize>::RenderFullBatches(
         mode_filters_, count, coefficient_mode_f_, coefficient_mode_q_,
-        mode_amplitude_, coefficient_cache_, process_input, out, drive,
-        zero_history);
+        mode_amplitude_, coefficient_cache_, process_input, out, drive, false);
   } else {
     for (int batch = 0; batch < count; ++batch) {
       const int offset = batch * kModeBatchSize;

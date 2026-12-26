@@ -187,9 +187,10 @@ class SyntheticSnareDrum {
     }
     // The private low-pass coefficients depend only on f0 and snappy.
     // Reuse the existing cache keys, including the first-call invalidation.
-    if (update_filter_frequency || update_cached_coefficients)
-    snare_lp_.set_f_q<stmlib::FREQUENCY_FAST>(snare_f_max,
-        0.5f + 2.0f * snappy);
+    if (update_filter_frequency || update_cached_coefficients) {
+      snare_lp_.set_f_q_uncached<stmlib::FREQUENCY_FAST>(
+          snare_f_max, 0.5f + 2.0f * snappy);
+    }
     
     if (trigger) {
       snare_amplitude_ = drum_amplitude_ = 0.3f + 0.7f * accent;
@@ -216,36 +217,33 @@ class SyntheticSnareDrum {
     // The oscillator consumes no random draws.
     uint32_t rng = local_random ? *local_random_state : 0;
     float* cursor = out;
-    const auto filter_noise = [&](size_t frames) __attribute__((always_inline)) {
-      for (size_t i = 0; i < frames; ++i) {
-        float noise = KitRandomFloat<local_random>(&rng);
-        float snare;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // Inline the short tail as well as the native groups.
-        [[clang::always_inline]]
+    // Keep both low-pass histories local across the run.
+    stmlib::Svf::Gate low_pass(snare_lp_);
 #endif
-        snare = snare_lp_.Process<stmlib::FILTER_MODE_LOW_PASS>(noise);
-        snare = snare_hp_.Process<stmlib::FILTER_MODE_HIGH_PASS>(snare);
-        cursor[i] = snare;
-      }
-      cursor += frames;
-    };
-    // Four consecutive draws let R3 overlap the random sequence with
-    // both filter recurrences. The native block sizes need no tail.
     size_t remaining = size;
     while (remaining) {
-      size_t n = in_blocks ? kBlockSize : remaining;
-      remaining -= n;
+      size_t frames = in_blocks ? kBlockSize : remaining;
+      remaining -= frames;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      while (n >= 4) {
-        filter_noise(4);
-        n -= 4;
-      }
+#pragma clang loop unroll_count(2)
 #endif
-      if (__builtin_expect(n != 0, 0)) filter_noise(n);
+      while (frames--) {
+        const float noise = KitRandomFloat<local_random>(&rng);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        const float snare = low_pass.Next(noise);
+#else
+        const float snare =
+            snare_lp_.Process<stmlib::FILTER_MODE_LOW_PASS>(noise);
+#endif
+        *cursor++ = snare_hp_.Process<stmlib::FILTER_MODE_HIGH_PASS>(snare);
+      }
       // The other blocks are the analog snare's.
       if (in_blocks) rng = SkipRandomBlock(rng);
     }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    low_pass.Save(snare_lp_);
+#endif
     float phase_a = phase_[0];
     float phase_b = phase_[1];
     float drum_amplitude = drum_amplitude_;
@@ -326,14 +324,14 @@ class SyntheticSnareDrum {
     // most 0.05 * 5 * 1.47 = 0.3675. A reset threshold in [0.95, 1.05]
     // keeps both phases in [-0.42, 1.05] after wrapping or reflection,
     // so the distorted sine denominator remains below four. Also
-    // 0.04 * 0.99^24 and 0.05 * 0.99^48 exceed the alternate decay
-    // threshold of 0.03.
+    // 0.04 * 0.99^24, 0.05 * 0.99^48 and 0.12 * 0.99^132 exceed the decay
+    // threshold of 0.03, including binary32 rounding.
     if (!sustain && hold_counter >= static_cast<int>(size) &&
         f0 > 0.0f && f0 <= 0.05f && fm_amount <= 1.0f &&
         phase_a >= -0.42f && phase_b >= -0.42f &&
         phase_a <= 1.05f && phase_b <= 1.05f &&
-        drum_amplitude >= (size <= 24 ? 0.04f : 0.05f) &&
-        size <= 48 && drum_decay >= 0.99f) {
+        drum_amplitude >= (size <= 24 ? 0.04f : size <= 48 ? 0.05f : 0.12f) &&
+        size <= 132 && drum_decay >= 0.99f) {
       hold_counter -= static_cast<int>(size);
       run(true, true);
 #else

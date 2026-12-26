@@ -34,10 +34,6 @@
 
 namespace plaits {
   
-const int kHarmonicBatchSize = 12;
-const int kNumHarmonics = 36;
-const int kNumHarmonicOscillators = kNumHarmonics / kHarmonicBatchSize;
-
 class AdditiveEngine : public Engine {
  public:
   AdditiveEngine() { }
@@ -53,20 +49,28 @@ class AdditiveEngine : public Engine {
       bool* already_enveloped);
  
  private:
-  void UpdateAmplitudes(
-      float centroid,
-      float slope,
-      float bumps,
-      float* amplitudes,
-      const int* harmonic_indices,
-      size_t num_harmonics,
-      float shared_margin);
-      
-  HarmonicOscillator<kHarmonicBatchSize> harmonic_oscillator_[kNumHarmonicOscillators];
-  
+  // The sums of the amplitudes and targets of MAIN or the organ.
+  struct Totals {
+    float amplitude;
+    float target;
+  };
+
+  // Smooth and normalize a bank. Returns whether any amplitude changed.
+  static bool UpdateAmplitudes(
+      float* amplitudes, const float* targets, int count, Totals* totals,
+      bool twice);
+
+  HarmonicOscillator harmonic_oscillator_;
+
+  // The amplitudes, their targets and the controls of these targets.
   float* amplitudes_;
-  float last_target_frequency_;
-  
+  Totals main_;
+  Totals organ_;
+  float last_frequency_;
+  bool targets_valid_;
+  // Step counts (1 and 2, as bits) that leave all the amplitudes unchanged.
+  uint8_t fixed_;
+
   DISALLOW_COPY_AND_ASSIGN(AdditiveEngine);
 };
 

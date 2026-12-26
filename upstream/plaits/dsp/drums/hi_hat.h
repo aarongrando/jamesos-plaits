@@ -193,15 +193,15 @@ class RingModNoise {
   // Few squares have an edge within a short block, so longer runs are
   // still rendered block by block.
   void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size) {
-    while (size > kMaxBlockSize) {
-      RenderBlock(f0, temp_1, temp_2, out, kBlockSize);
-      out += kBlockSize;
-      size -= kBlockSize;
-    }
-    RenderBlock(f0, temp_1, temp_2, out, size);
+    do {
+      const size_t n = size > kMaxBlockSize ? kBlockSize : size;
+      RenderBlock(f0, temp_1, temp_2, out, n);
+      out += n;
+      size -= n;
+    } while (size);
   }
 
-  void RenderBlock(
+  __attribute__((always_inline)) inline void RenderBlock(
       float f0, float* temp_1, float* temp_2, float* out, size_t size) {
     const float ratio = f0 / (0.01f + f0);
     const float f1a = 200.0f / kSampleRate * ratio;
@@ -403,11 +403,23 @@ __attribute__((noinline)) inline void HatFilter(
 }
 #endif
 
-// Both hats share the same random sequence. Advance the skipped
-// hat's clock sample by sample, fetching the random state only once.
+// Both hats use the same clock step and take turns drawing from the
+// same sequence. Keep it local across the whole run of blocks.
+struct HatNoise {
+  HatNoise(float f0, float amount)
+      : mix(amount * amount),
+        step(FiniteClamp(f0 * (16.0f + 16.0f * (1.0f - mix)), 0.0f, 0.5f)),
+        rng(stmlib::Random::state()) { }
+
+  const float mix;
+  const float step;
+  uint32_t rng;
+};
+
 __attribute__((noinline)) inline void SkipHatNoise(
-    float noise_f, float& clock, float& sample, size_t size) {
-  uint32_t rng = stmlib::Random::state();
+    HatNoise& noise, float& clock, float& sample, size_t size) {
+  const float noise_f = noise.step;
+  uint32_t rng = noise.rng;
   float noise_clock = clock;
   float noise_sample = sample;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
@@ -420,7 +432,7 @@ __attribute__((noinline)) inline void SkipHatNoise(
       noise_sample = KitRandomFloat<true>(&rng) - 0.5f;
     }
   }
-  stmlib::Random::Seed(rng);
+  noise.rng = rng;
   sample = noise_sample;
   clock = noise_clock;
 }
@@ -467,11 +479,9 @@ class HiHat {
   // Stand-in for a Render whose output nobody reads: advance only the noise
   // clock and take its random draws, so the other hi-hat sharing the random
   // sequence keeps its exact values.
-  void SkipRender(float f0, float noisiness, size_t size,
+  void SkipRender(HatNoise& noise, size_t size,
                   float before = -1.0f, float after = -1.0f) {
-    noisiness *= noisiness;
-    float noise_f = f0 * (16.0f + 16.0f * (1.0f - noisiness));
-    noise_f = FiniteClamp(noise_f, 0.0f, 0.5f);
+    const float noise_f = noise.step;
     // Both hats use the same clock step. With equal initial phases the
     // first hat has already computed the rounded final phase. Each wrap
     // subtracts one. Over at most 24 additions of a step in [0, 0.5],
@@ -481,15 +491,15 @@ class HiHat {
           before + static_cast<float>(size) * noise_f - after + 0.5f);
       noise_clock_ = after;
       if (draws) {
-        uint32_t rng = stmlib::Random::state();
+        uint32_t rng = noise.rng;
         // Only the last draw supplies the sample carried into the next block.
         while (--draws) KitRandomWord(&rng);
         noise_sample_ = KitRandomFloat<true>(&rng) - 0.5f;
-        stmlib::Random::Seed(rng);
+        noise.rng = rng;
       }
       return;
     }
-    SkipHatNoise(noise_f, noise_clock_, noise_sample_, size);
+    SkipHatNoise(noise, noise_clock_, noise_sample_, size);
   }
 
   void Render(
@@ -508,7 +518,9 @@ class HiHat {
     RenderMetal(
         sustain, trigger, accent, f0, tone, decay, coefficients, temp_1,
         temp_2, out, size);
-    RenderNoise(sustain, accent, f0, decay, coefficients, noisiness, out, size);
+    HatNoise noise(f0, noisiness);
+    RenderNoise(sustain, accent, decay, coefficients, noise, out, size);
+    stmlib::Random::Seed(noise.rng);
     RenderHighPass(out, size);
   }
 
@@ -553,24 +565,22 @@ class HiHat {
   void RenderNoise(
       bool sustain,
       float accent,
-      float f0,
       float decay,
       const HiHatControlCoefficients& coefficients,
-      float noisiness,
+      HatNoise& noise,
       float* out,
       size_t size) {
     // This is not at all part of the 808 circuit! But to add more variety, we
     // add a variable amount of clocked noise to the output of the 6 schmitt
     // trigger oscillators.
-    noisiness *= noisiness;
-    float noise_f = f0 * (16.0f + 16.0f * (1.0f - noisiness));
-    noise_f = FiniteClamp(noise_f, 0.0f, 0.5f);
+    const float noise_f = noise.step;
+    const float noisiness = noise.mix;
     
 #if FM1_PLAITS_HIHAT_LOCAL_STATE
     {
       // Keep the clock, generator and VCA in one pass. The VCA takes
       // no random draws, so the two hats retain the same shared sequence.
-      uint32_t rng = stmlib::Random::state();
+      uint32_t rng = noise.rng;
       float noise_clock = noise_clock_;
       float noise_sample = noise_sample_;
       float envelope = envelope_;
@@ -589,7 +599,7 @@ class HiHat {
             : cut_decay;
         out[i] = vca(sample, envelope);
       }
-      stmlib::Random::Seed(rng);
+      noise.rng = rng;
       noise_clock_ = noise_clock;
       noise_sample_ = noise_sample;
       envelope_ = envelope;
@@ -600,7 +610,7 @@ class HiHat {
       noise_clock_ += noise_f;
       if (noise_clock_ >= 1.0f) {
         noise_clock_ -= 1.0f;
-        noise_sample_ = stmlib::Random::GetFloat() - 0.5f;
+        noise_sample_ = KitRandomFloat<true>(&noise.rng) - 0.5f;
       }
       out[i] += noisiness * (noise_sample_ - out[i]);
     }

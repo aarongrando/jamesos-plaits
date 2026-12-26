@@ -58,117 +58,97 @@ class Ensemble {
     pos_ = 0;
   }
   
-  __attribute__((always_inline)) inline void Process(
-      float* left, float* right, size_t size, bool with_aux = true) {
-    auto copy = [](float* l, float* r, float* dest, size_t n) {
-      for (size_t i = 0; i < n; ++i) {
-        *dest++ = l[i];
-        *dest++ = r[i];
-      }
-    };
-    ProcessWithInput(left, right, size, with_aux, copy);
-  }
+  // Both signals enter the delay divided by this gain. The two gains of the
+  // mix put it back, which spares the writer two products per frame.
+  static constexpr float kInputGain = 0.33f;
 
-  // Let the upstream filter write each stereo pair to the delay as
-  // it computes the dry mix. A plain Process call uses a copy instead.
+  // The two channels of the delay lie one after the other.
+  static constexpr size_t kChannel = 512;
+
+  // The writer reads left and right, and writes both channels of the delay.
   template<class Writer>
   __attribute__((always_inline)) inline void ProcessWithInput(
       float* left, float* right, size_t size, bool with_aux, Writer writer) {
-    // Write up to a block at once. The delay never reaches back more
-    // than 369 frames, so a 480-frame ring leaves room for the whole
-    // block without overwriting any sample needed by a pending tap.
-    while (size > 32) {
-      writer(left, right, buffer_ + 2 * pos_, 32);
-      ProcessBlock(left, right, 32, with_aux);
-      left += 32;
-      right += 32;
-      size -= 32;
-    }
-    if (size) {
-      writer(left, right, buffer_ + 2 * pos_, size);
-      ProcessBlock(left, right, size, with_aux);
+    while (size) {
+      const size_t n = std::min(size, size_t(kMaxRun));
+      writer(left, right, buffer_ + pos_, n);
+      ProcessBlock(left, right, n, with_aux);
+      left += n;
+      right += n;
+      size -= n;
     }
   }
 
  private:
   void ProcessBlock(float* __restrict left, float* __restrict right,
                     size_t size, bool with_aux) {
-    // Interleave the two 480-frame delays. Both channels now share each
-    // tap address, with the third tap reading the opposite channel. Depth
-    // stays in [0, 1], so delays span 16..368 frames plus one for the blend.
+    // Both channels share each tap address, with the third tap reading the
+    // opposite channel. Depth stays in [0, 1], so delays span 16..368 frames
+    // plus one for the blend.
     float* __restrict buffer = buffer_;
     uint32_t pos = pos_;
-    const float amount = amount_;
-    const float dry_amount = 1.0f - amount * 0.5f;
+    // A run of frames past the period stays contiguous until the end of the
+    // block. Copy it to the start of the ring for the next ones. Conversely,
+    // the first frames of the ring are repeated after its end, for the taps
+    // that cross it.
+    const size_t end = pos + size;
+    pos_ = end >= kPeriod ? end - kPeriod : end;
+    if (__builtin_expect(end > kPeriod, 0)) {
+      Copy(buffer + kPeriod, buffer, end - kPeriod);
+    } else if (__builtin_expect(pos < kMaxCell, 0)) {
+      Copy(buffer + pos, buffer + kPeriod + pos,
+           std::min(end, size_t(kMaxCell)) - pos);
+    }
+
+    const float wet = amount_ * (0.33f * kInputGain);
+    const float dry = (1.0f - amount_ * 0.5f) * kInputGain;
     const float slow_depth = depth_ * 160.0f;
     const float fast_depth = depth_ * 16.0f;
-    // Mirror the first 32 frames in the tail of the allocated buffer. Each
-    // modulation run can then read all three taps as contiguous stereo pairs.
-    constexpr uint32_t period = 480;
-    if (__builtin_expect(pos < 32, 0)) {
-      for (size_t i = pos; i < std::min<size_t>(pos + size, 32); ++i) {
-        buffer[2 * (period + i)] = buffer[2 * i];
-        buffer[2 * (period + i) + 1] = buffer[2 * i + 1];
+    // Keep the dry input index in range even at the start of the ring.
+    uint32_t origin = pos;
+    const uint32_t first = origin;
+    const ptrdiff_t kOther = kChannel;
+    uint32_t slow = phase_1_;
+    uint32_t fast = phase_2_;
+    phase_1_ = slow + size * kSlowStep;
+    phase_2_ = fast + size * kFastStep;
+    // With a dry mix the taps have no effect. The delay and the two unsigned
+    // LFO phases have moved on for re-entry.
+    if (__builtin_expect(amount_ == 0.0f, 0)) {
+      const float* in = buffer + pos;
+      for (; size; --size) {
+        *right++ = in[kChannel] * kInputGain;
+        *left++ = *in++ * kInputGain;
       }
-    } else if (__builtin_expect(pos + size > period, 0)) {
-      for (size_t i = 0; i < pos + size - period; ++i) {
-        buffer[2 * i] = buffer[2 * (period + i)];
-        buffer[2 * i + 1] = buffer[2 * (period + i) + 1];
-      }
-    }
-    // With a dry mix the taps have no effect. Keep both delay
-    // channels and advance the two unsigned LFO phases for re-entry.
-    if (__builtin_expect(amount == 0.0f, 0)) {
-      phase_1_ += size * kSlowStep;
-      phase_2_ += size * kFastStep;
-      pos += size;
-      pos_ = pos >= period ? pos - period : pos;
       return;
     }
-    // Keep the fast phase local across the stereo loop's memory barrier.
-    uint32_t fast = phase_2_;
-    while (size) {
+    const auto cell = [](uint32_t phase) __attribute__((always_inline)) {
+      uint32_t index = phase >> (32 - kSineLUTBits);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang fp reassociate(off)
+      // Keep the cell index for the scaled R3 word loads.
+      __asm__("" : "+r"(index));
 #endif
+      return lut_sine[index];
+    };
+    while (size) {
       // A slow LFO cell spans several fast cell changes. Read its
       // three taps once, then split this interval at the fast edges.
-      phase_1_ += kSlowStep;
+      slow += kSlowStep;
       size_t slow_run = std::min(size, static_cast<size_t>(
-          1 + FramesBeforeCellChange<kSlowStep>(phase_1_)));
+          1 + FramesBeforeCellChange<kSlowStep>(slow)));
       size -= slow_run;
-      const auto cell = [](uint32_t phase) __attribute__((always_inline)) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // Preserve SineRaw's cell index for three scaled R3 word loads.
-        uint32_t index = phase >> (32 - kSineLUTBits);
-        __asm__("" : "+r"(index));
-        return lut_sine[index];
-#else
-        return SineRaw(phase);
-#endif
-      };
-      const float slow_0 = cell(phase_1_);
-      const float slow_120 = cell(phase_1_ + kOneThird);
-      const float slow_240 = cell(phase_1_ + kTwoThirds);
-      phase_1_ += (slow_run - 1) * kSlowStep;
+      const float slow_0 = cell(slow) * slow_depth + 192.0f;
+      const float slow_120 = cell(slow + kOneThird) * slow_depth + 192.0f;
+      const float slow_240 = cell(slow + kTwoThirds) * slow_depth + 192.0f;
+      slow += (slow_run - 1) * kSlowStep;
       while (slow_run) {
         fast += kFastStep;
-        const float fast_0 = SineRaw(fast);
-        const float fast_120 = SineRaw(fast + kOneThird);
-        const float fast_240 = SineRaw(fast + kTwoThirds);
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // Preserve pi32v2's relaxed-FP grouping of the tap offsets and sums.
-        const float mod_1 = (192.0f + fast_0 * fast_depth) + slow_0 * slow_depth;
-        const float mod_2 = (192.0f + fast_120 * fast_depth) + slow_120 * slow_depth;
-        const float mod_3 = (192.0f + fast_240 * fast_depth) + slow_240 * slow_depth;
-#else
-        const float mod_1 = slow_0 * slow_depth + fast_0 * fast_depth + 192.0f;
-        const float mod_2 = slow_120 * slow_depth + fast_120 * fast_depth + 192.0f;
-        const float mod_3 = slow_240 * slow_depth + fast_240 * fast_depth + 192.0f;
-#endif
+        const float mod_1 = cell(fast) * fast_depth + slow_0;
+        const float mod_2 = cell(fast + kOneThird) * fast_depth + slow_120;
+        const float mod_3 = cell(fast + kTwoThirds) * fast_depth + slow_240;
 
-        // SineRaw reads a single table cell. Hold the three offsets for exactly
-        // as long as all six lookups select their current cells.
+        // Each lookup reads a single table cell. Hold the three offsets for
+        // exactly as long as all six select their current cells.
         const size_t run = std::min(slow_run, static_cast<size_t>(
             1 + FramesBeforeCellChange<kFastStep>(fast)));
         slow_run -= run;
@@ -176,134 +156,118 @@ class Ensemble {
         MAKE_INTEGRAL_FRACTIONAL(mod_1);
         MAKE_INTEGRAL_FRACTIONAL(mod_2);
         MAKE_INTEGRAL_FRACTIONAL(mod_3);
-        const auto tap = [=](int delay) {
+        const auto tap = [=](int delay) __attribute__((always_inline)) {
           // Start at the older of the two samples used in interpolation.
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-          // Share the origin across the taps. R3 sign-extends the
-          // shifted difference, adding one period only on wrap.
-          int origin = int(pos) - 1;
-          __asm__("" : "+r"(origin));
-          int base = origin - delay;
-          base += (base >> 31) & int(period);
-#else
-          int base = int(pos) - 1 - delay;
-          if (base < 0) base += period;
-#endif
-          return buffer + 2 * base;
+          // A negative position is large, and the wrapped one is not.
+          const uint32_t base = origin - 1u - delay;
+          return buffer + std::min<uint32_t>(base, base + kPeriod);
         };
-        const float* t1 = tap(mod_1_integral);
-        const float* t2 = tap(mod_2_integral);
-        const float* t3 = tap(mod_3_integral);
-        pos += run;
-        if (pos >= period) pos -= period;
-        // Both channels are already in the delay. The wet mix has
-        // no feedback, so only compute the requested outputs.
-        auto mix = [&](bool stereo) __attribute__((always_inline)) {
-          for (size_t i = 0; i < run; ++i) {
-            const float* b1 = t1;
-            const float* b2 = t2;
-            const float* b3 = t3;
-            const float* a1 = t1 += 2;
-            const float* a2 = t2 += 2;
-            const float* a3 = t3 += 2;
+        const float* a = tap(mod_1_integral);
+        const float* b = tap(mod_2_integral);
+        const float* c = tap(mod_3_integral) + kChannel;
+        const float* in = buffer + origin;
+        float* out = left + (origin - first);
+        for (bool last = !with_aux; ; last = true) {
+          MixRun(a, b, c, in, out, run, mod_1_fractional,
+                 mod_2_fractional, mod_3_fractional, wet, dry);
+          if (last) break;
+          // The same frames of the other channel. MixRun leaves its pointers
+          // past the frames it read.
+          ptrdiff_t back = static_cast<ptrdiff_t>(run);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll(full)
+          // Leave these offsets here, where one output does not need them.
+          __asm__("" : "+r"(back));
 #endif
-            for (int ch = 0; ch < (stereo ? 2 : 1); ++ch) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-              const float wet = (a1[ch] + a2[ch] +
-                  (b1[ch] - a1[ch]) * mod_1_fractional + a3[1 - ch] +
-                  (b2[ch] - a2[ch]) * mod_2_fractional +
-                  (b3[1 - ch] - a3[1 - ch]) * mod_3_fractional) * 0.33f;
-#else
-              const float wet =
-                  (a1[ch] + (b1[ch] - a1[ch]) * mod_1_fractional) * 0.33f +
-                  (a2[ch] + (b2[ch] - a2[ch]) * mod_2_fractional) * 0.33f +
-                  (a3[1 - ch] + (b3[1 - ch] - a3[1 - ch]) * mod_3_fractional) * 0.33f;
-#endif
-              float& dest = ch ? *right : *left;
-              dest = wet * amount + dest * dry_amount;
-            }
-            ++left;
-            ++right;
-          }
-        };
-        if (__builtin_expect(with_aux, 1)) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-          // Use the low R3 registers for the memory slot. Each packet
-          // reads both operands before either write. The first two tap
-          // pointers advance four bytes per channel, while the third
-          // reads the opposite channel and advances once per pair.
-          // Preserve the wet sum and its two separate rounded gains.
-          for (size_t i = 0; i < run; ++i) {
-            float x, y, z, acc;
-            __asm__ volatile(
-                // Left channel. Accumulate a1+a2, then the first
-                // interpolation term, a3 and the remaining two terms.
-                "%0 = [%4++=4]\n"
-                "%1 = [%4+4]\n"
-                "%2 = [%5+8]\n"
-                "%0 = %0 - %1 (f)\n"
-                "%3 = %1 + %2 (f) #\n"
-                "%1 = [%5++=4]\n"
-                "%0 = %0 * %9 (f)\n"
-                "%1 = %1 - %2 (f) #\n"
-                "%2 = [%6+12]\n"
-                "%3 = %3 + %0 (f) #\n"
-                "%0 = [%6+4]\n"
-                "%1 = %1 * %10 (f)\n"
-                "%3 = %3 + %2 (f)\n"
-                "%0 = %0 - %2 (f) #\n"
-                "%2 = [%7+0]\n"
-                "%3 = %3 + %1 (f)\n"
-                "%0 = %0 * %11 (f) #\n"
-                "%1 = [%4+8]\n"
-                "%2 = %2 * %12 (f)\n"
-                "%3 = %3 + %0 (f) #\n"
-                "%0 = [%4++=4]\n"
-                "%3 = %3 * %13 (f)\n"
-                "%3 = %3 * %14 (f)\n"
-                "%2 = %2 + %3 (f)\n"
-                // Begin the right channel as the left mix is stored.
-                "%0 = %0 - %1 (f) #\n"
-                "[%7++=4] = %2\n"
-                "%0 = %0 * %9 (f) #\n"
-                "%2 = [%5+8]\n"
-                "%3 = %1 + %2 (f) #\n"
-                "%1 = [%5++=4]\n"
-                "%3 = %3 + %0 (f) #\n"
-                "%0 = [%6+0]\n"
-                "%1 = %1 - %2 (f) #\n"
-                "%2 = [%6+8]\n"
-                "%1 = %1 * %10 (f)\n"
-                "%3 = %3 + %2 (f)\n"
-                "%0 = %0 - %2 (f) #\n"
-                "%2 = [%8+0]\n"
-                "%3 = %3 + %1 (f)\n"
-                "%0 = %0 * %11 (f)\n"
-                "%2 = %2 * %12 (f)\n"
-                "%3 = %3 + %0 (f)\n"
-                "%3 = %3 * %13 (f)\n"
-                "%3 = %3 * %14 (f)\n"
-                "%2 = %2 + %3 (f)\n"
-                "%6 = %6 + 8 #\n"
-                "[%8++=4] = %2\n"
-                : "=&w"(x), "=&w"(y), "=&w"(z), "=&r"(acc),
-                  "+&w"(t1), "+&w"(t2), "+&w"(t3), "+&w"(left), "+&w"(right)
-                : "r"(mod_1_fractional), "r"(mod_2_fractional), "r"(mod_3_fractional),
-                  "r"(dry_amount), "r"(0.33f), "r"(amount)
-                : "cc", "memory");
-          }
-#else
-          mix(true);
-#endif
-        } else {
-          mix(false);
+          a += kOther - 2 - back;
+          b += kOther - 2 - back;
+          c -= kOther + 1 + back;
+          in += kOther - back;
+          out = right + (origin - first);
         }
+        origin += run;
       }
     }
-    phase_2_ = fast;
-    pos_ = pos;
+  }
+
+  // Each tap reads x + (previous x - x) * fraction. The three products of a
+  // frame also serve the next one, so hold their sum instead of taking the
+  // differences. This takes 12 operations per frame.
+  static __attribute__((always_inline)) inline void MixRun(
+      const float*& a, const float*& b, const float*& c, const float*& input,
+      float*& out, size_t size, float fraction_a, float fraction_b,
+      float fraction_c, float wet, float dry) {
+    float held = *a++ * fraction_a + *b++ * fraction_b + *c++ * fraction_c;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // One frame needs all sixteen registers. The compiler spills some, and
+    // leaves most loads out of the arithmetic packets. Here each of the five
+    // memory accesses shares one: a packet reads its operands before either
+    // half writes. x and y enter with the frame's first two taps and leave
+    // with those of the next frame, which stay inside the delay. All operands
+    // are tied outputs or are read only. Only out is written.
+#define PLAITS_ENSEMBLE_FRAME(next, held, store) \
+        next " = %0 * %10 (f)" store \
+        "%2 = %0 + %1 (f) #\n" \
+        "%0 = [%5++=4]\n" \
+        "%1 = %1 * %11 (f)\n" \
+        "%2 = %2 + %0 (f)\n" \
+        next " = " next " + %1 (f) #\n" \
+        "%1 = [%6++=4]\n" \
+        "%0 = %0 * %12 (f)\n" \
+        "%1 = %1 * %14 (f)\n" \
+        next " = " next " + %0 (f) #\n" \
+        "%0 = [%3++=4]\n" \
+        held " = " held " - " next " (f)\n" \
+        "%2 = %2 + " held " (f)\n" \
+        "%2 = %2 * %13 (f)\n" \
+        "%2 = %2 + %1 (f) #\n" \
+        "%1 = [%4++=4]\n"
+#define PLAITS_ENSEMBLE_OPERANDS \
+        : "+&w"(x), "+&w"(y), "=&w"(sum), "+&w"(a), "+&w"(b), "+&w"(c), \
+          "+&w"(input), "+&w"(out), "+&r"(held), "=&r"(next) \
+        : "r"(fraction_a), "r"(fraction_b), "r"(fraction_c), "r"(wet), \
+          "r"(dry) \
+        : "cc", "memory"
+    float x = *a++;
+    float y = *b++;
+    float sum, next;
+    if (size & 1) {
+      __asm__ volatile(
+          PLAITS_ENSEMBLE_FRAME("%9", "%8", "\n")
+          "[%7++=4] = %2\n"
+          PLAITS_ENSEMBLE_OPERANDS);
+      held = next;
+    }
+    size >>= 1;
+    // One copy of the loop serves both parities.
+    __asm__("" : "+r"(size));
+    for (; size; --size) {
+      __asm__ volatile(
+          PLAITS_ENSEMBLE_FRAME("%9", "%8", "\n")
+          PLAITS_ENSEMBLE_FRAME("%8", "%9", " #\n[%7++=4] = %2\n")
+          "[%7++=4] = %2\n"
+          PLAITS_ENSEMBLE_OPERANDS);
+    }
+#undef PLAITS_ENSEMBLE_OPERANDS
+#undef PLAITS_ENSEMBLE_FRAME
+#else
+    do {
+      const float x = *a++;
+      const float y = *b++;
+      const float z = *c++;
+      const float next = x * fraction_a + y * fraction_b + z * fraction_c;
+      *out++ = ((x + y + z) + (held - next)) * wet + *input++ * dry;
+      held = next;
+    } while (--size);
+    ++a;
+    ++b;
+#endif
+  }
+
+  static inline void Copy(const float* from, float* to, size_t size) {
+    for (; size; --size) {
+      to[kChannel] = from[kChannel];
+      *to++ = *from++;
+    }
   }
 
  public:
@@ -316,6 +280,15 @@ class Ensemble {
   }
   
  private:
+  // The writer fills up to kMaxRun frames past the ring before the taps read
+  // it. The oldest one read is 369 frames behind the first of them.
+  static constexpr size_t kPeriod = 446;
+  static constexpr size_t kMaxRun = 66;
+  static_assert(kPeriod + kMaxRun <= kChannel && kPeriod >= kMaxRun + 369,
+                "a block fits and keeps the frames of its taps");
+  // The most frames, rounded up, that one cell of the fast LFO spans.
+  static constexpr size_t kMaxCell = 16;
+
   static constexpr uint32_t kOneThird = 1417339207u;
   static constexpr uint32_t kTwoThirds = 2834678415u;
   static constexpr uint32_t kSlowStep = 67289u;
