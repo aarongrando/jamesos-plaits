@@ -237,14 +237,14 @@ class HarmonicOscillator {
     table_ = table;
     const float* source = lut_sine;
     float value = *source++;
-    const float* end = table + kTableSize;
+    const float* end = source + kTableSize / 2;
 #pragma clang loop unroll_count(8)
     do {
       const float next = *source++;
       *table++ = value;
       *table++ = next - value;
       value = next;
-    } while (table != end);
+    } while (source != end);
   }
 #endif
 
@@ -427,8 +427,8 @@ class HarmonicOscillator {
   HARMONIC_INLINE void RenderFrames(
       float* c, float step, float* out, float* aux, size_t size, uint8_t skip) {
 #pragma clang fp reassociate(off)
-    // Both buffers are writable. Rendering in pairs is faster even when
-    // only one output is read. Keep the skipped store out of a shared buffer.
+    // Rendering in pairs is faster even if the caller reads one output.
+    // With a shared buffer the skipped output could overwrite the other.
     if (__builtin_expect(size && !(size & 1) &&
                          (__builtin_expect(out != aux, 1) || !skip), 1)) {
       RenderPairs<ramp>(c, step, out, aux, size);
@@ -496,13 +496,14 @@ class HarmonicOscillator {
     // The held loop takes the number of its last harmonic instead of a step.
     register float step __asm__("r15") = ramp ? pitch_step : ramp_[1];
     // The pitch is never negative, so the second phase tells whether
-    // either one wraps.
+    // either one wraps. Form 13.0f from 12.0f by setting mantissa bit 20
+    // (0x41400000 to 0x41500000) while saving the AUX pointer.
 #define FM1_HARMONIC_LOOP(last, body) \
         "sp += -68\n" \
         "r6 = 0x44000000 #\n" "[sp+24] = r15\n" \
         last " #\n" "[sp+32] = r6\n" \
         "r7 = 0x41400000\n" \
-        "r6 = 0x41500000\n" \
+        "r6 = r7 | 0x100000 #\n" "[sp+12] = r2\n" \
         "r7 = 0x3F800000 #\n" "[sp+40] = r7\n" \
         "r5 = 0x43000000 #\n" "[sp+56] = r5\n" \
         "r7 = 0x49800000 #\n" "[sp+36] = r7\n" \
@@ -511,7 +512,6 @@ class HarmonicOscillator {
         "[sp+60] = r7\n" \
         "[sp+64] = r5\n" \
         "[sp+52] = r6\n" \
-        "[sp+12] = r2\n" \
         "[sp+28] = r1\n" \
         "[sp+20] = r4\n" \
         body \
