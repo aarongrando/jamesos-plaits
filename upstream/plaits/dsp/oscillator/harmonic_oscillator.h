@@ -427,14 +427,17 @@ class HarmonicOscillator {
   HARMONIC_INLINE void RenderFrames(
       float* c, float step, float* out, float* aux, size_t size, uint8_t skip) {
 #pragma clang fp reassociate(off)
-    if (__builtin_expect(!skip && !(size & 1), 1)) {
+    // Both buffers are writable. Rendering in pairs is faster even when
+    // only one output is read. Keep the skipped store out of a shared buffer.
+    if (__builtin_expect(size && !(size & 1) &&
+                         (__builtin_expect(out != aux, 1) || !skip), 1)) {
       RenderPairs<ramp>(c, step, out, aux, size);
     } else {
       RenderRest(c, ramp, step, out, aux, size, skip);
     }
   }
 
-  // Odd sizes, and calls that skip an output. The voice makes neither.
+  // Render individual samples for odd sizes or a shared output buffer.
   __attribute__((noinline, minsize)) void RenderRest(
       float* c, bool ramp, float step, float* out, float* aux, size_t size,
       uint8_t skip) {

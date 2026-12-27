@@ -223,6 +223,7 @@ void AdditiveEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
+  if (!size) return;
   const float centroid = parameters.timbre;
   const float morph = parameters.morph;
   const float raw_bumps = parameters.harmonics;
