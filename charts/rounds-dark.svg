@@ -55,7 +55,7 @@
 <path d="M1.0 376.0L639.0 376.0" stroke="#2a313a" stroke-width="1"/>
 <text x="1.0" y="395.0" font-size="15" text-anchor="start" fill="#f0f6fc" font-weight="600">Dec 27 · Optimise</text>
 <text x="1.0" y="413.0" font-size="13" text-anchor="start" fill="#9198a1">GPT-6.3 Astra + Opus 5.6</text>
-<path d="M395.8 391.0h3.7q3.0 0 3.0 3v10q0 3 -3.0 3h-3.7z" fill="#5bdbbb"/>
+<path d="M395.8 391.0h3.6q3.0 0 3.0 3v10q0 3 -3.0 3h-3.6z" fill="#5bdbbb"/>
 <text x="510.0" y="404.0" font-size="14" text-anchor="end" fill="#5bdbbb" font-weight="600">+2.2 pts</text>
 <text x="639.0" y="404.0" font-size="14" text-anchor="end" fill="#9198a1">371 → 350</text>
 <path d="M1.0 422.0L639.0 422.0" stroke="#7f8895" stroke-width="1"/>

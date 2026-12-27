@@ -8,9 +8,9 @@ integer controls, resampling and 16-bit audio.
 
 ## Performance on the unit
 
-On the M-VAVE FM-1, a complete voice uses **62.11% less render time** on
+On the M-VAVE FM-1, a complete voice uses **62.10% less render time** on
 average than Mutable Instruments Plaits 1.2. The cost fell from 924.06 to
-350.14 cycles per sample. At 44.1 kHz, one voice uses **3.90% of a 396 MHz
+350.18 cycles per sample. At 44.1 kHz, one voice uses **3.90% of a 396 MHz
 core**, down from 10.29%.
 
 With the same clock, inputs and random seed, **all 24 models matched
@@ -20,7 +20,7 @@ first 12 frames when returning to a six-operator FM bank.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/savings-dark.svg">
-  <img src="charts/savings-light.svg" width="640" alt="Time saved against Mutable Instruments Plaits 1.2. Work began on 14 November at 0%. Estimated whole-voice savings were 8.8% on 18 November, 13.8% on 22 November and 20.4% on 25 November. Whole voices saved 20.0% on 30 November, 46.8% on 13 December, 61.0% on 22 December and 65.5% on 26 December before the sound correction. On 27 December the first bit-identical version saved 59.9%, then 62.1% after optimisation. Engines alone saved 15.7% on 30 November and 51.4% on 26 December. They now save 42.7%. AI model releases include Fable 5.2 with Opus 5.5 and Sonnet 5.5 on Nov 9, GPT-6.2 Astra with GPT-6.1 Terra on Nov 17, GPT-6.3 Astra on Dec 11, Opus 5.6 on Dec 21.">
+  <img src="charts/savings-light.svg" width="640" alt="Time saved against Mutable Instruments Plaits 1.2. Work began on 14 November at 0%. Estimated whole-voice savings were 8.8% on 18 November, 13.8% on 22 November and 20.4% on 25 November. Whole voices saved 20.0% on 30 November, 46.8% on 13 December, 61.0% on 22 December and 65.5% on 26 December before the sound correction. On 27 December the first bit-identical version saved 59.9%, then 62.1% after optimisation. Engines alone saved 15.7% on 30 November and 51.4% on 26 December. They now save 45.7%. AI model releases include Fable 5.2 with Opus 5.5 and Sonnet 5.5 on Nov 9, GPT-6.2 Astra with GPT-6.1 Terra on Nov 17, GPT-6.3 Astra on Dec 11, Opus 5.6 on Dec 21.">
 </picture>
 
 Speed work began on 14 November 2026. The first jump came overnight on
@@ -54,7 +54,7 @@ sample** at 396 MHz and 44.1 kHz. Lower is better.
 | Swept | OUT + AUX | 2.363 | 0.981 | **58.5%** |
 | Swept | OUT only | 2.331 | 0.956 | **59.0%** |
 | Held | OUT + AUX | 2.336 | 0.813 | **65.2%** |
-| Held | OUT only | 2.304 | 0.787 | **65.8%** |
+| Held | OUT only | 2.304 | 0.788 | **65.8%** |
 | **All settings** | | **2.333** | **0.884** | **62.1%** |
 
 OUT and AUX keep advancing at both ends of OSC MIX. With OUT alone,
@@ -67,7 +67,7 @@ the four settings. The percentage is the time saved.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/engines-dark.svg">
-  <img src="charts/engines-light.svg" width="640" alt="Whole-voice time saved by model. Filter Noise 84.1%, Dual Wave 75.0%, Chip Chord 74.7%, Phase Distortion 71.9%, Formant 69.4%, Harmonic 66.5%, Hi-hat 64.8%, Analog VCF 63.9%, String Machine 63.0%, String 62.5%, Wave Terrain 62.3%, Speech 62.2%, Chords 60.6%, FM Bank 2 60.4%, Snare 59.7%, FM Bank 1 59.6%, Wavefolder 58.6%, FM Bank 3 58.6%, Wavetable 57.9%, 2-op FM 57.1%, Grain Cloud 55.0%, Particles 53.9%, Kick 52.9%, Modal 41.3%.">
+  <img src="charts/engines-light.svg" width="640" alt="Whole-voice time saved by model. Filter Noise 84.1%, Dual Wave 75.0%, Chip Chord 74.7%, Phase Distortion 71.9%, Formant 69.4%, Harmonic 66.4%, Hi-hat 64.8%, Analog VCF 63.9%, String Machine 63.0%, String 62.5%, Wave Terrain 62.3%, Speech 62.2%, Chords 60.6%, FM Bank 2 60.4%, Snare 59.7%, FM Bank 1 59.6%, Wavefolder 58.6%, FM Bank 3 58.6%, Wavetable 57.9%, 2-op FM 57.1%, Grain Cloud 55.0%, Particles 53.9%, Kick 52.9%, Modal 41.3%.">
 </picture>
 
 JamesOS took less time in **all 96 settings**. The table shows the
@@ -87,7 +87,7 @@ saving for each combination.
 | Wavefolder | 57.0% | 57.7% | 59.5% | 60.3% |
 | 2-op FM | 55.0% | 55.4% | 58.7% | 59.2% |
 | Formant | 67.7% | 68.3% | 70.5% | 71.2% |
-| Harmonic | 59.7% | 60.1% | 72.8% | 73.5% |
+| Harmonic | 59.6% | 60.0% | 72.8% | 73.3% |
 | Wavetable | 43.3% | 43.5% | 72.1% | 72.9% |
 | Chords | 44.2% | 44.4% | 74.9% | 75.6% |
 | Speech | 63.1% | 64.1% | 58.1% | 60.8% |
@@ -107,27 +107,21 @@ saving for each combination.
 These figures cover just the engine’s 12-frame render calls, before
 the voice applies envelopes, the low-pass gate, limiting and mixing.
 
-The engines alone used **42.66% less time** on average across the same 96 settings.
-JamesOS was faster in **94 of 96 settings**. Both slower settings were direct calls to Harmonic.
+The engines alone used **45.73% less time** on average across the same 96 settings.
+JamesOS was faster in **all 96 settings**.
 
 | Controls | Outputs used | Original Plaits 1.2 | JamesOS Plaits | Time saved |
 | --- | --- | ---: | ---: | ---: |
 | Swept | OUT + AUX | 1.927 | 1.207 | **37.4%** |
-| Swept | OUT only | 1.926 | 1.340 | **30.4%** |
+| Swept | OUT only | 1.926 | 1.204 | **37.5%** |
 | Held | OUT + AUX | 1.889 | 0.867 | **54.1%** |
-| Held | OUT only | 1.890 | 0.963 | **49.1%** |
-| **All settings** | | **1.908** | **1.094** | **42.7%** |
+| Held | OUT only | 1.890 | 0.865 | **54.2%** |
+| **All settings** | | **1.908** | **1.036** | **45.7%** |
 
-| Engine | Controls | Outputs used | Extra time |
-| --- | --- | --- | ---: |
-| Harmonic | Swept | OUT only | 85.6% |
-| Harmonic | Held | OUT only | 19.8% |
-
-In Harmonic, `ENGINE_SKIP_AUX` selects the slower
-[single-sample loop](upstream/plaits/dsp/oscillator/harmonic_oscillator.h).
-For 12-frame C++ calls, leave `EngineParameters::skip` at zero and pass both
-buffers even if you only read OUT. This uses the faster loop that renders
-two samples at a time. The complete voice already does this.
+With OUT only, Harmonic used **41.0% less time** with swept controls and
+**71.5% less** with held controls. When OUT and AUX have separate
+buffers, the [oscillator](upstream/plaits/dsp/oscillator/harmonic_oscillator.h)
+renders each 12-frame block in pairs even if the caller reads only OUT.
 
 [Download the 96 engine timings](benchmarks.csv).
 

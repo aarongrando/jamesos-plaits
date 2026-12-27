@@ -47,10 +47,10 @@ engine_index,engine,controls,outputs_used,official_1_2_396mhz_ns_per_sample,jame
 11,Formant,Swept,Main only,1771.0224,1372.4942,22.5027
 11,Formant,Held,Both,1857.9932,796.0731,57.1541
 11,Formant,Held,Main only,1859.9116,795.7323,57.2167
-12,Harmonic,Swept,Both,2584.6049,1520.2145,41.1819
-12,Harmonic,Swept,Main only,2584.6057,4798.1703,-85.6442
-12,Harmonic,Held,Both,2570.7075,732.6219,71.5012
-12,Harmonic,Held,Main only,2570.7211,3079.1473,-19.7776
+12,Harmonic,Swept,Both,2584.6049,1526.3333,40.9452
+12,Harmonic,Swept,Main only,2584.6057,1525.7195,40.9690
+12,Harmonic,Held,Both,2570.7075,733.8647,71.4528
+12,Harmonic,Held,Main only,2570.7211,732.6270,71.5011
 13,Wavetable,Swept,Both,1534.9045,1118.3353,27.1397
 13,Wavetable,Swept,Main only,1533.2794,1118.7625,27.0347
 13,Wavetable,Held,Both,1510.0928,530.2412,64.8868
