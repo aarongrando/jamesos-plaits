@@ -3,15 +3,6 @@
  * The output stage of Voice::RenderDirect: raw engine frames through the
  * limiter and the low-pass gate to 16 bits. OUT and AUX share the cutoff and
  * keep their own filter, gain and 16-bit clipping, as with LowPassGate.
- *
- * The filter is the low-pass of stmlib::Svf (same cutoff law, resonance 0.4)
- * in a direct form whose zeros need no multiplication:
- *
- *   w = b0 x - a w' - b q',   q = w + w',   y = q + q'
- *
- * ( ' = previous sample). A cutoff change keeps the charge of the two
- * integrators of the Svf, s2 = 2 q' and s1 = 2 (2 w' - q') / g, so a moving
- * gate behaves like the original.
  */
 #ifndef PLAITS_DSP_FX_OUTPUT_GATE_H_
 #define PLAITS_DSP_FX_OUTPUT_GATE_H_
@@ -21,10 +12,6 @@
 #include "stmlib/dsp/filter.h"
 
 namespace plaits {
-
-/* Raw frames of one output that the voice keeps: one run goes
- * through the output stage together. AUX is stored right after OUT. */
-const size_t kRawFrames = kMaxRunSize;
 
 inline __attribute__((always_inline)) int32_t VoiceSample(float x) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
@@ -36,153 +23,322 @@ inline __attribute__((always_inline)) int32_t VoiceSample(float x) {
 #endif
 }
 
-/* stmlib::Limiter without its output gain of `pre_gain` times 0.8, which the
- * caller folds into the next gain. Returns the new peak, the limiter's own
- * state. */
 template<bool unity>
 __attribute__((noinline)) float LimitInPlace(
     float peak, float pre_gain, float* in_out, size_t size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  if (!size) return peak;
+  // Fetch the next frame beside this frame's error and store the last result
+  // beside the next magnitude. x and y alternate between frames. A positive
+  // error has positive bits, so its sign selects the attack or the decay.
+  // Decays outnumber attacks by far. Only an attack leaves the line.
+#define FM1_LIMIT_SCALE(x) "%[" x "] = %[" x "] * %[gain] (f)\n"
+#define FM1_LIMIT_TRACK(k, x, fetch, scale) \
+      "%[e] = %[e] - %[peak] (f)" fetch "\n" \
+      "ifs (%[e] > 0) goto .Lattack" k "%=\n" \
+      "%[e] = %[e] * %[decay] (f)\n" \
+      ".Lpeak" k "%=:\n" \
+      "%[peak] = %[peak] + %[e] (f)\n" \
+      "iff (%[peak] u> %[one]) {\n" \
+      "%[e] = %[one] / %[peak] (f)\n" \
+      "%[" x "] = %[" x "] * %[e] (f)\n" \
+      "}\n" \
+      scale
+#define FM1_LIMIT_ATTACK(k) \
+      ".Lattack" k "%=:\n" \
+      "%[e] = %[e] * %[attack] (f)\n" \
+      "goto .Lpeak" k "%=\n"
+#define FM1_LIMIT_FRAME(k, x, y, scale) \
+      FM1_LIMIT_TRACK(k, x, " #\n%[" y "] = [%[in]++=4]", scale) \
+      "%[" x "] = %[" x "] * %[level] (f)\n" \
+      "%[e] = %[" y "] & 0x7FFFFFFF #\n" \
+      "[%[out]++=4] = %[" x "]\n"
+  // Enter the first group at its remainder. Only a group with a successor
+  // reads past its last frame.
+#define FM1_LIMIT_RUN(scale_x, scale_y) \
+      "%[x] = [%[in]++=4]\n" \
+      "%[r] = %[n] & 7\n" \
+      scale_x \
+      "%[n] = %[n] + 7\n" \
+      "%[n] = %[n] >> 3\n" \
+      "%[y] = %[x]\n" \
+      "%[e] = %[x] & 0x7FFFFFFF\n" \
+      "if (%[r] == 0) goto .Llimit8%=\n" \
+      "if (%[r] == 4) goto .Llimit4%=\n" \
+      "if (%[r] == 1) goto .Llimit1%=\n" \
+      "if (%[r] == 2) goto .Llimit2%=\n" \
+      "if (%[r] == 3) goto .Llimit3%=\n" \
+      "if (%[r] == 5) goto .Llimit5%=\n" \
+      "if (%[r] == 6) goto .Llimit6%=\n" \
+      "goto .Llimit7%=\n" \
+      FM1_LIMIT_ATTACK("8") FM1_LIMIT_ATTACK("7") \
+      FM1_LIMIT_ATTACK("6") FM1_LIMIT_ATTACK("5") \
+      FM1_LIMIT_ATTACK("4") FM1_LIMIT_ATTACK("3") \
+      FM1_LIMIT_ATTACK("2") FM1_LIMIT_ATTACK("1") \
+      ".LlimitNext%=:\n" \
+      "%[y] = %[y] * %[level] (f) #\n" \
+      "%[x] = [%[in]++=4]\n" \
+      scale_x \
+      "%[e] = %[x] & 0x7FFFFFFF #\n" \
+      "[%[out]++=4] = %[y]\n" \
+      ".Llimit8%=:\n" FM1_LIMIT_FRAME("8", "x", "y", scale_y) \
+      ".Llimit7%=:\n" FM1_LIMIT_FRAME("7", "y", "x", scale_x) \
+      ".Llimit6%=:\n" FM1_LIMIT_FRAME("6", "x", "y", scale_y) \
+      ".Llimit5%=:\n" FM1_LIMIT_FRAME("5", "y", "x", scale_x) \
+      ".Llimit4%=:\n" FM1_LIMIT_FRAME("4", "x", "y", scale_y) \
+      ".Llimit3%=:\n" FM1_LIMIT_FRAME("3", "y", "x", scale_x) \
+      ".Llimit2%=:\n" FM1_LIMIT_FRAME("2", "x", "y", scale_y) \
+      ".Llimit1%=:\n" FM1_LIMIT_TRACK("1", "y", "", "") \
+      "if (--%[n] != 0) goto .LlimitNext%=\n" \
+      "%[y] = %[y] * %[level] (f)\n" \
+      "[%[out]] = %[y]\n"
+#define FM1_LIMIT_ARGS \
+      : [peak] "+&r"(peak), [in] "+&w"(in_out), [out] "+&w"(out), \
+        [n] "+&r"(size), [x] "=&w"(x), [y] "=&w"(y), [e] "=&r"(e), \
+        [r] "=&r"(r) \
+      : [attack] "r"(0.05f), [decay] "r"(0.00002f), [one] "r"(1.0f), \
+        [level] "r"(0.8f)
+  float* out = in_out;
+  float x, y, e;
+  size_t r;
+  if (unity) {
+    __asm__ volatile(FM1_LIMIT_RUN("", "")
+        FM1_LIMIT_ARGS : "memory", "cc");
+  } else {
+    __asm__ volatile(FM1_LIMIT_RUN(FM1_LIMIT_SCALE("x"), FM1_LIMIT_SCALE("y"))
+        FM1_LIMIT_ARGS, [gain] "r"(pre_gain) : "memory", "cc");
+  }
+#undef FM1_LIMIT_ARGS
+#undef FM1_LIMIT_RUN
+#undef FM1_LIMIT_FRAME
+#undef FM1_LIMIT_ATTACK
+#undef FM1_LIMIT_TRACK
+#undef FM1_LIMIT_SCALE
+  return peak;
+#else
   auto next = [&]() __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
-    const float s = *in_out;
-    const float error = __builtin_fabsf(unity ? s : s * pre_gain) - peak;
+    const float s = unity ? *in_out : *in_out * pre_gain;
+    const float error = __builtin_fabsf(s) - peak;
     peak += (error > 0.0f ? 0.05f : 0.00002f) * error;
-    *in_out++ = s / FiniteMax(1.0f, peak);
+    *in_out++ = s * (peak <= 1.0f ? 1.0f : 1.0f / peak) * 0.8f;
   };
-  for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
-  for (size &= 3; size; --size) next();
+  for (size_t i = size >> 3; i; --i) {
+    next(); next(); next(); next();
+    next(); next(); next(); next();
+  }
+  for (size &= 7; size; --size) next();
   return peak;
+#endif
 }
 
 class OutputGate {
  public:
   void Init() {
     frequency_ = -1.0f;
-    g_ = 1.0f;
-    b0_ = a_ = b_ = 0.0f;
-    for (int i = 0; i < 2; ++i) {
-      channel_[i].w = channel_[i].q = 0.0f;
-      channel_[i].gain = channel_[i].target = 0.0f;
-      channel_[i].scale = channel_[i].level = 0.0f;
-    }
+    channel_[0] = channel_[1] = {};
   }
-
-  void Rest(int channel) { channel_[channel].w = channel_[channel].q = 0.0f; }
 
   void set_frequency(float frequency) {
     if (frequency == frequency_) return;
     frequency_ = frequency;
-    const float g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(frequency);
-    const float g2 = g * g;
-    const float rg = (1.0f / 0.4f) * g;
-    const float h = 1.0f / (1.0f + rg + g2);
-    const float ratio = g / g_;
-    b0_ = g2 * h;
-    b_ = (1.0f - rg + g2) * h;
-    a_ = 2.0f * (g2 - 1.0f) * h - b_;
-    g_ = g;
-    for (int i = 0; i < 2; ++i) {
-      const float half = 0.5f * channel_[i].q;
-      channel_[i].w = (channel_[i].w - half) * ratio + half;
+    g_ = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(frequency);
+    h_ = 1.0f / (1.0f + kR * g_ + g_ * g_);
+  }
+
+  // Keep the increment across requests that split a block. Plaits carries
+  // the last interpolated gain into the next block, including its rounding.
+  bool set_gain(int channel, float target, size_t size) {
+    Channel& c = channel_[channel];
+    c.step = (target - c.gain) / static_cast<float>(size);
+    return c.gain + c.step != c.gain;
+  }
+
+  // Both channels retain the original SVF integrators. Changing the cutoff
+  // at low levels amplifies roundoff in a direct-form filter.
+  // OUT alone can skip AUX conversion, but its filter must still advance.
+  template<bool moving, bool main_only = false>
+  inline __attribute__((always_inline)) void Process(
+      const float* in, const float* aux, int16_t* out, size_t size, int32_t aux_mix) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (!moving) {
+      Steady<main_only>(in, aux, out, size, aux_mix);
+      return;
     }
-  }
-
-  /* The gain at the end of the coming chunk; it moves there linearly from
-   * the last one, which may be another engine's. `scale` is what this
-   * engine's raw frames still lack and holds for the whole chunk. A step
-   * below 1/32 of a 16-bit step at full scale is taken at once. Returns
-   * whether the gain moves. */
-  bool set_gain(int channel, float target, float scale) {
-    Channel& c = channel_[channel];
-    c.target = target;
-    c.scale = scale * b0_;
-    c.level = target * c.scale;
-    if (__builtin_fabsf(target - c.gain) > 0.03f) return true;
-    c.gain = target;
-    return false;
-  }
-  void Settle(int channel) { channel_[channel].gain = channel_[channel].target; }
-
-  /* One output, gain at rest. */
-  __attribute__((always_inline)) void One(
-      int channel, const float* in, int16_t* out, size_t size) {
-    Channel& c = channel_[channel];
-    const float a = a_;
-    const float b = b_;
-    const float gain = c.level;
-    float w = c.w;
-    float q = c.q;
-    auto next = [&]() __attribute__((always_inline)) {
-      *out++ = static_cast<int16_t>(VoiceSample(Filter(*in++ * gain, a, b, &w,
-                                                       &q)));
-    };
-    for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
-    for (size &= 3; size; --size) next();
-    c.w = w;
-    c.q = q;
-  }
-
-  /* Both outputs, gains at rest. AUX is kRawFrames after OUT. */
-  __attribute__((noinline)) void Two(const float* in, int16_t* out,
-                                     size_t size, int32_t aux_mix) {
-    const float a = a_;
-    const float b = b_;
-    const float gain = channel_[0].level;
-    const float gain2 = channel_[1].level;
-    const int32_t out_mix = 32767 - aux_mix;
-    float w = channel_[0].w;
-    float q = channel_[0].q;
-    float w2 = channel_[1].w;
-    float q2 = channel_[1].q;
-    auto next = [&]() __attribute__((always_inline)) {
-      int32_t x = VoiceSample(Filter(*in * gain, a, b, &w, &q)) * out_mix;
-      x += VoiceSample(Filter(in[kRawFrames] * gain2, a, b, &w2, &q2)) *
-          aux_mix;
-      ++in;
-      *out++ = static_cast<int16_t>(x >> 15);
-    };
-    for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
-    for (size &= 3; size; --size) next();
-    channel_[0].w = w;
-    channel_[0].q = q;
-    channel_[1].w = w2;
-    channel_[1].q = q2;
-  }
-
-  /* One output while its gain moves: `size` frames of the chunk, of which
-   * `left` were still to come. With `mix`, `out` holds the other output and
-   * the result is their weighted sum. */
-  __attribute__((noinline)) void Moving(int channel, const float* in,
-                                        int16_t* out, size_t size, size_t left,
-                                        bool mix, int32_t aux_mix) {
-    Channel& c = channel_[channel];
-    const float step = (c.target - c.gain) / static_cast<float>(left);
-    float gain = c.gain;
-    for (size_t i = 0; i < size; ++i) {
-      gain += step;
-      int32_t x = VoiceSample(Filter(in[i] * gain * c.scale, a_, b_, &c.w,
-                                     &c.q));
-      if (mix) x = (out[i] * (32767 - aux_mix) + x * aux_mix) >> 15;
-      out[i] = static_cast<int16_t>(x);
-    }
-    c.gain = size == left ? c.target : gain;
+#endif
+    // The separate passes keep one channel's integrators and coefficients
+    // in registers. The destination holds the exact clipped OUT intermediate.
+    Filter<moving, false, false>(in, out, size, 0);
+    Filter<moving, true, main_only>(aux, out, size, aux_mix);
   }
 
  private:
-  static inline __attribute__((always_inline)) float Filter(
-      float x, float a, float b, float* w1, float* q1) {
-#pragma clang fp reassociate(off)
-    const float w = (x - a * *w1) - b * *q1;
-    const float q = w + *w1;
-    const float y = q + *q1;
-    *w1 = w;
-    *q1 = q;
-    return y;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Keep the two integrator pairs live together and mix the clipped samples
+  // before storing. r4 carries OUT across the AUX filter. The three scratch
+  // registers hold kR * s1, gain and input respectively at each frame entry.
+  template<bool main_only>
+  __attribute__((noinline)) void Steady(
+      const float* in, const float* aux, int16_t* out, size_t size, int32_t mix) {
+    if (!size) return;
+    static_assert(__builtin_offsetof(OutputGate, g_) == 4 &&
+                  __builtin_offsetof(OutputGate, h_) == 8 &&
+                  __builtin_offsetof(OutputGate, channel_[0].gain) == 20 &&
+                  __builtin_offsetof(OutputGate, channel_[1].gain) == 36,
+                  "R3 gate coefficients");
+    float a = channel_[0].s1, b = channel_[0].s2;
+    float c = channel_[1].s1, d = channel_[1].s2;
+    const int32_t weight = mix ? 32767 - mix : 32768;
+
+    // Keep the SVF operations in order. Pairing coefficient loads with
+    // arithmetic leaves room for both states and the clipped OUT sample.
+    // a, b are OUT's integrators and c, d are AUX's.
+#define FM1_GATE_PAIR(weight_out) \
+        "r6 = r5 * r6 (f) #\n" \
+        "%[g] = [%[self]+4]\n" \
+        "r6 = r6 - r4 (f)\n" \
+        "r4 = %[g] * %[a] (f)\n" \
+        "r6 = r6 - r4 (f) #\n" \
+        "r5 = [%[self]+8]\n" \
+        "r6 = r6 - %[b] (f)\n" \
+        "r6 = r5 * r6 (f)\n" \
+        "r6 = %[g] * r6 (f)\n" \
+        "%[a] = %[a] + r6 (f)\n" \
+        "r5 = %[g] * %[a] (f)\n" \
+        "%[a] = r6 + %[a] (f) #\n" \
+        "r6 = [%[aux]++=4]\n" \
+        "%[b] = %[b] + r5 (f)\n" \
+        "r4 = ftoi(%[b]) (trunc)\n" \
+        "%[b] = r5 + %[b] (f) #\n" \
+        "r5 = [%[self]+36]\n" \
+        "r4 = r4 + 1\n" \
+        "r4 = sat16(r4) (s)\n" \
+        weight_out \
+        "r6 = r5 * r6 (f)\n" \
+        "r5 = %[c] * %[r] (f)\n" \
+        "r6 = r6 - r5 (f)\n" \
+        "r5 = %[g] * %[c] (f)\n" \
+        "r6 = r6 - r5 (f) #\n" \
+        "r5 = [%[self]+8]\n" \
+        "r6 = r6 - %[d] (f)\n" \
+        "r6 = r5 * r6 (f)\n" \
+        "r6 = %[g] * r6 (f)\n" \
+        "%[c] = %[c] + r6 (f)\n" \
+        "r5 = %[g] * %[c] (f)\n"
+#define FM1_GATE_MIX \
+        FM1_GATE_PAIR("r4 *= %[weight]\n") \
+        "%[c] = r6 + %[c] (f)\n" \
+        "%[d] = %[d] + r5 (f)\n" \
+        "r6 = ftoi(%[d]) (trunc)\n" \
+        "%[d] = r5 + %[d] (f)\n" \
+        "r6 = r6 + 1\n" \
+        "r6 = sat16(r6) (s)\n" \
+        "r6 *= %[mix]\n"
+#define FM1_GATE_MIX_END(next, gain) \
+        "r4 += r6" gain "\n" \
+        "r4 = r4 >> 15" next "\n"
+#define FM1_GATE_MAIN FM1_GATE_PAIR("")
+#define FM1_GATE_MAIN_END(next, gain) \
+        "%[c] = r6 + %[c] (f)" next "\n" \
+        "%[d] = %[d] + r5 (f)\n" \
+        "%[d] = r5 + %[d] (f)" gain "\n"
+#define FM1_GATE_NEXT(finish) \
+        finish(" #\nr6 = [%[in]++=4]", " #\nr5 = [%[self]+20]") \
+        "r4 = %[a] * %[r] (f) #\n" \
+        "h[%[out]++=2] = r4\n"
+
+    // Enter the first group at its remainder. Branch before finishing each
+    // group so only frames with a successor fetch the next input and gain.
+    // The store reads the old r4 while its partner computes the new one.
+#define FM1_GATE_RUN(frame, finish) \
+        "%[g] = %[n] & 7 #\n" \
+        "r5 = [%[self]+20]\n" \
+        "%[n] = %[n] + 7 #\n" \
+        "r6 = [%[in]++=4]\n" \
+        "%[n] = %[n] >> 3\n" \
+        "r4 = %[a] * %[r] (f)\n" \
+        "if (%[g] == 0) goto .Lgate8%=\n" \
+        "if (%[g] == 4) goto .Lgate4%=\n" \
+        "if (%[g] == 1) goto .Lgate1%=\n" \
+        "if (%[g] == 2) goto .Lgate2%=\n" \
+        "if (%[g] == 3) goto .Lgate3%=\n" \
+        "if (%[g] == 5) goto .Lgate5%=\n" \
+        "if (%[g] == 6) goto .Lgate6%=\n" \
+        "if (%[g] == 7) goto .Lgate7%=\n" \
+        ".LgateNext%=:\n" \
+        FM1_GATE_NEXT(finish) ".Lgate8%=:\n" frame \
+        FM1_GATE_NEXT(finish) ".Lgate7%=:\n" frame \
+        FM1_GATE_NEXT(finish) ".Lgate6%=:\n" frame \
+        FM1_GATE_NEXT(finish) ".Lgate5%=:\n" frame \
+        FM1_GATE_NEXT(finish) ".Lgate4%=:\n" frame \
+        FM1_GATE_NEXT(finish) ".Lgate3%=:\n" frame \
+        FM1_GATE_NEXT(finish) ".Lgate2%=:\n" frame \
+        FM1_GATE_NEXT(finish) ".Lgate1%=:\n" frame \
+        "if (--%[n] != 0) goto .LgateNext%=\n" \
+        finish("", "") \
+        "h[%[out]++=2] = r4\n"
+#define FM1_GATE_ARGS \
+        : [in] "+&w"(in), [aux] "+&w"(aux), [out] "+&w"(out), \
+          [a] "+&r"(a), [b] "+&r"(b), [c] "+&r"(c), [d] "+&r"(d), \
+          [n] "+&r"(size), [g] "=&w"(g) \
+        : [self] "w"(this), [r] "r"(kR)
+    float g;
+    if (main_only) {
+      __asm__ volatile(FM1_GATE_RUN(FM1_GATE_MAIN, FM1_GATE_MAIN_END)
+          FM1_GATE_ARGS
+          : "r4", "r5", "r6", "memory", "cc");
+    } else {
+      __asm__ volatile(FM1_GATE_RUN(FM1_GATE_MIX, FM1_GATE_MIX_END)
+          FM1_GATE_ARGS, [weight] "r"(weight), [mix] "r"(mix)
+          : "r4", "r5", "r6", "memory", "cc");
+    }
+#undef FM1_GATE_ARGS
+#undef FM1_GATE_RUN
+#undef FM1_GATE_MAIN_END
+#undef FM1_GATE_MAIN
+#undef FM1_GATE_MIX_END
+#undef FM1_GATE_MIX
+#undef FM1_GATE_NEXT
+#undef FM1_GATE_PAIR
+    channel_[0].s1 = a;
+    channel_[0].s2 = b;
+    channel_[1].s1 = c;
+    channel_[1].s2 = d;
+  }
+#endif
+
+  template<bool moving, bool second, bool silent>
+  __attribute__((noinline)) void Filter(
+      const float* in, int16_t* out, size_t size, int32_t aux_mix) {
+    const float g = g_;
+    const float h = h_;
+    const int32_t out_mix = aux_mix ? 32767 - aux_mix : 32768;
+    Channel c = channel_[second];
+    auto next = [&]() __attribute__((always_inline)) {
+      if (moving) c.gain += c.step;
+      const float x = stmlib::Svf::ProcessSample<stmlib::FILTER_MODE_LOW_PASS>(
+          *in++ * c.gain, kR, g, h, c.s1, c.s2);
+      if (!silent) {
+        *out = second ? (*out * out_mix + VoiceSample(x) * aux_mix) >> 15
+                      : VoiceSample(x);
+        ++out;
+      }
+    };
+    if (moving) {
+      for (; size; --size) next();
+    } else {
+#if defined(__clang__)
+      // The first pass stores only OUT. The second may also mix AUX.
+#pragma clang loop unroll_count(second ? 8 : 16)
+#endif
+      for (; size; --size) next();
+    }
+    channel_[second] = c;
   }
 
-  struct Channel { float w, q, gain, target, scale, level; };
-  float frequency_, g_;
-  float b0_, a_, b_;
+  static constexpr float kR = 1.0f / 0.4f;
+  struct Channel { float s1, s2, gain, step; };
+  float frequency_, g_, h_;
   Channel channel_[2];
 };
 

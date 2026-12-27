@@ -12,6 +12,16 @@
 #ifndef PLAITS_PROFILE_FM1_SMK37_H_
 #define PLAITS_PROFILE_FM1_SMK37_H_
 
+/* On the FM-1 only, trading 1542 bytes of RAM for flash lets both R3
+ * toolchains keep the faster render loops. These tables are rebuilt with
+ * the other wave data, before the audio core starts. */
+#if !defined(FM1_PLAITS_EXPAND_PITCH_AND_SHAPE) && \
+    defined(BR_PRODUCT_FM1) && BR_PRODUCT_FM1 && \
+    defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    (!defined(FM1_PLAITS_PACK_WAVES) || FM1_PLAITS_PACK_WAVES)
+#define FM1_PLAITS_EXPAND_PITCH_AND_SHAPE 1
+#endif
+
 #ifndef FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
 #define FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS 1   /* six-operator FM: one post-process pass shared by the operators */
 #endif

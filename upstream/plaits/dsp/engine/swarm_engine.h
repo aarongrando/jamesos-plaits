@@ -55,6 +55,7 @@ class GrainEnvelope {
     fm_ = 0.0f;
     amplitude_ = 0.5f;
     was_spaced_ = false;
+    hold_ = 0.0f;
     filter_coefficient_ = 0.0f;
   }
   
@@ -89,40 +90,53 @@ class GrainEnvelope {
 
   // Whether the last evaluation gave the pitch that the grain keeps.
   inline bool spaced() const { return was_spaced_; }
+  // Settled voices are left alone until the next grain, others never are.
+  inline void set_settled(bool settled) { hold_ = settled ? 1.0f : 0.0f; }
+  inline bool settled() const { return hold_ != 0.0f; }
   inline float amplitude() const { return amplitude_; }
 
-  // Advance the phase, unless a new grain begins.
+  // Advance the phase, unless a new grain begins or the voice may move.
   inline __attribute__((always_inline)) bool Hold(float rate) {
     const float phase = phase_ + rate * fm_;
-    if (__builtin_expect(phase >= 1.0f, 0)) return false;
+    if (__builtin_expect(phase >= hold_, 0)) return false;
     phase_ = phase;
     return true;
   }
+
+  // The ratio carries a factor of 2^27, half a turn of the sine's phase word.
+  // Powers of two leave every rounding of the envelope where it was.
+  static constexpr float kRatioUnit = 134217728.0f;
 
   static inline __attribute__((always_inline)) float SpacedAmplitude(
       float phase, float size_ratio) {
     phase = (phase - 0.5f) * size_ratio;
     // Both clipped endpoints land on sine cell 384, exactly -1.
-    if (__builtin_fabsf(phase) >= 1.0f) return 0.0f;
-    const float e = ReadOffsetSine<true>(0.5f * phase + 1.25f);
+    if (__builtin_fabsf(phase) >= kRatioUnit) return 0.0f;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_SIX_OP_SINE_SLOPE_TABLE && FM1_PLAITS_SCALE_SINE_SLOPES && \
+    !FM1_SIX_OP_SINE_SLOPE_TEST
+    const uint32_t word = static_cast<int32_t>(phase + 2.5f * kRatioUnit);
+    const float e = SinePhaseWord(word << 4);
+#else
+    const float e = ReadOffsetSine<true>(phase * (0.5f / kRatioUnit) + 1.25f);
+#endif
     return 0.5f * (e + 1.0f);
   }
 
-  // Evaluate() for a grain which was and remains spaced. Returns the change.
-  inline __attribute__((always_inline)) float EvaluateSpaced(float size_ratio) {
+  // Evaluate() for a grain which was and remains spaced.
+  inline __attribute__((always_inline)) void EvaluateSpaced(float size_ratio) {
     const float target = SpacedAmplitude(phase_, size_ratio);
     filter_coefficient_ *= 0.95f;
     const float change =
         (target - amplitude_) * (0.5f - filter_coefficient_);
     amplitude_ += change;
-    return change;
   }
   
   // The grain spacing selects both the pitch trajectory and the
   // amplitude curve. Only a change of mode resets the smoothing.
   inline __attribute__((always_inline)) float Evaluate(
       float size_ratio, float* expo_amount) {
-    const bool spaced = size_ratio >= 1.0f;
+    const bool spaced = size_ratio >= kRatioUnit;
     float target_amplitude = 1.0f;
     if (__builtin_expect(spaced, 1)) {
       *expo_amount = from_;
@@ -143,29 +157,49 @@ class GrainEnvelope {
   }
   
  private:
-  float from_;
-  float interval_;
+  // The R3 loop over settled voices addresses these by byte offset.
   float phase_;
   float fm_;
-  float amplitude_;
-  bool was_spaced_;
+  float hold_;  // The phase at which RenderSettled() must hand over.
   float filter_coefficient_;
+  float amplitude_;
+  float from_;
+  float interval_;
+  bool was_spaced_;
   
   DISALLOW_COPY_AND_ASSIGN(GrainEnvelope);
 };
 
-// The controls and buffers of one block, and the sum of the saws which do not
-// wrap within it: a cubic in the frame, for a pitch and a gain which both move
-// along straight lines.
+// Shared controls and the two accumulated outputs of this block.
 struct SwarmBlock {
-  float f0;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The settled loop addresses these by byte offset. The constants let it
+  // load each one alongside an arithmetic operation.
   float density;
+  float size_ratio;  // Of the next voice.
+  float* saw;
+  float* sine;
+  float to;
+  const char* end;
+  float limit;
+  float minus_half;
+  float filter_step;
+  float half;
+  float frames;
+  uint32_t low_norm;
+  uint32_t norm_range;
+  float sine_offset;
+  float one;
+  float ratio_step;
+#else
+  float density;
+  float* saw;
+  float* sine;
+#endif
+  float f0;
   float spread;
   bool start_burst;
-  float* saw;
-  float* sine;  // Null when AUX is not read. The sine then only turns.
   size_t size;
-  float curve[4];
 };
 
 class SwarmVoice {
@@ -176,117 +210,446 @@ class SwarmVoice {
   void Init(float rank) {
     rank_ = rank;
     envelope_.Init();
-    fresh_ = true;
-    settled_ = false;
+    saw_gain_ = 0.0f;
     phase_ = 0.0f;
-    pending_ = 0.0f;
+    next_sample_ = 0.0f;
     frequency_ = 0.02f;
     x_ = 1.0f;
     y_ = 0.0f;
     epsilon_ = 0.0f;
     sine_scale_ = 0.0f;
-    rotation_epsilon_ = -1.0f;
+    sine_gain_ = 0.0f;
   }
 
   // A spaced grain keeps its pitch. Once both oscillators have reached it only
   // their gains move, for blocks of kBlockSize frames with the same note and
   // spread. Returns false, with nothing changed, if anything else may move.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // On R3 this renders consecutive settled voices, at best up to the end of
+  // the block. It returns the first one that it has not finished. If only the
+  // saw of that voice is missing, wrapped is set and block->to holds its gain.
+  static inline __attribute__((always_inline)) SwarmVoice* RenderSettled(
+      SwarmVoice* first, SwarmBlock* block, bool* wrapped) {
+    static_assert(sizeof(SwarmVoice) == 72 &&
+        __builtin_offsetof(SwarmVoice, x_) == 32 &&
+        __builtin_offsetof(SwarmVoice, next_sample_) == 64,
+        "R3 swarm voice layout");
+    static_assert(__builtin_offsetof(SwarmBlock, to) == 16 &&
+        __builtin_offsetof(SwarmBlock, ratio_step) == 60,
+        "R3 swarm block layout");
+    register SwarmBlock* data __asm__("r0") = block;
+    // Biased so that short offsets reach every field, and those of the voice
+    // before it.
+    register char* voice __asm__("r1") = reinterpret_cast<char*>(first) + kBias;
+    register uint32_t saw_left __asm__("r2");
+    // Each # pairs two independent operations. The start of the next envelope
+    // fills the free slots of the saw. In order, for each voice:
+    //   phase' = phase + density * fm, which must stay below hold
+    //   grain = |(phase' - 0.5) * ratio|, silent from 2^27
+    //   filter' = filter * 0.95, and the gain takes 0.5 - filter' of a step
+    //   0.5 < x * x + y * y < 2, tested on the bits of the sum
+    //   phase + 12 * frequency < 1.9998, or RenderSaw() takes over.
+    // Then twelve frames of the sine, and twelve frames of the saw.
+    __asm__ volatile(
+      "r2 = [r1+40]\n"
+      "r3 = [r0+40]\n"
+      "r4 = [r1+20]\n"
+      "r13 = r2 * r3 (f) #\n"
+      "r2 = [r1+44]\n"
+      "r3 = [r1+16]\n"
+      "r9 = r2 + r13 (f) #\n"
+      "r2 = [r1+-16]\n"
+      "r13 = r4 * r4 (f) #\n"
+      "r4 = [r0+0]\n"
+      "r14 = r3 * r3 (f) #\n"
+      "r3 = [r1+-12]\n"
+      "r13 = r14 + r13 (f) #\n"
+      "r5 = [r0+28]\n"
+      "r14 = r4 * r3 (f) #\n"
+      "r3 = [r0+44]\n"
+      "r2 = r2 + r14 (f) #\n"
+      "r7 = [r0+48]\n"
+      "r12 = r13 - r3 #\n"
+      "r3 = [r0+4]\n"
+      "r13 = r2 + r5 (f) #\n"
+      "r5 = [r0+24]\n"
+      "r11 = r13 * r3 (f) #\n"
+      "r3 = [r0+32]\n"
+      "r4 = [r1+-4]\n"
+      "r10 = r11 & 0x7FFFFFFF #\n"
+      "r6 = [r0+36]\n"
+      "r3 = r4 * r3 (f) #\n"
+      "r4 = [r1+-8]\n"
+      "r8 = r6 - r3 (f) #\n"
+      "r6 = [r0+20]\n"
+      ".Lvoice%=:\n"
+      "iff (r2 >= r4) goto .Lslow%=\n"
+      "if (r12 >= r7) goto .Lslow%=\n"
+      "r12 = 0\n"
+      "iff (r10 >= r5) goto .Lsilent%=\n"
+      "r4 = [r0+52]\n"
+#if FM1_PLAITS_SINE_PAIRS
+      "r7 = %[pairs]\n"
+      "r13 = r11 + r4 (f) #\n"
+      "r4 = [r0+36]\n"
+      "r13 = ftoi(r13) (trunc) #\n"
+      "r5 = [r0+56]\n"
+      "r14 = r13 >> 19\n"
+      "r7 <= insert(r14, p:3, l:9)\n"
+      "r10 = r13 << 13 #\n"
+      "r6 = [r7+4]\n"
+      "r10 = utof(r10) #\n"
+      "r7 = [r7+0]\n"
+#else
+      "r10 = %[slopes]\n"
+      "r13 = r11 + r4 (f) #\n"
+      "r4 = [r0+36]\n"
+      "r13 = ftoi(r13) (trunc) #\n"
+      "r5 = [r0+56]\n"
+      "r14 = uextra(r13, p:19, l:9)\n"
+      "r15 = %[sine]\n"
+      "r14 = r14 << 2\n"
+      "r6 = r10 + r14\n"
+      "r10 = r13 << 13\n"
+      "r7 = r15 + r14 #\n"
+      "r6 = [r6+0]\n"
+      "r10 = utof(r10) #\n"
+      "r7 = [r7+0]\n"
+#endif
+      "r6 = r6 * r10 (f)\n"
+      "r10 = r7 + r6 (f)\n"
+      "r5 = r10 + r5 (f)\n"
+      "r12 = r5 * r4 (f)\n"
+      ".Lsilent%=:\n"
+      "r11 = 0x3E000000 #\n"
+      "r4 = [r1+0]\n"
+      "r12 = r12 - r4 (f) #\n"
+      "r5 = [r1+16]\n"
+      "r12 = r8 * r12 (f) #\n"
+      "r6 = [r1+24]\n"
+      "r7 = r4 + r12 (f) #\n"
+      "r4 = [r1+20]\n"
+      "r7 = r7 * r11 (f) #\n"
+      "[r1+0] = r7\n"
+      "r3 = r6 * r4 (f) #\n"
+      "[r1+-4] = r3\n"
+      "r11 = r5 + r3 (f) #\n"
+      "r3 = [r0+60]\n"
+      "r12 = r6 * r11 (f) #\n"
+      "r5 = [r0+4]\n"
+      "r2 = r4 - r12 (f) #\n"
+      "[r1+-16] = r2\n"
+      "r3 = r5 * r3 (f)\n"
+      "r12 = r6 * r2 (f) #\n"
+      "r4 = [r1+28]\n"
+      "r5 = r11 + r12 (f) #\n"
+      "[r0+16] = r7\n"
+      "r3 = r7 * r4 (f) #\n"
+      "[r0+4] = r3\n"
+      "r12 = r6 * r5 (f) #\n"
+      "r4 = [r1+32]\n"
+      "r12 = r2 - r12 (f) #\n"
+      "r2 = [r0+40]\n"
+      "r13 = r6 * r12 (f)\n"
+      "r14 = r3 - r4 (f)\n"
+      "r13 = r5 + r13 (f)\n"
+      "r14 = r14 / r2 (f)\n"
+      "r2 = r6 * r13 (f)\n"
+      "r3 = r4 + r14 (f)\n"
+      "r12 = r12 - r2 (f)\n"
+      "r2 = r3 * r11 (f)\n"
+      "r3 = r3 + r14 (f)\n"
+      "r4 = r6 * r12 (f)\n"
+      "r5 = r3 * r5 (f)\n"
+      "r4 = r13 + r4 (f)\n"
+      "r11 = r3 + r14 (f)\n"
+      "r15 = r6 * r4 (f)\n"
+      "r13 = r11 * r13 (f)\n"
+      "r12 = r12 - r15 (f) #\n"
+      "r3 = [r0+12]\n"
+      "r11 = r11 + r14 (f)\n"
+      "r15 = r6 * r12 (f)\n"
+      "r8 = r11 * r4 (f)\n"
+      "r15 = r4 + r15 (f) #\n"
+      "r4 = [r3+4]\n"
+      "r11 = r11 + r14 (f)\n"
+      "r5 = r5 + r4 (f) #\n"
+      "r4 = [r3+0]\n"
+      "r10 = r6 * r15 (f) #\n"
+      "[r3+4] = r5\n"
+      "r4 = r2 + r4 (f) #\n"
+      "r2 = [r3+12]\n"
+      "r5 = r12 - r10 (f)\n"
+      "r7 = r8 + r2 (f) #\n"
+      "r2 = [r3+8]\n"
+      "r4 = r6 * r5 (f) #\n"
+      "[r3+0] = r4\n"
+      "r2 = r13 + r2 (f) #\n"
+      "[r3+12] = r7\n"
+      "r12 = r15 + r4 (f) #\n"
+      "r4 = [r3+16]\n"
+      "r13 = r6 * r12 (f) #\n"
+      "[r3+8] = r2\n"
+      "r15 = r11 * r15 (f)\n"
+      "r13 = r5 - r13 (f)\n"
+      "r2 = r15 + r4 (f)\n"
+      "r4 = r6 * r13 (f)\n"
+      "r11 = r11 + r14 (f) #\n"
+      "[r3+16] = r2\n"
+      "r2 = r12 + r4 (f)\n"
+      "r12 = r11 * r12 (f)\n"
+      "r15 = r6 * r2 (f) #\n"
+      "r4 = [r3+20]\n"
+      "r13 = r13 - r15 (f)\n"
+      "r4 = r12 + r4 (f)\n"
+      "r12 = r6 * r13 (f)\n"
+      "r11 = r11 + r14 (f) #\n"
+      "[r3+20] = r4\n"
+      "r12 = r2 + r12 (f) #\n"
+      "r4 = [r3+24]\n"
+      "r15 = r11 * r2 (f)\n"
+      "r8 = r6 * r12 (f)\n"
+      "r2 = r15 + r4 (f)\n"
+      "r4 = r13 - r8 (f)\n"
+      "r2 = r11 + r14 (f) #\n"
+      "[r3+24] = r2\n"
+      "r11 = r6 * r4 (f) #\n"
+      "r5 = [r3+28]\n"
+      "r11 = r12 + r11 (f)\n"
+      "r12 = r2 * r12 (f)\n"
+      "r13 = r6 * r11 (f)\n"
+      "r5 = r12 + r5 (f)\n"
+      "r4 = r4 - r13 (f)\n"
+      "r2 = r2 + r14 (f)\n"
+      "r7 = r6 * r4 (f)\n"
+      "r5 = r2 + r14 (f) #\n"
+      "[r3+28] = r5\n"
+      "r12 = r11 + r7 (f)\n"
+      "r11 = r2 * r11 (f)\n"
+      "r13 = r6 * r12 (f) #\n"
+      "r2 = [r3+32]\n"
+      "r13 = r4 - r13 (f)\n"
+      "r2 = r11 + r2 (f)\n"
+      "r11 = r6 * r13 (f)\n"
+      "r15 = r5 * r12 (f) #\n"
+      "[r3+32] = r2\n"
+      "r11 = r12 + r11 (f) #\n"
+      "r2 = [r3+36]\n"
+      "r12 = r5 + r14 (f) #\n"
+      "r4 = [r0+16]\n"
+      "r5 = r15 + r2 (f) #\n"
+      "r2 = [r1+36]\n"
+      "r5 = r12 + r14 (f) #\n"
+      "[r3+36] = r5\n"
+      "r12 = r12 * r11 (f) #\n"
+      "r7 = [r3+40]\n"
+      "r14 = r6 * r11 (f) #\n"
+      "[r1+32] = r5\n"
+      "r7 = r12 + r7 (f)\n"
+      "r12 = r4 - r2 (f) #\n"
+      "[r3+40] = r7\n"
+      "r13 = r13 - r14 (f) #\n"
+      "r4 = [r0+40]\n"
+      "r7 = r6 * r13 (f)\n"
+      "r8 = r12 / r4 (f)\n"
+      "r7 = r11 + r7 (f) #\n"
+      "r4 = [r3+44]\n"
+      "r11 = r5 * r7 (f) #\n"
+      "r5 = [r1+40]\n"
+      "[r1+16] = r7\n"
+      "r12 = r6 * r7 (f) #\n"
+      "r6 = [r0+56]\n"
+      "r7 = r11 + r4 (f) #\n"
+      "r4 = [r1+44]\n"
+      "[r3+44] = r7\n"
+      "r10 = 0x3FFFF972\n"
+      "r3 = r13 - r12 (f) #\n"
+      "r7 = [r0+8]\n"
+      "[r1+20] = r3\n"
+      "r3 = [r1+48]\n"
+      "iff (r9 >= r10) goto .Lwrap%=\n"
+      "r2 = r2 + r8 (f)\n"
+      "r13 = r3 - r6 (f) #\n"
+      "r3 = [r7+0]\n"
+      "r13 = r13 * r2 (f)\n"
+      "r14 = r4 + r5 (f)\n"
+      "r3 = r13 + r3 (f)\n"
+      "r13 = r14 + r5 (f)\n"
+      "r3 = r14 - r6 (f) #\n"
+      "[r7+0] = r3\n"
+      "r14 = r2 + r8 (f) #\n"
+      "r2 = [r7+4]\n"
+      "r3 = r3 * r14 (f)\n"
+      "r14 = r14 + r8 (f)\n"
+      "r2 = r3 + r2 (f)\n"
+      "r15 = r13 - r6 (f)\n"
+      "r2 = r14 + r8 (f) #\n"
+      "[r7+4] = r2\n"
+      "r14 = r15 * r14 (f) #\n"
+      "r3 = [r7+8]\n"
+      "r13 = r13 + r5 (f)\n"
+      "r3 = r14 + r3 (f)\n"
+      "r14 = r13 - r6 (f)\n"
+      "r3 = r2 + r8 (f) #\n"
+      "[r7+8] = r3\n"
+      "r14 = r14 * r2 (f) #\n"
+      "r2 = [r7+12]\n"
+      "r13 = r13 + r5 (f)\n"
+      "r2 = r14 + r2 (f)\n"
+      "r14 = r13 - r6 (f)\n"
+      "r2 = r13 + r5 (f) #\n"
+      "[r7+12] = r2\n"
+      "r13 = r14 * r3 (f) #\n"
+      "r4 = [r7+16]\n"
+      "r14 = r3 + r8 (f)\n"
+      "r3 = r13 + r4 (f)\n"
+      "r4 = r2 - r6 (f)\n"
+      "r2 = r2 + r5 (f) #\n"
+      "[r7+16] = r3\n"
+      "r13 = r4 * r14 (f) #\n"
+      "r3 = [r7+20]\n"
+      "r14 = r14 + r8 (f)\n"
+      "r3 = r13 + r3 (f)\n"
+      "r13 = r2 - r6 (f)\n"
+      "r2 = r2 + r5 (f) #\n"
+      "[r7+20] = r3\n"
+      "r13 = r13 * r14 (f) #\n"
+      "r3 = [r7+24]\n"
+      "r14 = r14 + r8 (f)\n"
+      "r3 = r13 + r3 (f)\n"
+      "r13 = r2 - r6 (f)\n"
+      "r1 = r1 + 72 #\n"
+      "[r7+24] = r3\n"
+      "r13 = r13 * r14 (f) #\n"
+      "r3 = [r7+28]\n"
+      "r2 = r2 + r5 (f)\n"
+      "r3 = r13 + r3 (f)\n"
+      "r4 = r2 - r6 (f)\n"
+      "r13 = r14 + r8 (f) #\n"
+      "[r7+28] = r3\n"
+      "r14 = r2 + r5 (f)\n"
+      "r15 = r4 * r13 (f) #\n"
+      "r2 = [r7+32]\n"
+      "r13 = r13 + r8 (f)\n"
+      "r3 = r15 + r2 (f) #\n"
+      "r2 = [r1+-12]\n"
+      "r15 = r14 - r6 (f) #\n"
+      "[r7+32] = r3\n"
+      "r14 = r14 + r5 (f) #\n"
+      "r3 = [r0+0]\n"
+      "r15 = r15 * r13 (f) #\n"
+      "r4 = [r7+36]\n"
+      "r9 = r3 * r2 (f) #\n"
+      "r2 = [r1+-4]\n"
+      "r4 = r15 + r4 (f) #\n"
+      "r3 = [r0+32]\n"
+      "r15 = r14 + r5 (f) #\n"
+      "[r7+36] = r4\n"
+      "r3 = r2 * r3 (f) #\n"
+      "r2 = [r1+-16]\n"
+      "r5 = r15 + r5 (f) #\n"
+      "r4 = [r0+28]\n"
+      "r14 = r14 - r6 (f) #\n"
+      "[r1+-28] = r5\n"
+      "r15 = r15 - r6 (f) #\n"
+      "r6 = [r1+16]\n"
+      "r2 = r2 + r9 (f) #\n"
+      "[r1+-24] = r5\n"
+      "r9 = r6 * r6 (f) #\n"
+      "r5 = [r0+4]\n"
+      "r13 = r13 + r8 (f) #\n"
+      "r6 = [r7+40]\n"
+      "r10 = r2 + r4 (f) #\n"
+      "r4 = [r0+40]\n"
+      "r11 = r10 * r5 (f) #\n"
+      "r5 = [r1+40]\n"
+      "r14 = r14 * r13 (f)\n"
+      "r10 = r5 * r4 (f) #\n"
+      "r4 = [r1+20]\n"
+      "r6 = r14 + r6 (f) #\n"
+      "r5 = [r0+36]\n"
+      "r6 = r13 + r8 (f) #\n"
+      "[r7+40] = r6\n"
+      "r13 = r4 * r4 (f) #\n"
+      "r4 = [r7+44]\n"
+      "r6 = r15 * r6 (f) #\n"
+      "[r1+-36] = r6\n"
+      "r8 = r5 - r3 (f) #\n"
+      "r5 = [r1+44]\n"
+      "r6 = r6 + r4 (f) #\n"
+      "r4 = [r0+44]\n"
+      "[r7+44] = r6\n"
+      "r13 = r9 + r13 (f) #\n"
+      "r6 = [r0+20]\n"
+      "r9 = r5 + r10 (f) #\n"
+      "r5 = [r0+24]\n"
+      "r10 = r11 & 0x7FFFFFFF #\n"
+      "r7 = [r0+48]\n"
+      "r12 = r13 - r4 #\n"
+      "r4 = [r1+-8]\n"
+      "if (r1 != r6) goto .Lvoice%=\n"
+      ".Lslow%=:\n"
+      "r2 = 0\n"
+      "goto .Ldone%=\n"
+      ".Lwrap%=:\n"
+      "r2 = 1\n"
+      ".Ldone%=:\n"
+      : "+r"(voice), "=r"(saw_left)
+#if FM1_PLAITS_SINE_PAIRS
+      : "r"(data), [pairs] "i"(fm1_sine_pairs)
+#else
+      : "r"(data), [sine] "i"(lut_sine), [slopes] "i"(fm1_sine_slopes)
+#endif
+      : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15", "memory", "cc");
+    *wrapped = saw_left;
+    return reinterpret_cast<SwarmVoice*>(voice - kBias);
+  }
+
+  static const int kBias = 16;
+
+  inline bool settled() const { return envelope_.settled(); }
+
+  // Finish the voice for which a settled run has set wrapped.
+  inline void FinishSettled(SwarmBlock* block) {
+    RenderSaw(0.0f, block->to, block->saw, kBlockSize);
+  }
+#else
   inline __attribute__((always_inline)) bool RenderSettled(
-      float size_ratio, SwarmBlock* block) {
-    if (!settled_ || !(size_ratio >= 1.0f) ||
+      float size_ratio, float limit, SwarmBlock* block) {
+    if (!(size_ratio >= limit) ||
         !envelope_.Hold(block->density)) {
       return false;
     }
-    const float from = envelope_.amplitude();
-    const float change = envelope_.EvaluateSpaced(size_ratio);
-    const float to = envelope_.amplitude();
-    const bool silent = to < kSilence && from < kSilence;
-
+    envelope_.EvaluateSpaced(size_ratio);
     const float scale = 1.0f / static_cast<float>(kNumSwarmVoices);
-    const float gain_step =
-        change * (scale / static_cast<float>(kBlockSize));
-    const float f = frequency_;
-    const float phase = phase_;
-    const float end = AdvanceBlock(phase, f);
-    // The margin covers the rounding of a phase which changes binade.
-    if (__builtin_expect(pending_ == 0.0f && end < 1.9998f, 1)) {
-      phase_ = end;
-      if (!silent) {
-        const float g = from * scale + gain_step;
-        const float x = phase - 1.0f;
-        block->curve[0] += x * g;
-        block->curve[1] += x * gain_step + f * g;
-        block->curve[2] += f * gain_step;
-      }
+    const float to = envelope_.amplitude() * scale;
+    // A pulse correction affects the first sample of the following block.
+    // Run the straight section only when all twelve steps stay below wrap.
+    if (__builtin_expect(phase_ + kBlockSize * frequency_ < 1.9998f, 1)) {
+      RenderRun<false>(0.0f, to, block->saw);
     } else {
-      RenderSaw(0.0f, from * scale, to * scale, block->saw, kBlockSize);
+      RenderSaw(0.0f, to, block->saw, kBlockSize);
     }
-
-    float* sine = block->sine;
-    if (silent || !sine) {
-      Turn();
-      return true;
-    }
-    const float sine_step = gain_step * sine_scale_;
-    float g = from * scale * sine_scale_;
-    const float e = epsilon_;
-    float x = x_;
-    float y = y_;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (size_t i = 0; i < kBlockSize; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-      x += e * y;
-      g += sine_step;
-      y -= e * x;
-      sine[i] += g * x;
-    }
-    x_ = x;
-    y_ = y;
+    // Even between audible grains every frame rounds its own rotation. A zero
+    // gain leaves the mixes as they are, so silence needs no path of its own.
+    RenderSine<false>(0.0f, to * sine_scale_, block->sine, kBlockSize);
     return true;
   }
+#endif
 
   // Render any block.
-  __attribute__((noinline)) void Render(float size_ratio, SwarmBlock* block) {
+  inline __attribute__((always_inline)) void Render(
+      float size_ratio, SwarmBlock* block) {
     const float scale = 1.0f / static_cast<float>(kNumSwarmVoices);
-    const float from = fresh_ ? 0.0f : envelope_.amplitude() * scale;
-    fresh_ = false;
     // Burst mode is the only reachable mode (plaits_config.h).
     envelope_.Step(block->density, true, block->start_burst);
     float expo_amount;
     const float to = envelope_.Evaluate(size_ratio, &expo_amount) * scale;
-    Move(expo_amount, from, to, block);
+    Move(expo_amount, to, block);
   }
   
  private:
-  // Eight grains below this level stay under a tenth of a 16-bit step.
-  static constexpr float kSilence = 8.0e-7f;
-
-  // The phase after a block of rounded additions (see AdvancePhase).
-  static inline __attribute__((always_inline)) float AdvanceBlock(
-      float phase, float f) {
-    const float first = RoundedSum(phase, f);
-    float second = RoundedSum(first, f);
-    const float end = first + (second - first) *
-        static_cast<float>(kBlockSize - 1);
-    if (__builtin_expect((FloatBits(phase) ^ FloatBits(end)) >> 23, 0)) {
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-      for (size_t i = 2; i < kBlockSize; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-        second += f;
-      }
-      return second;
-    }
-    return end;
-  }
-
   // Keep the pitch calculation separate from the grain envelope on the
   // host. Folding its products together can select a different table cell.
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
@@ -296,22 +659,9 @@ class SwarmVoice {
 #endif
   float Detune(float f0, float expo_amount, float spread) const {
     // The maximum rank is 4/3, so detuning stays within 64 semitones.
-    // Truncate the biased 8.8 pitch once for both table indices.
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Retain the pitch-table boundaries of the R3 oscillator. Multiplying
-    // by the envelope earlier can round a pitch into the next cell.
-    int32_t cell;
-    {
-#pragma clang fp reassociate(off)
-      cell = static_cast<int32_t>(32768.0f +
-          ((rank_ * spread) * (48.0f * 256.0f)) * expo_amount);
-    }
-#else
-    const float pitch = 128.0f + 48.0f * expo_amount * spread * rank_;
-    const int32_t cell = static_cast<int32_t>(pitch * 256.0f);
-#endif
-    f0 *= stmlib::lut_pitch_ratio_high[cell >> 8] *
-        stmlib::lut_pitch_ratio_low[cell & 255];
+    // Multiply in envelope order before truncating the biased 8.8 pitch.
+    // Changing that order can select the adjacent pitch-table entry.
+    f0 *= stmlib::SemitonesToRatio(48.0f * expo_amount * spread * rank_);
     const float linear_amount = rank_ * (rank_ + 0.01f) * spread * 0.25f;
     f0 *= 1.0f + linear_amount;
 
@@ -320,7 +670,7 @@ class SwarmVoice {
 
   // Render a block in which the pitch may still move.
   inline __attribute__((always_inline)) void Move(
-      float expo_amount, float from, float to, SwarmBlock* block) {
+      float expo_amount, float to, SwarmBlock* block) {
     const size_t size = block->size;
     float f0 = Detune(block->f0, expo_amount, block->spread);
 
@@ -329,7 +679,6 @@ class SwarmVoice {
     const float frames = static_cast<float>(size);
     const float frequency = FiniteMin(f0 * 2.0f, 2.0f * kMaxFrequency);
     const float step = (frequency - frequency_) / frames;
-    const float sine_from = from * sine_scale_;
     // The gain fades to zero at a quarter of the sample rate.
     f0 = FiniteMin(f0, 0.25f);
     sine_scale_ = 1.0f - f0 * 4.0f;
@@ -338,53 +687,76 @@ class SwarmVoice {
     const float n = static_cast<float>(kBlockSize);
     // Sum the frequency ramp before rounding to test for a possible wrap.
     // The same margin as for a fixed pitch covers the rounding of both ramps.
-    if (size == kBlockSize && pending_ == 0.0f &&
-        phase_ + n * frequency_ + (n * (n + 1) * 0.5f) * step < 1.9998f) {
-      float f = frequency_;
-      float phase = phase_;
-      const float gain_step = (to - from) / frames;
-      const float g = from + gain_step;
-      const float x = phase - 1.0f;
-      const float bend = 0.5f * step;
-      const float slope = f + bend;
-      block->curve[0] += x * g;
-      block->curve[1] += x * gain_step + slope * g;
-      block->curve[2] += slope * gain_step + bend * g;
-      block->curve[3] += bend * gain_step;
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-      for (size_t i = 0; i < kBlockSize; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-        f += step;
-        phase += f;
-      }
-      frequency_ = f;
-      phase_ = phase;
+    if (__builtin_expect(size == kBlockSize &&
+        phase_ + n * frequency_ + (n * (n + 1) * 0.5f) * step < 1.9998f, 1)) {
+      RenderRun<true>(step, to, block->saw);
     } else {
-      RenderSaw(step, from, to, block->saw, size);
+      RenderSaw(step, to, block->saw, size);
     }
-    RenderSine(epsilon_step, sine_from, to * sine_scale_, block->sine, size);
+    RenderSine<true>(epsilon_step, to * sine_scale_, block->sine, size);
     // Both ramps end within rounding of their targets. The voice settles
     // once the steps of a further block are too small to change either.
     const bool held = envelope_.spaced() &&
         RoundedSum(frequency_, (frequency - frequency_) / n) == frequency_ &&
         RoundedSum(epsilon_, (epsilon - epsilon_) / n) == epsilon_;
-    // At a fixed epsilon the circle is an ellipse and this form is constant.
-    // Its norm then stays within bounds of which RenderSine checks wider ones.
-    const float form = x_ * x_ + y_ * y_ + epsilon_ * x_ * y_;
-    settled_ = held && form > 0.501f + 0.2505f * epsilon_ &&
-        form < 1.998f - 0.999f * epsilon_;
+    // Both paths normalize the sine each block, even when AUX is skipped.
+    // Only the pitch ramps need to hold.
+    envelope_.set_settled(held);
+  }
+
+  // Fix the registers of the product and the mix, so that R3 can issue each
+  // load and store alongside the oscillator arithmetic.
+  static inline __attribute__((always_inline)) void Mix(
+      float* out, size_t i, float sample) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    register float add __asm__("r7") = sample;
+    __asm__("" : "+r"(add));
+    sample = add;
+    register float sum __asm__("r4") = out[i];
+    __asm__("" : "+r"(sum));
+    sum += sample;
+    __asm__("" : "+r"(sum));
+    out[i] = sum;
+#else
+    out[i] += sample;
+#endif
+  }
+
+  // Each saw rounds both ramps and adds into the mix in voice order.
+  // Carry the rounded gain, not the target, into the next interpolation.
+  template<bool moving>
+  inline __attribute__((always_inline)) void RenderRun(
+      float step, float to, float* out) {
+    float f = frequency_;
+    float g = saw_gain_;
+    float phase = phase_;
+    float sample = next_sample_;
+    const float gain_step = (to - g) / static_cast<float>(kBlockSize);
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < kBlockSize; ++i) {
+#pragma clang fp reassociate(off)
+      if (moving) f += step;
+      g += gain_step;
+      Mix(out, i, (sample - 1.0f) * g);
+      phase += f;
+#if defined(__clang__)
+      // Finish each frame before the next to keep the mix accesses paired.
+      __asm__("" : "+r"(phase));
+#endif
+      sample = phase;
+    }
+    if (moving) frequency_ = f;
+    saw_gain_ = g;
+    phase_ = next_sample_ = phase;
   }
 
   __attribute__((noinline)) void RenderSaw(
-      float step, float g, float to, float* out, size_t size) {
+      float step, float to, float* out, size_t size) {
     float f = frequency_;
+    float g = saw_gain_;
     const float gain_step = (to - g) / static_cast<float>(size);
     float phase = phase_;
-    float next_sample = phase + pending_;
+    float next_sample = next_sample_;
 #if defined(__clang__)
 #pragma clang loop unroll_count(4)
 #endif
@@ -393,7 +765,6 @@ class SwarmVoice {
 #pragma clang fp reassociate(off)
 #endif
       float this_sample = next_sample;
-      next_sample = 0.0f;
       f += step;
       g += gain_step;
       phase += f;
@@ -402,33 +773,31 @@ class SwarmVoice {
         const float t = phase / f;
         this_sample -= t * t;
         next_sample = (1.0f - t) * (1.0f - t);
+        next_sample += phase;
+      } else {
+        next_sample = phase;
       }
-      next_sample += phase;
-      out[i] += (this_sample - 1.0f) * g;
+      Mix(out, i, (this_sample - 1.0f) * g);
     }
     frequency_ = f;
     phase_ = phase;
     // The part of the last edge which falls on the next frame.
-    pending_ = next_sample - phase;
+    next_sample_ = next_sample;
+    saw_gain_ = g;
   }
 
-  // The magic circle of FastSineOscillator.
-  __attribute__((always_inline)) void RenderSine(
-      float step, float g, float to, float* out, size_t size) {
-    float x = x_;
-    float y = y_;
-    const float norm = x * x + y * y;
-    if (__builtin_expect(norm <= 0.5f || norm >= 2.0f, 0)) {
-      const float scale = stmlib::fast_rsqrt_carmack(norm);
-      x *= scale;
-      y *= scale;
-    }
-    float e = epsilon_;
-    const float gain_step = (to - g) / static_cast<float>(size);
+  // One block of the rotation in RenderSine.
+  static inline __attribute__((always_inline)) void Turn(
+      float step, float gain_step, float* out,
+      float* epsilon, float* cosine, float* sine, float* amplitude) {
+    float e = *epsilon;
+    float x = *cosine;
+    float y = *sine;
+    float g = *amplitude;
 #if defined(__clang__)
-#pragma clang loop unroll_count(4)
+#pragma clang loop unroll(full)
 #endif
-    for (size_t i = 0; i < size; ++i) {
+    for (size_t i = 0; i < kBlockSize; ++i) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
 #endif
@@ -436,61 +805,69 @@ class SwarmVoice {
       x += e * y;
       y -= e * x;
       g += gain_step;
-      if (out) out[i] += g * x;
+      Mix(out, i, g * x);
     }
-    epsilon_ = e;
+    *epsilon = e;
+    *cosine = x;
+    *sine = y;
+    *amplitude = g;
+  }
+
+  static inline __attribute__((always_inline)) void Normalize(
+      float* x, float* y) {
+    const float norm = *x * *x + *y * *y;
+    if (__builtin_expect(norm <= 0.5f || norm >= 2.0f, 0)) {
+      const float scale = stmlib::fast_rsqrt_carmack(norm);
+      *x *= scale;
+      *y *= scale;
+    }
+  }
+
+  // The magic circle of FastSineOscillator.
+  template<bool moving>
+  __attribute__((always_inline)) void RenderSine(
+      float step, float to, float* out, size_t size) {
+    float g = sine_gain_;
+    float x = x_;
+    float y = y_;
+    Normalize(&x, &y);
+    float e = epsilon_;
+    if (__builtin_expect(size == kBlockSize, 1)) {
+      const float gain_step = (to - g) / static_cast<float>(kBlockSize);
+      Turn(step, gain_step, out, &e, &x, &y, &g);
+    } else {
+      const float gain_step = (to - g) / static_cast<float>(size);
+      for (size_t i = 0; i < size; ++i) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+        e += step;
+        x += e * y;
+        y -= e * x;
+        g += gain_step;
+        Mix(out, i, g * x);
+      }
+    }
+    if (moving) epsilon_ = e;
+    sine_gain_ = g;
     x_ = x;
     y_ = y;
   }
 
-  // Turn the settled sine by a whole block at once.
-  __attribute__((always_inline)) void Turn() {
-    if (__builtin_expect(rotation_epsilon_ != epsilon_, 0)) PrepareTurn();
-    const float x = x_;
-    const float y = y_;
-    x_ = x * rotation_[0] + y * rotation_[1];
-    y_ = x * rotation_[2] + y * rotation_[3];
-  }
-
-  __attribute__((noinline)) void PrepareTurn() {
-    const float e = epsilon_;
-    rotation_epsilon_ = e;
-    // Advance both columns of the rotation in the same loop.
-    float xx = 1.0f, xy = 0.0f;
-    float yx = 0.0f, yy = 1.0f;
-#if defined(__clang__)
-#pragma clang loop unroll_count(3)
-#endif
-    for (size_t j = 0; j < kBlockSize; ++j) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-      xx += e * yx;
-      xy += e * yy;
-      yx -= e * xx;
-      yy -= e * xy;
-    }
-    rotation_[0] = xx;
-    rotation_[1] = xy;
-    rotation_[2] = yx;
-    rotation_[3] = yy;
-  }
-
-  float rank_;
   GrainEnvelope envelope_;
-  bool fresh_;
-  bool settled_;
-
-  float phase_;
-  float pending_;
-  float frequency_;
 
   float x_;
   float y_;
   float epsilon_;
   float sine_scale_;
-  float rotation_[4];
-  float rotation_epsilon_;
+  float sine_gain_;
+
+  float saw_gain_;
+  float frequency_;
+  float phase_;
+  float next_sample_;
+
+  float rank_;
 };
 
 class SwarmEngine : public Engine {
@@ -513,7 +890,6 @@ class SwarmEngine : public Engine {
   float timbre_;
   float morph_;
   float harmonics_;
-  size_t size_;
   float f0_;
   float density_;
   float size_ratio_;

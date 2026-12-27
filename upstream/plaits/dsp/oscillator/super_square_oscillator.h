@@ -58,7 +58,11 @@ class SuperSquareOscillator {
       float frequency,
       float shape,
       float* out,
-      size_t size) {
+      size_t size,
+      bool in_blocks = false) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
     float master_frequency = frequency;
     frequency *= shape < 0.5f
         ? (0.51f + 0.98f * shape)
@@ -67,6 +71,34 @@ class SuperSquareOscillator {
     master_frequency = FiniteMin(master_frequency, kMaxFrequency);
     frequency = FiniteMin(frequency, kMaxFrequency);
 
+    // When the first addition rounds back to the same frequency, all
+    // subsequent steps do too. Otherwise restart both ramps every block.
+    if (in_blocks && size > kBlockSize) {
+      float master_next = master_frequency_ +
+          (master_frequency - master_frequency_) / float(kBlockSize);
+      float slave_next = slave_frequency_ +
+          (frequency - slave_frequency_) / float(kBlockSize);
+#if defined(__clang__)
+      __asm__("" : "+r"(master_next), "+r"(slave_next));
+#endif
+      if (size % kBlockSize == 0 && master_next == master_frequency_ &&
+          slave_next == slave_frequency_) {
+        master_frequency = master_frequency_;
+        frequency = slave_frequency_;
+      } else {
+        for (size_t i = 0; i < size; i += kBlockSize) {
+          Process(master_frequency, frequency, out + i,
+                  std::min(kBlockSize, size - i));
+        }
+        return;
+      }
+    }
+    Process(master_frequency, frequency, out, size);
+  }
+
+ private:
+  void Process(float master_frequency, float frequency,
+               float* out, size_t size) {
     stmlib::ParameterInterpolator master_fm(
         &master_frequency_, master_frequency, size);
     stmlib::ParameterInterpolator fm(&slave_frequency_, frequency, size);
@@ -81,27 +113,51 @@ class SuperSquareOscillator {
     float boundary = high ? 1.0f : 0.5f;
     float plateau = high ? 1.0f : 0.0f;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Both ramps are bounded by their endpoints, up to rounding.
-    // With each frequency capped at 0.25, 0.0001 covers the error
-    // in twelve frequency and phase additions. If neither oscillator
-    // reaches an edge, keep the exact additions and fill the plateau.
-    if (__builtin_expect(
-            size == 12 &&
-            master_phase + 12.0f * FiniteMax(master_frequency_, master_frequency)
-                < 0.9999f &&
-            slave_phase + 12.0f * FiniteMax(slave_frequency_, frequency)
-                < boundary - 0.0001f, 0)) {
-#pragma clang fp reassociate(off)
-#pragma clang loop unroll(full)
-      for (int i = 0; i < 12; ++i) {
-        master_phase += master_fm.Next();
-        slave_phase += fm.Next();
-        *out++ = 2.0f * next_sample - 1.0f;
-        next_sample = plateau;
-      }
-    } else
+    const bool fixed = master_frequency_ == master_frequency &&
+        slave_frequency_ == frequency;
 #endif
-    while (size--) {
+    while (size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      if (fixed && size >= 4) {
+        const float value = 2.0f * plateau - 1.0f;
+        const float* end = out + size;
+        float* first = out;
+        float pending = 2.0f * next_sample - 1.0f;
+#define PLAITS_SQUARE_PAIR(sample) \
+        "r4 = %[master] + %[m] (f)\n" \
+        "r5 = %[slave] + %[s] (f)\n" \
+        "iff (r4 >= %[one]) goto .LsqExit%=\n" \
+        "iff (r5 >= %[boundary]) goto .LsqExit%=\n" \
+        "%[master] = r4 + %[m] (f) #\n" \
+        "[%[out]++=4] = " sample "\n" \
+        "%[slave] = r5 + %[s] (f)\n" \
+        "iff (%[master] >= %[one]) goto .LsqOdd%=\n" \
+        "iff (%[slave] >= %[boundary]) goto .LsqOdd%=\n" \
+        "[%[out]++=4] = %[value]\n"
+        __asm__ volatile(
+            ".LsqNext%=:\n"
+            PLAITS_SQUARE_PAIR("%[pending]")
+            PLAITS_SQUARE_PAIR("%[value]")
+            "%[pending] = %[value]\n"
+            "if (%[out] < %[limit]) goto .LsqNext%=\n"
+            "goto .LsqExit%=\n"
+            ".LsqOdd%=:\n"
+            "%[master] = r4\n"
+            "%[slave] = r5\n"
+            ".LsqExit%=:\n"
+            : [master] "+&r"(master_phase), [slave] "+&r"(slave_phase),
+              [out] "+&w"(out), [pending] "+&w"(pending)
+            : [value] "w"(value), [limit] "r"(end - 3),
+              [one] "r"(1.0f), [boundary] "r"(boundary),
+              [m] "r"(master_frequency), [s] "r"(frequency)
+            : "r4", "r5", "memory", "cc");
+#undef PLAITS_SQUARE_PAIR
+        if (out != first) next_sample = plateau;
+        size = end - out;
+        if (!size) break;
+      }
+#endif
+      --size;
       bool reset = false;
       bool transition_during_reset = false;
       float reset_time = 0.0f;
@@ -177,8 +233,6 @@ class SuperSquareOscillator {
     high_ = high;
     next_sample_ = next_sample;
   }
-
- private:
   // Oscillator state.
   float master_phase_;
   float slave_phase_;

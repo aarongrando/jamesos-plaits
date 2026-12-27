@@ -39,6 +39,7 @@ using namespace stmlib;
 PLAITS_COLD_INIT_ATTR void ModalEngine::Init(BufferAllocator* allocator) {
   temp_buffer_ = allocator->Allocate<float>(kMaxBlockSize);
   harmonics_lp_ = 0.0f;
+  steady = true;
   Reset();
 }
 
@@ -46,7 +47,7 @@ PLAITS_COLD_INIT_ATTR void ModalEngine::Reset() {
   voice_.Init();
 }
 
-void ModalEngine::Render(
+PLAITS_MODAL_SMALL void ModalEngine::Render(
     const EngineParameters& parameters,
     float* out,
     float* aux,
@@ -61,21 +62,25 @@ void ModalEngine::Render(
         profile, BR_AUDIO_MODEL_SUBSTAGE_ID_PREP);
   }
 #endif
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(8)
-#endif
-  for (size_t i = 0; i < size; ++i) out[i] = 0.0f;
   // The auxiliary output is the excitation itself. Render directly
   // into it unless the two outputs overlap.
   const uintptr_t a = reinterpret_cast<uintptr_t>(aux);
   const uintptr_t b = reinterpret_cast<uintptr_t>(out);
   const bool separate =
       size && (a < b ? b - a : a - b) >= size * sizeof(float);
+#if PLAITS_RESONATOR_BLOCK_KERNELS
+  // The resonator starts a separate output by itself.
+  if (!separate)
+#endif
+  {
+#pragma clang loop unroll(disable)
+    for (size_t i = 0; i < size; ++i) out[i] = 0.0f;
+  }
   if (!separate) fill(&aux[0], &aux[size], 0.0f);
   /* Match the 44.1 kHz time constant for each smoothing update. */
 #if PLAITS_INTERNAL_SAMPLE_RATE == 32000
   const float harmonics_smoothing = 0.0137551406f;
-#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100
+#elif PLAITS_INTERNAL_SAMPLE_RATE == 44100 || PLAITS_ORIGINAL_CLOCK
   /* Reference rate: the official Mutable Instruments constant. */
   const float harmonics_smoothing = 0.01f;
 #elif PLAITS_INTERNAL_SAMPLE_RATE == 48000
@@ -89,7 +94,7 @@ void ModalEngine::Render(
 #if PLAITS_USE_RENDER_CHUNK24
   float rendered_harmonics;
 #if FM1_MODAL20_RENDER_CHUNK24
-  if (size == kMaxBlockSize) {
+  if (!parameters.in_blocks && size == kMaxBlockSize) {
     ONE_POLE(harmonics_lp_, parameters.harmonics, harmonics_smoothing);
     const float first = harmonics_lp_;
     ONE_POLE(harmonics_lp_, parameters.harmonics, harmonics_smoothing);
@@ -99,7 +104,7 @@ void ModalEngine::Render(
     rendered_harmonics = harmonics_lp_;
   }
 #else
-  if (size == kMaxBlockSize) {
+  if (!parameters.in_blocks && size == kMaxBlockSize) {
     /* Match the reference 12-frame smoothing time constant while holding
      * this call's control value across the 24-frame source render. */
     ONE_POLE(harmonics_lp_, parameters.harmonics, harmonics_smoothing);
@@ -111,33 +116,38 @@ void ModalEngine::Render(
   ONE_POLE(harmonics_lp_, parameters.harmonics, harmonics_smoothing);
   const float rendered_harmonics = harmonics_lp_;
 #endif
-#if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
   const float f0 = NoteToFrequency(parameters.note);
+#if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
   if (profile) {
     br_audio_model_substage_end(
         profile, BR_AUDIO_MODEL_SUBSTAGE_ID_PREP, 0u);
   }
 #endif
-  
-  voice_.Render(
-      trigger_unpatched,
-      parameters.trigger & TRIGGER_RISING_EDGE,
-      parameters.accent,
+  ModalVoice::StructureRamp ramp = {
+    &harmonics_lp_, parameters.harmonics, harmonics_smoothing
+  };
+  // A normal voice renders excitation straight to AUX. For overlapping
+  // outputs the available scratch holds just one short call at a time.
+  const bool grouped = parameters.in_blocks && separate && !(size % kBlockSize);
+  const size_t count = parameters.in_blocks && !grouped ? kBlockSize : size;
+  for (size_t pos = 0; pos < size; pos += count) {
+    voice_.Render(
+        trigger_unpatched,
+        !pos && (parameters.trigger & TRIGGER_RISING_EDGE),
+        parameters.accent,
+        f0,
+        pos ? ramp.Next() : rendered_harmonics,
+        parameters.timbre,
+        parameters.morph,
 #if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
-      f0,
-#else
-      NoteToFrequency(parameters.note),
+        profile,
 #endif
-      rendered_harmonics,
-      parameters.timbre,
-      parameters.morph,
-#if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
-      profile,
-#endif
-      separate ? aux : temp_buffer_,
-      out,
-      separate ? nullptr : aux,
-      size);
+        separate ? aux + pos : temp_buffer_,
+        out + pos,
+        separate ? nullptr : aux + pos,
+        min(count, size - pos),
+        grouped ? &ramp : nullptr);
+  }
 }
 
 }  // namespace plaits

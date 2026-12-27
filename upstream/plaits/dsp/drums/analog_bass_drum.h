@@ -34,16 +34,15 @@
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/filter.h"
 #include "stmlib/dsp/parameter_interpolator.h"
-#include "stmlib/dsp/positive_reciprocal.h"
 #include "stmlib/dsp/units.h"
 
 #include "plaits/dsp/dsp.h"
+#include "plaits/dsp/drums/kit_random.h"
 #include "plaits/dsp/oscillator/sine_oscillator.h"
 
 /* Device-only placement of the call-free kick render loop in RAM code. Its
  * callers stay in XIP flash, beyond direct-call range of RAM, so Render()
- * reaches the RAM copy through a volatile member-function pointer (as
- * ResonatorSvf reaches its paired kernel). */
+ * reaches the RAM copy through a volatile member-function pointer. */
 #ifndef FM1_PLAITS_KICK_RAM
 #define FM1_PLAITS_KICK_RAM 1
 #endif
@@ -80,25 +79,6 @@ class AnalogBassDrum {
     oscillator_.Init();
   }
   
-  // Same seed and two refinements as PositiveReciprocalTwoStep. The
-  // device always takes that branch. At decay <= 1 and f <= 0.4 the
-  // resonance is between 1 and 62000. The dirty tangent g is below
-  // 2.1, so 1 + r*g + g*g is between 1 and 8 as well.
-  static inline float KickReciprocal(float x) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    uint32_t bits;
-    __builtin_memcpy(&bits, &x, sizeof(bits));
-    bits = 0x7ef311c3u - bits;
-    float y;
-    __builtin_memcpy(&y, &bits, sizeof(y));
-    y *= 2.0f - x * y;
-    y *= 2.0f - x * y;
-    return y;
-#else
-    return stmlib::PositiveReciprocalTwoStep(x);
-#endif
-  }
-
   inline float Diode(float x) {
     if (x >= 0.0f) {
       return x;
@@ -158,48 +138,83 @@ class AnalogBassDrum {
   __attribute__((noinline)) void RenderTail(
       bool settled, float fixed_pulse, float f0, float tone, float q,
       float self_fm_amount, float* out, size_t size) {
-    float g, rg, h;
-    const auto tune = [&](float frequency) {
-      const float f = FiniteMin(frequency, 0.4f);
-      g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(f);
-      rg = KickReciprocal(1.0f + q * f) + g;
-      h = KickReciprocal(1.0f + rg * g);
+    const float tone_f = FiniteMin(4.0f * f0 * cached_tone_ratio_, 1.0f);
+    const float leak = 0.08f * (tone + 0.25f);
+    float scale = 0.001f / f0;
+    const float negative_scale = -scale;
+    float decay = 1.0f - 1.0f / (0.2e-3f * kSampleRate);
+    float k = 1.0f / (0.1e-3f * kSampleRate);
+    float retrig_decay = 1.0f - 1.0f / (0.05f * kSampleRate);
+    float retrig_gain = 0.2f, pulse_leak = 0.044f;
+    float one = 1.0f, half = 0.5f, diode_gain = 1.4f * 0.5f;
+    float lp_gain = 10.0f, punch_offset = 0.7f, punch_gain = 0.08f;
+    float f_max = 0.4f, tan_a = 3.736e-01f * M_PI_POW_3, tan_b = M_PI_F;
+    KeepValue(scale, retrig_decay, retrig_gain, one, half, diode_gain);
+    if (feedback) {
+      KeepValue(lp_gain, punch_offset, punch_gain, f_max, tan_a, tan_b);
+    } else {
+      KeepValue(decay, k, pulse_leak);
+    }
+    // Both terms of the diode's quotient are halved. That is exact here, as
+    // the argument is zero or at least 2^-25. The pulse decays through the
+    // subnormal range and needs Diode itself.
+    const auto punch_diode = [&](float x) __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+      if (__builtin_expect(x >= 0.0f, 0)) return x;
+      return diode_gain * x / (half - x);
+    };
+    float g, r, h;
+    const auto tune = [&](float frequency) __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+      const float f = FiniteMin(frequency, f_max);
+      g = f * (tan_b + tan_a * f * f);
+      r = one / (one + q * f);
+      h = one / (one + r * g + g * g);
     };
     if (!feedback) tune(f0);
-    const float tone_f = FiniteMin(4.0f * f0 * cached_tone_ratio_, 1.0f);
-    // Preserve the R3 grouping of the original filter, exciter and leak.
-    const float leak = tone * 0.08f + 0.02f;
-    const float decay = 1.0f - 1.0f / (0.2e-3f * kSampleRate);
-    const float k = 1.0f / (0.1e-3f * kSampleRate);
     float p = pulse_, pl = pulse_lp_, fm = fm_pulse_lp_;
     float retrig = retrig_pulse_;
     float lp = lp_out_;
     float low = tone_lp_;
     float s1 = res_state_1_, s2 = res_state_2_;
-    while (size--) {
+    const auto step = [&](bool quiet) __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
       float pulse = fixed_pulse;
       if (feedback) {
-        const float x = 10.0f * lp - 1.0f;
-        const float punch = x < 0.0f ? (1.4f * x) / (1.0f - (x + x)) : x;
-        const float fm = (punch * 0.08f + (0.08f * 0.7f)) * self_fm_amount;
-        tune(f0 * (1.0f + fm));
-      } else if (!settled) {
+        const float punch = punch_offset + punch_diode(lp_gain * lp - one);
+        tune(f0 * (one + punch * punch_gain * self_fm_amount));
+      }
+      if (!settled) {
         p *= decay;
         pl += k * (p - pl);
         fm += k * (0.0f - fm);
-        const float x = p * 1.044f - pl;
-        pulse = x < 0.0f ? x * 1.4f / (1.0f + __builtin_fabsf(x + x)) : x;
+        pulse = Diode((p - pl) + p * pulse_leak);
       }
-      retrig *= 1.0f - 1.0f / (0.05f * kSampleRate);
-      const float in = ((pulse - retrig * 0.2f) * 0.001f) / f0;
-      const float d = ((in - (s2 + rg * s1)) * g) * h;
+      retrig *= retrig_decay;
+      const float in = quiet ? (retrig * retrig_gain) * negative_scale
+                             : (pulse - retrig * retrig_gain) * scale;
+      const float d = g * ((in - r * s1 - g * s1 - s2) * h);
       const float bp = d + s1;
       s1 = d + bp;
       lp = g * bp + s2;
       s2 = g * bp + lp;
-      low += ((pulse * leak - low) + bp) * tone_f;
+      ONE_POLE(low, quiet ? bp : pulse * leak + bp, tone_f);
       *out++ = low;
+    };
+    // Without feedback the loop is short-lived. Keep only one copy of it.
+    // A settled pulse is zero or subnormal. It rounds away against the
+    // retrigger pulse, and usually its leakage is exactly zero.
+    if (feedback && settled && fixed_pulse * leak == 0.0f &&
+        __builtin_fabsf(retrig) > 1.0e-15f) {
+      for (size_t n = size >> 1; n; --n) {
+        step(true);
+        step(true);
+      }
+      size &= 1;
+    }
+    while (__builtin_expect(size != 0, !feedback)) {
+      step(false);
+      --size;
     }
     pulse_ = p;
     pulse_lp_ = pl;
@@ -234,15 +249,13 @@ class AnalogBassDrum {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     // At most 1.7e-8 is added to 1 here, below half a binary32 ulp.
     // The FM envelope only decreases after the pulse ends.
-    if (!fm_pulse_remaining_samples_ && self_fm_amount == 0.0f &&
-        fm_pulse_lp_ < 1.0e-8f) {
-      RenderTail<false>(settled, fixed_pulse, f0, tone, q, 0.0f, out, size);
-      return;
-    }
-    // At its decay fixed point the FM pulse is zero or subnormal.
-    // Adding its contribution to 1 rounds to exactly 1.
-    if (settled) {
-      RenderTail<true>(true, fixed_pulse, f0, tone, q, self_fm_amount, out, size);
+    if (!fm_pulse_remaining_samples_ && fm_pulse_lp_ < 1.0e-8f) {
+      if (self_fm_amount == 0.0f) {
+        RenderTail<false>(settled, fixed_pulse, f0, tone, q, 0.0f, out, size);
+      } else {
+        RenderTail<true>(settled, fixed_pulse, f0, tone, q, self_fm_amount,
+                         out, size);
+      }
       return;
     }
 #endif
@@ -299,10 +312,16 @@ class AnalogBassDrum {
     // Keep the per-sample state in locals and write it back after the
     // loop. The arithmetic is the same as the member version, in the same
     // order. The resonator is an Svf whose coefficients are computed per
-    // sample with the two-step reciprocal and whose state
-    // lives in res_state_1_/res_state_2_. The two trigger pulse counters stay
+    // sample. The two trigger pulse counters stay
     // in the object: they are only touched during the first samples after a
     // trigger, which take a rarely used branch.
+    float pulse_decay = 1.0f - 1.0f / kPulseDecayTime;
+    float retrig_decay = 1.0f - 1.0f / kRetrigPulseDuration;
+    float pulse_f = 1.0f / kPulseFilterTime;
+    float retrig_gain = 0.2f, pulse_leak = 0.044f, attack_gain = 1.7f;
+    float one = 1.0f, f_max = 0.4f;
+    // The coefficients of OnePole::tan<FREQUENCY_DIRTY>.
+    float tan_a = 3.736e-01f * M_PI_POW_3, tan_b = M_PI_F;
     const float pulse_height = pulse_height_;
     float pulse_state = pulse_;
     float pulse_lp = pulse_lp_;
@@ -313,12 +332,19 @@ class AnalogBassDrum {
     float s1 = res_state_1_;
     float s2 = res_state_2_;
     
+#if FM1_PLAITS_KICK_RAM_ACTIVE && \
+    defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    KeepValue(one, pulse_f);
+#endif
     while (size--) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+#endif
       // Q39 / Q40, Q41 / Q42
       float pulse;
       if (settled) {
         pulse = fixed_pulse;
-        retrig_pulse *= 1.0f - 1.0f / kRetrigPulseDuration;
+        retrig_pulse *= retrig_decay;
       } else {
         float fm_pulse = 0.0f;
         if (__builtin_expect(
@@ -328,7 +354,7 @@ class AnalogBassDrum {
             pulse = pulse_remaining_samples_ ? pulse_height : pulse_height - 1.0f;
             pulse_state = pulse;
           } else {
-            pulse_state *= 1.0f - 1.0f / kPulseDecayTime;
+            pulse_state *= pulse_decay;
             pulse = pulse_state;
           }
           if (fm_pulse_remaining_samples_) {
@@ -337,57 +363,43 @@ class AnalogBassDrum {
             // C39 / C52
             retrig_pulse = fm_pulse_remaining_samples_ ? 0.0f : -0.8f;
           } else {
-            retrig_pulse *= 1.0f - 1.0f / kRetrigPulseDuration;
+            retrig_pulse *= retrig_decay;
           }
         } else {
-          pulse_state *= 1.0f - 1.0f / kPulseDecayTime;
+          pulse_state *= pulse_decay;
           pulse = pulse_state;
           // C39 / R161
-          retrig_pulse *= 1.0f - 1.0f / kRetrigPulseDuration;
+          retrig_pulse *= retrig_decay;
         }
         // C40 / R163 / R162 / D83
-        ONE_POLE(pulse_lp, pulse, 1.0f / kPulseFilterTime);
-        pulse = Diode((pulse - pulse_lp) + pulse * 0.044f);
-        ONE_POLE(fm_pulse_lp, fm_pulse, 1.0f / kPulseFilterTime);
+        ONE_POLE(pulse_lp, pulse, pulse_f);
+        pulse = Diode((pulse - pulse_lp) + pulse * pulse_leak);
+        ONE_POLE(fm_pulse_lp, fm_pulse, pulse_f);
       }
       // Q43 and R170 leakage
       const float punch = self_fm_amount == 0.0f
           ? 0.0f : 0.7f + Diode(10.0f * lp_out - 1.0f);
 
       // Q43 / R165
-      float attack_fm = fm_pulse_lp * 1.7f * attack_fm_amount;
+      float attack_fm = fm_pulse_lp * attack_gain * attack_fm_amount;
       float self_fm = punch * 0.08f * self_fm_amount;
-      float f = f0 * (1.0f + attack_fm + self_fm);
+      float f = f0 * (one + attack_fm + self_fm);
       // Both FM contributions are nonnegative for the engine controls.
-      f = FiniteMin(f, 0.4f);
+      f = FiniteMin(f, f_max);
 
       float resonator_out;
       {
-        // Svf::set_f_q_uncached[_two_step]<FREQUENCY_DIRTY>(f, 1.0f + q * f)
-        const float resonance = 1.0f + q * f;
-        const float g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(f);
-        const float r = KickReciprocal(resonance);
-        const float h =
-            KickReciprocal(1.0f + r * g + g * g);
+        // Approximate reciprocals accumulate pitch error in the feedback loop.
+        const float resonance = one + q * f;
+        const float g = f * (tan_b + tan_a * f * f);
+        const float r = one / resonance;
+        const float h = one / (one + r * g + g * g);
         // Svf::Process<FILTER_MODE_BAND_PASS, FILTER_MODE_LOW_PASS>
-        const float in = (pulse - retrig_pulse * 0.2f) * scale;
-        float bp, lp;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        {
-#pragma clang fp reassociate(off)
-          // Preserve the device filter's original rounding order when
-          // both Newton steps are visible to the optimizer.
-          const float d = ((in - (s2 + (r + g) * s1)) * g) * h;
-          bp = d + s1;
-          s1 = d + bp;
-        }
-#else
-        float hp;
-        hp = (in - r * s1 - g * s1 - s2) * h;
-        bp = g * hp + s1;
+        const float in = (pulse - retrig_pulse * retrig_gain) * scale;
+        const float hp = (in - r * s1 - g * s1 - s2) * h;
+        const float bp = g * hp + s1;
         s1 = g * hp + bp;
-#endif
-        lp = g * bp + s2;
+        const float lp = g * bp + s2;
         s2 = g * bp + lp;
         resonator_out = bp;
         lp_out = lp;
@@ -405,6 +417,50 @@ class AnalogBassDrum {
     tone_lp_ = tone_lp;
     res_state_1_ = s1;
     res_state_2_ = s2;
+  }
+
+  // What a kick carries from one render to the next. The coefficients are
+  // recomputed by the next render, and the sustain state is never used.
+  struct SavedState {
+    int32_t pulse_remaining_samples;
+    int32_t fm_pulse_remaining_samples;
+    float pulse;
+    float pulse_height;
+    float pulse_lp;
+    float fm_pulse_lp;
+    float retrig_pulse;
+    float lp_out;
+    float tone_lp;
+    stmlib::Svf::History resonator;
+  };
+
+  void SaveState(SavedState* dest) const {
+    dest->pulse_remaining_samples = pulse_remaining_samples_;
+    dest->fm_pulse_remaining_samples = fm_pulse_remaining_samples_;
+    dest->pulse = pulse_;
+    dest->pulse_height = pulse_height_;
+    dest->pulse_lp = pulse_lp_;
+    dest->fm_pulse_lp = fm_pulse_lp_;
+    dest->retrig_pulse = retrig_pulse_;
+    dest->lp_out = lp_out_;
+    dest->tone_lp = tone_lp_;
+    dest->resonator.s1 = res_state_1_;
+    dest->resonator.s2 = res_state_2_;
+  }
+
+  // Call after Init.
+  void RestoreState(const SavedState& src) {
+    pulse_remaining_samples_ = src.pulse_remaining_samples;
+    fm_pulse_remaining_samples_ = src.fm_pulse_remaining_samples;
+    pulse_ = src.pulse;
+    pulse_height_ = src.pulse_height;
+    pulse_lp_ = src.pulse_lp;
+    fm_pulse_lp_ = src.fm_pulse_lp;
+    retrig_pulse_ = src.retrig_pulse;
+    lp_out_ = src.lp_out;
+    tone_lp_ = src.tone_lp;
+    res_state_1_ = src.resonator.s1;
+    res_state_2_ = src.resonator.s2;
   }
 
  private:

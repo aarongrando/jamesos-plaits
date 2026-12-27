@@ -55,7 +55,7 @@
 /* Device-only placement of the call-free 808 metallic-noise loop in RAM code.
  * HiHat::Render stays in XIP flash, beyond direct-call range of RAM, so
  * SquareNoise::Render reaches the RAM copy through a volatile member-function
- * pointer (as ResonatorSvf reaches its paired kernel). Body unchanged. */
+ * pointer. */
 #ifndef FM1_PLAITS_SQUARE_NOISE_RAM
 #define FM1_PLAITS_SQUARE_NOISE_RAM 1
 #endif
@@ -65,6 +65,15 @@
   __attribute__((section(".ram_audio.plaits_drums"), noinline))
 #else
 #define FM1_PLAITS_SQUARE_NOISE_RAM_ACTIVE 0
+#endif
+
+// The ring modulator by pairs keeps the rounding order of the R3 build.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE && \
+    FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
+#define FM1_PLAITS_HIHAT_RINGMOD_PAIRS 1
+#else
+#define FM1_PLAITS_HIHAT_RINGMOD_PAIRS 0
 #endif
 
 namespace plaits {
@@ -100,15 +109,94 @@ class SquareNoise {
     std::fill(&phase_[0], &phase_[6], 0);
   }
     
+#if FM1_PLAITS_SQUARE_SUM_TABLE
+  static __attribute__((always_inline)) inline const uint32_t* SquareSums() {
+    static const uint32_t kSquareSumBits[7] FM1_FAST_CONST = {
+        0xbf800000u, 0xbf2b851eu, 0xbeae147au, 0xbc23d700u,
+        0x3ea3d70cu, 0x3f266668u, 0x3f7ae148u
+    };
+    return kSquareSumBits;
+  }
+#endif
+
 #if FM1_PLAITS_SQUARE_NOISE_RAM_ACTIVE
   typedef void (SquareNoise::*RenderRamFn)(
       float, float*, float*, float*, size_t);
 
-  void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size) {
+  void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size,
+              bool in_blocks = false) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_PLAITS_SQUARE_SUM_TABLE
+    if (f0 < 0.049f && f0 > 1.0e-6f && size && size % 6 == 0) {
+      RenderEdges(f0, out, size);
+      return;
+    }
+#endif
     RenderRamFn volatile render = &SquareNoise::RenderRam;
     const RenderRamFn render_fn = render;
     (this->*render_fn)(f0, temp_1, temp_2, out, size);
   }
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_PLAITS_SQUARE_SUM_TABLE
+  // At low pitch the squares rarely change. Mark their edges in the output,
+  // then sum the marks. The phases are integers, so every edge falls on the
+  // sample where the accumulator itself would cross.
+  __attribute__((noinline)) void RenderEdges(
+      float f0, float* out, size_t size) {
+    static const float ratios[6] = {
+        1.0f, 1.304f, 1.466f, 1.787f, 1.932f, 2.536f
+    };
+    typedef int32_t __attribute__((may_alias)) Mark;
+    Mark* marks = reinterpret_cast<Mark*>(out);
+    for (size_t n = 0; n < size; n += 6) {
+#pragma clang loop unroll(full)
+      for (size_t i = 0; i < 6; ++i) marks[n + i] = 0;
+    }
+    int32_t high = 0;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 6; ++i) {
+      const uint32_t half = 0x7fffffffu;
+      const uint32_t increment =
+          static_cast<uint32_t>(f0 * ratios[i] * 4294967296.0f);
+      const uint32_t start = phase_[i];
+      phase_[i] = start + increment * size;
+      const int32_t level = start >> 31;
+      high += level;
+      int32_t mark = 1 - 2 * level;
+      // Whole steps left before the next edge, here and after any edge.
+      uint32_t phase = start & half;
+      int32_t position = (half - phase) / increment;
+      phase += position * increment;
+      const int32_t steps = half / increment;
+      const uint32_t span = steps * increment + increment - half - 1;
+      while (position < static_cast<int32_t>(size)) {
+        marks[position] += mark;
+        mark = -mark;
+        phase += span;
+        position += steps + 1;
+        if (phase > half) {
+          phase -= increment;
+          --position;
+        }
+      }
+    }
+    const uint32_t* sums = SquareSums();
+    KeepValue(sums);
+    do {
+      int32_t change = marks[0];
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 6; ++i) {
+        high += change;
+        if (i != 5) change = marks[i + 1];
+        const uint32_t value = sums[high];
+        marks[i] = value;
+      }
+      marks += 6;
+      size -= 6;
+    } while (size);
+  }
+#endif
 
   // Ordinary inline helpers do not inline into another section on this
   // compiler; keep the original body as an always_inline member.
@@ -121,7 +209,8 @@ class SquareNoise {
 #else
   void Render(
 #endif
-      float f0, float* temp_1, float* temp_2, float* out, size_t size) {
+      float f0, float* temp_1, float* temp_2, float* out, size_t size,
+      bool in_blocks = false) {
     const float ratios[6] = {
         // Nominal f0: 414 Hz
         1.0f, 1.304f, 1.466f, 1.787f, 1.932f, 2.536f
@@ -136,6 +225,13 @@ class SquareNoise {
       phase[i] = phase_[i];
     }
 
+#if FM1_PLAITS_SQUARE_SUM_TABLE && \
+    defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    const uint32_t* sums = SquareSums();
+    KeepValue(sums);
+#elif FM1_PLAITS_SQUARE_SUM_TABLE
+    const uint32_t* const sums = SquareSums();
+#endif
     while (size--) {
       phase[0] += increment[0];
       phase[1] += increment[1];
@@ -151,17 +247,13 @@ class SquareNoise {
       noise += (phase[4] >> 31);
       noise += (phase[5] >> 31);
 #if FM1_PLAITS_SQUARE_SUM_TABLE
-      static const uint32_t kSquareSumBits[7] FM1_FAST_CONST = {
-          0xbf800000u, 0xbf2b851eu, 0xbeae147au, 0xbc23d700u,
-          0x3ea3d70cu, 0x3f266668u, 0x3f7ae148u
-      };
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
       // Form the word index once. Otherwise R3 scales each bit to a
       // byte offset separately, adding six masks in the phase loop.
       __asm__ volatile("" : "+r"(noise));
 #endif
       float value;
-      __builtin_memcpy(&value, &kSquareSumBits[noise], sizeof(value));
+      __builtin_memcpy(&value, &sums[noise], sizeof(value));
       *out++ = value;
 #else
       *out++ = 0.33f * static_cast<float>(noise) - 1.0f;
@@ -171,6 +263,16 @@ class SquareNoise {
     for (int i = 0; i < 6; ++i) {
       phase_[i] = phase[i];
     }
+  }
+
+  struct SavedState { uint32_t phase[6]; };
+
+  void SaveState(SavedState* dest) const {
+    std::copy(&phase_[0], &phase_[6], &dest->phase[0]);
+  }
+
+  void RestoreState(const SavedState& src) {
+    std::copy(&src.phase[0], &src.phase[6], &phase_[0]);
   }
 
  private:
@@ -190,11 +292,31 @@ class RingModNoise {
     }
   }
   
+#if FM1_PLAITS_HIHAT_RINGMOD_PAIRS
+  void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size,
+              bool in_blocks = false) {
+#pragma clang fp reassociate(off)
+    const float ratio = f0 / (0.01f + f0);
+    static const float kPairs[3][2] = {
+        { 200.0f / kSampleRate, 7530.0f / kSampleRate },
+        { 510.0f / kSampleRate, 8075.0f / kSampleRate },
+        { 730.0f / kSampleRate, 10500.0f / kSampleRate }
+    };
+#pragma clang loop unroll_count(4)
+    for (size_t j = 0; j < size; ++j) out[j] = 0.0f;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 3; ++i) {
+      AddPair(&oscillator_[2 * i], kPairs[i][0] * ratio, kPairs[i][1] * ratio,
+              in_blocks, out, size);
+    }
+  }
+#else
   // Few squares have an edge within a short block, so longer runs are
   // still rendered block by block.
-  void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size) {
+  void Render(float f0, float* temp_1, float* temp_2, float* out, size_t size,
+              bool in_blocks = false) {
     do {
-      const size_t n = size > kMaxBlockSize ? kBlockSize : size;
+      const size_t n = in_blocks || size > kMaxBlockSize ? kBlockSize : size;
       RenderBlock(f0, temp_1, temp_2, out, n);
       out += n;
       size -= n;
@@ -216,26 +338,13 @@ class RingModNoise {
     std::fill(&out[0], &out[size], 0.0f);
 #endif
 
-    float inverse_f[3][2] = {};
-    const bool use_fast_reciprocal = size == kMaxBlockSize;
-    const float inverse_block_size = 1.0f / static_cast<float>(kMaxBlockSize);
-    if (use_fast_reciprocal) {
-      const float inverse_ratio = 1.0f / ratio;
-      inverse_f[0][0] = (kSampleRate / 200.0f) * inverse_ratio;
-      inverse_f[0][1] = (kSampleRate / 7530.0f) * inverse_ratio;
-      inverse_f[1][0] = (kSampleRate / 510.0f) * inverse_ratio;
-      inverse_f[1][1] = (kSampleRate / 8075.0f) * inverse_ratio;
-      inverse_f[2][0] = (kSampleRate / 730.0f) * inverse_ratio;
-      inverse_f[2][1] = (kSampleRate / 10500.0f) * inverse_ratio;
-    }
 #if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE
     // out = ((0 + q0 * w0) + q1 * w1) + q2 * w2, with q the squares and w the
     // saws. A square that holds one level L for the chunk gives q * w = L * w
     // exactly, so only its saw is rendered (by the unchanged saw code).
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     // The square frequencies are at most 730 Hz, so even the full
-    // kit block is shorter than one period. RenderSteadyReciprocal
-    // always falls back to ordinary interpolation for these squares.
+    // kit block is shorter than one period.
     constexpr bool ring_square = 730u * kMaxBlockSize < kSampleRateHz;
 #else
     constexpr bool ring_square = false;
@@ -255,12 +364,9 @@ class RingModNoise {
       // For a square with an edge, apply its BLEP-corrected waveform
       // directly to its saw. This leaves a single ordered sum for all
       // three pairs and needs no separate square buffer.
-      RenderSaw(&oscillator_[1], f[0][1], inverse_f[0][1], inverse_block_size,
-                use_fast_reciprocal, out, size);
-      RenderSaw(&oscillator_[3], f[1][1], inverse_f[1][1], inverse_block_size,
-                use_fast_reciprocal, temp_1, size);
-      RenderSaw(&oscillator_[5], f[2][1], inverse_f[2][1], inverse_block_size,
-                use_fast_reciprocal, temp_2, size);
+      RenderSaw(&oscillator_[1], f[0][1], out, size);
+      RenderSaw(&oscillator_[3], f[1][1], temp_1, size);
+      RenderSaw(&oscillator_[5], f[2][1], temp_2, size);
       if (ring_square && !constant[0]) {
         oscillator_[0].ApplyRingSquare(f[0][0], out, size);
         level[0] = 1.0f;
@@ -290,36 +396,234 @@ class RingModNoise {
     std::fill(&out[0], &out[size], 0.0f);
     for (int i = 0; i < 3; ++i) {
       if (constant[i]) {
-        RenderSaw(&oscillator_[2 * i + 1], f[i][1], inverse_f[i][1],
-                  inverse_block_size, use_fast_reciprocal, temp_2, size);
+        RenderSaw(&oscillator_[2 * i + 1], f[i][1], temp_2, size);
         const float level_i = level[i];
         for (size_t j = 0; j < size; ++j) {
           out[j] += level_i * temp_2[j];
         }
       } else {
-        RenderPair(&oscillator_[2 * i], f[i], inverse_f[i],
-                   inverse_block_size, use_fast_reciprocal, temp_1, temp_2,
-                   out, size);
+        RenderPair(&oscillator_[2 * i], f[i], temp_1, temp_2, out, size);
       }
     }
 #else
     for (int i = 0; i < 3; ++i) {
-      RenderPair(&oscillator_[2 * i], f[i], inverse_f[i], inverse_block_size,
-                 use_fast_reciprocal, temp_1, temp_2, out, size);
+      RenderPair(&oscillator_[2 * i], f[i], temp_1, temp_2, out, size);
     }
 #endif
   }
 
+#endif
+
+  struct SavedState { Oscillator::EdgeState oscillator[6]; };
+
+  void SaveState(SavedState* dest) const {
+    for (int i = 0; i < 6; ++i) {
+      dest->oscillator[i] = oscillator_[i].edge_state();
+    }
+  }
+
+  // Call after Init.
+  void RestoreState(const SavedState& src) {
+    for (int i = 0; i < 6; ++i) {
+      oscillator_[i].set_edge_state(src.oscillator[i]);
+    }
+  }
+
  private:
+#if FM1_PLAITS_HIHAT_RINGMOD_PAIRS
+  static const size_t kHalfBlock = kBlockSize / 2;
+
+  // A saw whose values are all held at twice their size. The doubling is
+  // exact and cancels in the BLEP position, and it makes the bipolar output
+  // a single subtraction.
+  struct Saw {
+    float phase;
+    float frequency;
+    float next;
+
+    __attribute__((always_inline)) inline float Next(float one, float two) {
+#pragma clang fp reassociate(off)
+      float sample = next;
+      phase += frequency;
+      next = phase;
+      if (__builtin_expect(phase >= two, 0)) {
+        phase -= two;
+        // Use the actual ramp frequency even for a steady kit block.
+        // Multiplying by the target reciprocal rounds the edge differently.
+        const float t = phase / frequency;
+        const float u = one - t;
+        sample -= t * t;
+        next = phase + u * u;
+      }
+      return sample - one;
+    }
+  };
+
+  // Add the saw while its square holds one level, which only sets its sign.
+  static __attribute__((noinline)) void AddLevel(
+      Saw* state, uint32_t sign, float* out, size_t half_blocks) {
+#pragma clang fp reassociate(off)
+    Saw saw = *state;
+    float one = 1.0f, two = 2.0f;
+    KeepValue(one, two);
+    for (; half_blocks; --half_blocks) {
+#pragma clang loop unroll(full)
+      for (size_t j = 0; j < kHalfBlock; ++j) {
+        float value = saw.Next(one, two);
+        uint32_t bits;
+        __builtin_memcpy(&bits, &value, sizeof(bits));
+        bits ^= sign;
+        __builtin_memcpy(&value, &bits, sizeof(value));
+        *out++ += value;
+      }
+    }
+    *state = saw;
+  }
+
+  // Add a square times a saw to the output, through a whole run. A run takes
+  // the same steps as RenderBlock. Only the kit uses a true 24-frame
+  // block. A voice run of that length still has two 12-frame ramps.
+  static __attribute__((noinline)) void AddPair(
+      Oscillator* pair, float square_f, float saw_f, bool in_blocks,
+      float* out, size_t size) {
+#pragma clang fp reassociate(off)
+    Oscillator::EdgeState square = pair[0].edge_state();
+    Oscillator::EdgeState edge = pair[1].edge_state();
+    square_f = FiniteClamp(square_f, kMinFrequency, kMaxFrequency);
+    saw_f = 2.0f * FiniteClamp(saw_f, kMinFrequency, kMaxFrequency);
+    Saw saw = { 2.0f * edge.phase, 2.0f * edge.frequency,
+                2.0f * edge.next_sample };
+    float f = square.frequency;
+    float phase = square.phase;
+    float next = square.next_sample;
+    bool high = square.high;
+    while (size) {
+      size_t n = in_blocks || size > kMaxBlockSize ? kBlockSize : size;
+      const float frames = static_cast<float>(n);
+      const float step = (square_f - f) / frames;
+      const float saw_step = (saw_f - saw.frequency) / frames;
+      const bool settled = n % kBlockSize == 0 && f + step == f &&
+          saw.frequency + saw_step == saw.frequency;
+      // Frequencies that rest over one block rest over all of its size.
+      if (settled && in_blocks) n = size;
+      size -= n;
+      while (n) {
+        if (settled && next == (high ? 1.0f : 0.0f)) {
+          // Find how long the square stays at its level, to half a block.
+          size_t level = 0;
+          const float limit = high ? 1.0f : 0.5f;
+          float block_step = 0.0f;
+          while (n >= kBlockSize) {
+            float p = phase;
+#pragma clang loop unroll(full)
+            for (size_t j = 0; j < kHalfBlock; ++j) p += f;
+            const float middle = p;
+#pragma clang loop unroll(full)
+            for (size_t j = 0; j < kHalfBlock; ++j) p += f;
+            if (!(p < limit)) {
+              if (middle < limit) {
+                phase = middle;
+                ++level;
+                n -= kHalfBlock;
+              }
+              break;
+            }
+            phase = p;
+            level += 2;
+            n -= kBlockSize;
+            // Take all the equal blocks of this binade at once. The sum
+            // and its multiples are exact. Only the quotient is rounded,
+            // at most up to the block that would reach the end.
+            const float end = BinadeStep(p, f, &block_step);
+            if (end != 0.0f && n >= kBlockSize) {
+              int32_t blocks = std::min(
+                  static_cast<int32_t>((end - p) / block_step),
+                  static_cast<int32_t>(n / kBlockSize));
+              p += static_cast<float>(blocks) * block_step;
+              if (p >= end) {
+                p -= block_step;
+                --blocks;
+              }
+              phase = p;
+              level += 2 * blocks;
+              n -= kBlockSize * blocks;
+            }
+          }
+          if (level) {
+            AddLevel(&saw, high ? 0u : 0x80000000u, out, level);
+            out += level * kHalfBlock;
+            if (!n) break;
+          }
+        }
+        size_t m = settled ? kHalfBlock : n;
+        n -= m;
+        // AddLevel takes the address of the ramp. Copy it for this loop.
+        Saw ramp = saw;
+        do {
+          // The edges of Oscillator::ApplyRingSquare.
+          float sample = next;
+          f += step;
+          phase += f;
+          if (phase < 0.5f) {
+            next = high ? 1.0f : 0.0f;
+          } else if (__builtin_expect(phase >= 1.0f, 0)) {
+            phase -= 1.0f;
+            const float t = phase / f;
+            sample -= stmlib::ThisBlepSample(t);
+            next = -stmlib::NextBlepSample(t);
+            high = false;
+          } else if (!high) {
+            const float t = (phase - 0.5f) / f;
+            sample += stmlib::ThisBlepSample(t);
+            next = 1.0f + stmlib::NextBlepSample(t);
+            high = true;
+          } else {
+            next = 1.0f;
+          }
+          ramp.frequency += saw_step;
+          *out++ += ramp.Next(1.0f, 2.0f) * (2.0f * sample - 1.0f);
+        } while (--m);
+        saw = ramp;
+      }
+    }
+    square.phase = phase;
+    square.next_sample = next;
+    square.frequency = f;
+    square.high = high;
+    pair[0].set_edge_state(square);
+    edge.phase = 0.5f * saw.phase;
+    edge.next_sample = 0.5f * saw.next;
+    edge.frequency = 0.5f * saw.frequency;
+    pair[1].set_edge_state(edge);
+  }
+
+  // While a phase stays within one binade every rounded step is equal, so a
+  // block advances it by a fixed amount. The edges at 0.5 and 1 end binades
+  // too. This finds the exact sum of kBlockSize steps of v for a phase in the
+  // same binade as p, and returns the end of that binade, or 0 if there is no
+  // such sum. See Oscillator::AccumulateInBinade for the proof.
+  static inline float BinadeStep(
+      float p, float v, float* block_step) {
+#pragma clang fp reassociate(off)
+    uint32_t bits;
+    __builtin_memcpy(&bits, &p, sizeof(bits));
+    bits &= 0x7f800000u;
+    float base;
+    __builtin_memcpy(&base, &bits, sizeof(base));
+    if (!(base >= 1.0e-30f) || !(v < base)) return 0.0f;
+    const float w = (base + v) - base;
+    // A tie rounds to even and depends on the phase.
+    if (__builtin_fabsf(w - v) == base * 5.9604644775390625e-08f) return 0.0f;
+    *block_step = static_cast<float>(kBlockSize) * w;
+    return base + base;
+  }
+#else
 #if FM1_PLAITS_HIHAT_RINGMOD_CONSTANT_SQUARE && \
     1
   // The saw half of RenderPair.
   static void RenderSaw(
       Oscillator* osc,
       float f,
-      float inverse_f,
-      float inverse_block_size,
-      bool use_fast_reciprocal,
       float* out,
       size_t size) {
 #if FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
@@ -329,58 +633,34 @@ class RingModNoise {
     constexpr bool ring_saw = false;
 #endif
     if (osc->TrySteadySaw<ring_saw>(
-            f, 0.5f, inverse_f, inverse_block_size,
-            use_fast_reciprocal, out, size)) {
+            f, 0.5f, 0.0f, 0.0f, false, out, size)) {
       FM1_HIHAT_STAT(HIHAT_STAT_RINGMOD_STEADY_SAWS, 1u);
       return;
     }
 #endif
-    if (use_fast_reciprocal) {
-      osc->RenderSteadyReciprocal<OSCILLATOR_SHAPE_SAW>(
-          f, 0.5f, inverse_f, inverse_block_size, out, size);
-    } else {
-      osc->Render<OSCILLATOR_SHAPE_SAW>(f, 0.5f, out, size);
-    }
+    osc->Render<OSCILLATOR_SHAPE_SAW>(f, 0.5f, out, size);
   }
 #endif
 
   void RenderPair(
       Oscillator* osc,
       const float* f,
-      const float* inverse_f,
-      float inverse_block_size,
-      bool use_fast_reciprocal,
       float* temp_1,
       float* temp_2,
       float* out,
       size_t size) {
-#if 1 && \
-    FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
-    // A square with an edge in this slice: rendered as before; its saw
-    // still takes the stationary loop when it qualifies.
-    if (use_fast_reciprocal) {
-      osc[0].RenderSteadyReciprocal<OSCILLATOR_SHAPE_SQUARE>(
-          f[0], 0.5f, inverse_f[0], inverse_block_size, temp_1, size);
-    } else {
-      osc[0].Render<OSCILLATOR_SHAPE_SQUARE>(f[0], 0.5f, temp_1, size);
-    }
-    RenderSaw(&osc[1], f[1], inverse_f[1], inverse_block_size,
-              use_fast_reciprocal, temp_2, size);
+    osc[0].Render<OSCILLATOR_SHAPE_SQUARE>(f[0], 0.5f, temp_1, size);
+#if FM1_PLAITS_HIHAT_RINGMOD_STEADY_SAW
+    RenderSaw(&osc[1], f[1], temp_2, size);
 #else
-    if (use_fast_reciprocal) {
-      osc[0].RenderSteadyReciprocal<OSCILLATOR_SHAPE_SQUARE>(
-          f[0], 0.5f, inverse_f[0], inverse_block_size, temp_1, size);
-      osc[1].RenderSteadyReciprocal<OSCILLATOR_SHAPE_SAW>(
-          f[1], 0.5f, inverse_f[1], inverse_block_size, temp_2, size);
-    } else {
-      osc[0].Render<OSCILLATOR_SHAPE_SQUARE>(f[0], 0.5f, temp_1, size);
-      osc[1].Render<OSCILLATOR_SHAPE_SAW>(f[1], 0.5f, temp_2, size);
-    }
+    osc[1].Render<OSCILLATOR_SHAPE_SAW>(f[1], 0.5f, temp_2, size);
 #endif
     while (size--) {
       *out++ += *temp_1++ * *temp_2++;
     }
   }
+#endif
+
   Oscillator oscillator_[6];
   
   DISALLOW_COPY_AND_ASSIGN(RingModNoise);
@@ -416,34 +696,33 @@ struct HatNoise {
   uint32_t rng;
 };
 
-__attribute__((noinline)) inline void SkipHatNoise(
-    HatNoise& noise, float& clock, float& sample, size_t size) {
-  const float noise_f = noise.step;
-  uint32_t rng = noise.rng;
-  float noise_clock = clock;
-  float noise_sample = sample;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(4)
-#endif
-  for (size_t i = 0; i < size; ++i) {
-    noise_clock += noise_f;
-    if (noise_clock >= 1.0f) {
-      noise_clock -= 1.0f;
-      noise_sample = KitRandomFloat<true>(&rng) - 0.5f;
-    }
-  }
-  noise.rng = rng;
-  sample = noise_sample;
-  clock = noise_clock;
-}
-
 class SwingVCA {
  public:
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The curve is evaluated at a quarter of its input. Dividing both terms
+  // of the quotient by four is exact.
+  __attribute__((always_inline)) SwingVCA()
+      : low_gain_(0.1f * 0.25f), quarter_(0.25f), offset_(0.1f) {
+    KeepValue(low_gain_, quarter_, offset_);
+  }
+  __attribute__((always_inline)) float operator()(float s, float gain) {
+#pragma clang fp reassociate(off)
+    s = FiniteMax(s, s * low_gain_);
+    s = s / (quarter_ + __builtin_fabsf(s));
+    return (s + offset_) * gain;
+  }
+
+ private:
+  float low_gain_;
+  float quarter_;
+  float offset_;
+#else
   float operator()(float s, float gain) {
    s = FiniteMax(s * 4.0f, s * 0.1f);
    s = s / (1.0f + __builtin_fabsf(s));
    return (s + 0.1f) * gain;
   }
+#endif
 };
 
 class LinearVCA {
@@ -474,34 +753,6 @@ class HiHat {
     hpf_.Init();
   }
   
-  float noise_clock() const { return noise_clock_; }
-
-  // Stand-in for a Render whose output nobody reads: advance only the noise
-  // clock and take its random draws, so the other hi-hat sharing the random
-  // sequence keeps its exact values.
-  void SkipRender(HatNoise& noise, size_t size,
-                  float before = -1.0f, float after = -1.0f) {
-    const float noise_f = noise.step;
-    // Both hats use the same clock step. With equal initial phases the
-    // first hat has already computed the rounded final phase. Each wrap
-    // subtracts one. Over at most 24 additions of a step in [0, 0.5],
-    // accumulated rounding is far below half a wrap.
-    if (__builtin_expect(size <= 24 && before == noise_clock_, 1)) {
-      unsigned draws = static_cast<unsigned>(
-          before + static_cast<float>(size) * noise_f - after + 0.5f);
-      noise_clock_ = after;
-      if (draws) {
-        uint32_t rng = noise.rng;
-        // Only the last draw supplies the sample carried into the next block.
-        while (--draws) KitRandomWord(&rng);
-        noise_sample_ = KitRandomFloat<true>(&rng) - 0.5f;
-        noise.rng = rng;
-      }
-      return;
-    }
-    SkipHatNoise(noise, noise_clock_, noise_sample_, size);
-  }
-
   void Render(
       bool sustain,
       bool trigger,
@@ -537,7 +788,8 @@ class HiHat {
       float* temp_1,
       float* temp_2,
       float* out,
-      size_t size) {
+      size_t size,
+      bool in_blocks = false) {
     // Not inlined into HiHatEngine::Render, so the engine's constant does
     // not reach here; drop the unreachable sustain VCA (plaits_config.h).
     sustain = false;
@@ -546,7 +798,7 @@ class HiHat {
     }
 
     // Render the metallic noise.
-    metallic_noise_.Render(2.0f * f0, temp_1, temp_2, out, size);
+    metallic_noise_.Render(2.0f * f0, temp_1, temp_2, out, size, in_blocks);
 
     // The BPF and HPF share a cutoff and are always reset together.
     // Prepare both on a BPF cache miss, evaluating the tangent once.
@@ -562,7 +814,49 @@ class HiHat {
 #endif
   }
 
-  void RenderNoise(
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // RenderNoise with one decay for the whole block.
+  __attribute__((always_inline)) inline uint32_t RenderNoiseStage(
+      uint32_t rng, float step, float mix, float decay, float* out,
+      size_t size) {
+#pragma clang fp reassociate(off)
+    float clock = noise_clock_;
+    float noise = noise_sample_;
+    float envelope = envelope_;
+    float one = 1.0f;
+    uint32_t multiplier = 1664525u, increment = 1013904223u;
+    float word_scale = 1.0f / 4294967296.0f, half = 0.5f;
+    VCA vca;
+    const auto frame = [&]() __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+      clock += step;
+      if (__builtin_expect(clock >= one, 0)) {
+        clock -= one;
+        rng = rng * multiplier + increment;
+        noise = static_cast<float>(rng) * word_scale - half;
+      }
+      const float dry = *out;
+      envelope *= decay;
+      *out++ = vca(dry + mix * (noise - dry), envelope);
+    };
+    for (; size >= 4; size -= 4) {
+      frame();
+      frame();
+      frame();
+      frame();
+    }
+    while (__builtin_expect(size != 0, 0)) {
+      frame();
+      --size;
+    }
+    noise_clock_ = clock;
+    noise_sample_ = noise;
+    envelope_ = envelope;
+    return rng;
+  }
+#endif
+
+  __attribute__((always_inline)) inline void RenderNoise(
       bool sustain,
       float accent,
       float decay,
@@ -573,6 +867,24 @@ class HiHat {
     // This is not at all part of the 808 circuit! But to add more variety, we
     // add a variable amount of clocked noise to the output of the 6 schmitt
     // trigger oscillators.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_PLAITS_HIHAT_LOCAL_STATE
+    const bool cut = two_stage_envelope && !(envelope_ > 0.5f);
+    // The envelope only falls, so a block that starts in the second stage
+    // stays there.
+    // Above 5/8, a decay of at most 1/128 per sample cannot reach
+    // the cut stage within 24 frames. Even the linear lower bound
+    // (5/8) * (1 - 24/128) leaves ample room for rounding.
+    if (cut || !two_stage_envelope ||
+        (size <= 24 && envelope_ > 0.625f &&
+         coefficients.envelope_decay >= 1.0f - 1.0f / 128.0f)) {
+      noise.rng = RenderNoiseStage(
+          noise.rng, noise.step, noise.mix,
+          cut ? coefficients.cut_decay : coefficients.envelope_decay,
+          out, size);
+      return;
+    }
+#endif
     const float noise_f = noise.step;
     const float noisiness = noise.mix;
     
@@ -636,6 +948,36 @@ class HiHat {
 #else
     hpf_.Process<stmlib::FILTER_MODE_HIGH_PASS>(out, out, size);
 #endif
+  }
+
+  // What a hat carries from one render to the next. The filter coefficients
+  // are recomputed by the next render, and the sustain gain is never used.
+  struct SavedState {
+    float envelope;
+    float noise_clock;
+    float noise_sample;
+    typename MetallicNoiseSource::SavedState metallic_noise;
+    stmlib::Svf::History noise_coloration_svf;
+    stmlib::Svf::History hpf;
+  };
+
+  void SaveState(SavedState* dest) const {
+    dest->envelope = envelope_;
+    dest->noise_clock = noise_clock_;
+    dest->noise_sample = noise_sample_;
+    metallic_noise_.SaveState(&dest->metallic_noise);
+    dest->noise_coloration_svf = noise_coloration_svf_.history();
+    dest->hpf = hpf_.history();
+  }
+
+  // Call after Init.
+  void RestoreState(const SavedState& src) {
+    envelope_ = src.envelope;
+    noise_clock_ = src.noise_clock;
+    noise_sample_ = src.noise_sample;
+    metallic_noise_.RestoreState(src.metallic_noise);
+    noise_coloration_svf_.set_history(src.noise_coloration_svf);
+    hpf_.set_history(src.hpf);
   }
 
  private:

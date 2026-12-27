@@ -48,7 +48,7 @@ PLAITS_COLD_INIT_ATTR void GrainEngine::Reset() {
   
 }
 
-void GrainEngine::Render(
+PLAITS_COMPACT void GrainEngine::Render(
     const EngineParameters& parameters,
     float* out,
     float* aux,
@@ -57,67 +57,138 @@ void GrainEngine::Render(
   const float root = parameters.note;
   const float f0 = NoteToFrequency(root);
   
-  // OUT uses the grainlet pair and AUX uses the Z oscillator. Each has
-  // its own filter state. When either side stops rendering, its carrier
-  // keeps its phase relation to the other side's.
-  // Release before hold: a jump from one end to the other does both, and
-  // the side that comes back is the reference for the one that stops.
-  if (parameters.resume & ENGINE_SKIP_AUX) {
-    z_oscillator_.ReleasePhase(grainlet_[0].carrier_phase());
-  } else if (parameters.resume & ENGINE_SKIP_OUT) {
-    const float running = z_oscillator_.carrier_phase();
-    grainlet_[0].ReleasePhase(running);
-    grainlet_[1].ReleasePhase(running);
-  }
-  if (parameters.suspend & ENGINE_SKIP_AUX) {
-    z_oscillator_.HoldPhase(grainlet_[0].carrier_phase());
-  } else if (parameters.suspend & ENGINE_SKIP_OUT) {
-    const float running = z_oscillator_.carrier_phase();
-    grainlet_[0].HoldPhase(running);
-    grainlet_[1].HoldPhase(running);
-  }
   // Both DC blockers use the same cutoff. Only their histories differ.
   const float g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(0.3f * f0);
   const float gi = stmlib::PositiveReciprocal(1.0f + g);
-  // With the low-pass gain gi = 1 / (1 + g) the high-pass output is
-  // (in - state) * gi, and the trapezoidal state moves to in - (1 - g) * out.
+  // Preserve the low-pass rounding before subtraction. At low cutoffs the
+  // equivalent high-pass recurrence accumulates error across many blocks.
   auto high_pass = [](float* samples, float& dc_state, size_t size,
                       float g, float gi)
       __attribute__((noinline)) {
     float state = dc_state;
-    const float keep = 1.0f - g;
-#if defined(__clang__)
-#pragma clang loop unroll_count(4)
-#endif
-    for (size_t i = 0; i < size; ++i) {
+    const auto filter = [&](size_t i) __attribute__((always_inline)) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
 #endif
       const float in = samples[i];
-      const float hp = (in - state) * gi;
-      state = in - hp * keep;
+      const float lp = (g * in + state) * gi;
+      const float hp = in - lp;
+      state = g * hp + lp;
       samples[i] = hp;
+    };
+    // Runs are normally whole blocks.
+    for (; size >= kBlockSize; size -= kBlockSize) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // filter() on one block, in the same order. Each input is loaded one
+      // sample ahead, so that no multiplication waits for it.
+      register float* p __asm__("r0") = samples;
+      register float x0 __asm__("r7") = samples[0];
+      register float s __asm__("r5") = state;
+      register float x1 __asm__("r1");
+      register float t __asm__("r6");
+      register const float g_ __asm__("r3") = g;
+      register const float gi_ __asm__("r4") = gi;
+      __asm__ volatile(
+          "%[t] = %[g] * %[x0] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x1] = [%[p]+4]\n"
+          "%[t] = %[x0] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+0] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x1] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x0] = [%[p]+8]\n"
+          "%[t] = %[x1] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+4] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x0] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x1] = [%[p]+12]\n"
+          "%[t] = %[x0] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+8] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x1] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x0] = [%[p]+16]\n"
+          "%[t] = %[x1] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+12] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x0] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x1] = [%[p]+20]\n"
+          "%[t] = %[x0] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+16] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x1] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x0] = [%[p]+24]\n"
+          "%[t] = %[x1] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+20] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x0] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x1] = [%[p]+28]\n"
+          "%[t] = %[x0] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+24] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x1] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x0] = [%[p]+32]\n"
+          "%[t] = %[x1] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+28] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x0] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x1] = [%[p]+36]\n"
+          "%[t] = %[x0] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+32] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x1] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x0] = [%[p]+40]\n"
+          "%[t] = %[x1] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+36] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x0] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f) # %[x1] = [%[p]+44]\n"
+          "%[t] = %[x0] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+40] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[t] = %[g] * %[x1] (f)\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          "%[s] = %[gi] * %[s] (f)\n"
+          "%[t] = %[x1] - %[s] (f)\n"
+          "%[t] = %[g] * %[t] (f) # [%[p]+44] = %[t]\n"
+          "%[s] = %[s] + %[t] (f)\n"
+          : [s] "+r"(s), [x0] "+r"(x0), [x1] "=&r"(x1), [t] "=&r"(t)
+          : [p] "r"(p), [g] "r"(g_), [gi] "r"(gi_)
+          : "memory");
+      state = s;
+#else
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+      for (size_t i = 0; i < kBlockSize; ++i) filter(i);
+#endif
+      samples += kBlockSize;
     }
+    for (size_t i = 0; i < size; ++i) filter(i);
     dc_state = state;
   };
 
-  if (!(parameters.skip & ENGINE_SKIP_OUT)) {
-    const float f1 = NoteToFrequency(24.0f + 84.0f * parameters.timbre);
-    const float ratio = SemitonesToRatio(-24.0f + 48.0f * parameters.harmonics);
-    const float carrier_bleed = parameters.harmonics < 0.5f
-        ? 1.0f - 2.0f * parameters.harmonics
-        : 0.0f;
-    const float carrier_bleed_fixed = carrier_bleed * (2.0f - carrier_bleed);
-    const float carrier_shape = 0.33f + (parameters.morph - 0.33f) *
-        max(1.0f - f0 * 24.0f, 0.0f);
-    grainlet_[0].RenderPair<true>(
-        grainlet_[1], f0, f1, f1 * ratio,
-        carrier_shape, carrier_bleed_fixed, out, aux, size);
-    high_pass(out, dc_state_[0], size, g, gi);
-    if (parameters.skip & ENGINE_SKIP_AUX) {
-      return;
-    }
-  }
+  const float f1 = NoteToFrequency(24.0f + 84.0f * parameters.timbre);
+  const float ratio = SemitonesToRatio(-24.0f + 48.0f * parameters.harmonics);
+  const float carrier_bleed = parameters.harmonics < 0.5f
+      ? 1.0f - 2.0f * parameters.harmonics
+      : 0.0f;
+  const float carrier_bleed_fixed = carrier_bleed * (2.0f - carrier_bleed);
+  const float carrier_shape = 0.33f + (parameters.morph - 0.33f) *
+      max(1.0f - f0 * 24.0f, 0.0f);
+  grainlet_[0].RenderPair<true>(
+      grainlet_[1], f0, f1, f1 * ratio,
+      carrier_shape, carrier_bleed_fixed, out, aux, size);
+  high_pass(out, dc_state_[0], size, g, gi);
 
   const float cutoff = NoteToFrequency(root + 96.0f * parameters.timbre);
   z_oscillator_.Render(

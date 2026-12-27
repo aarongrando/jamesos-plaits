@@ -52,16 +52,17 @@ class VirtualAnalogVCFEngine : public Engine {
       bool* already_enveloped);
   
   struct Coefficients {
-    float g, rg0, h0, rg1, gh1;
+    float g, r0, h0, r1, h1;
     float gain, stage2_gain;
+    float nine;  // Only for the R3 loop.
   };
 
  private:
   static bool Prepare(
       VirtualAnalogVCFEngine* self, const EngineParameters& parameters,
       float* out, float* aux, size_t size, Coefficients* c);
-  template<bool with_aux>
   void Filter(const Coefficients& c, float* out, float* aux, size_t size);
+  void FilterMoving(Coefficients* c, float* out, float* aux, size_t size);
 
   // Two state variable filter stages (the arithmetic of stmlib::Svf with
   // FREQUENCY_FAST coefficients). Only the two integrators carry over.

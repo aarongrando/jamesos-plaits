@@ -86,7 +86,7 @@ const float SAMSpeechSynth::formant_amplitude_lut[] = {
   0.49374509f
 };
 
-void SAMSpeechSynth::InterpolatePhonemeData(
+PLAITS_COMPACT void SAMSpeechSynth::InterpolatePhonemeData(
   float phoneme,
   float formant_shift,
   uint32_t* formant_frequency,

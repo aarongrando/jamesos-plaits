@@ -50,21 +50,39 @@ static const size_t kF0DelaySamples =
 #endif
 
 PLAITS_COLD_INIT_ATTR void StringEngine::Init(BufferAllocator* allocator) {
-  temp_buffer_ = allocator->Allocate<float>(kStringRunSize);
+  lines_ = allocator->Allocate<float>(
+      kNumStrings * String::kLineSize + kStringRunSize);
   for (int i = 0; i < kNumStrings; ++i) {
-    voice_[i].Init(allocator);
+    voice_[i].Init(line(i));
     f0_[i] = 0.01f;
   }
   active_string_ = kNumStrings - 1;
   cached_ = false;
-  f0_delay_.Init(allocator->Allocate<float>(16));
+  f0_delay_.Init(allocator->Allocate<float>(kF0DelaySize));
 }
 
 PLAITS_COLD_INIT_ATTR void StringEngine::Reset() {
   f0_delay_.Reset();
   for (int i = 0; i < kNumStrings; ++i) {
-    voice_[i].Reset();
+    voice_[i].Reset(line(i));
   }
+}
+
+PLAITS_COLD_INIT_ATTR void StringEngine::SaveState(SavedState* dest) const {
+  for (int i = 0; i < kNumStrings; ++i) {
+    voice_[i].SaveState(&dest->voice[i]);
+    dest->f0[i] = f0_[i];
+  }
+  dest->active_string = active_string_;
+}
+
+PLAITS_COLD_INIT_ATTR void StringEngine::RestoreState(const SavedState& src) {
+  for (int i = 0; i < kNumStrings; ++i) {
+    voice_[i].RestoreState(src.voice[i]);
+    f0_[i] = src.f0[i];
+  }
+  active_string_ = src.active_string;
+  cached_ = false;
 }
 
 void StringEngine::Render(
@@ -97,6 +115,7 @@ void StringEngine::RenderRun(
     // 8 in original firmware version.
     // 05.01.18: mic.w: problem with microbrute.
     f0_[active_string_] = f0_delay_.ReadInteger(kF0DelaySamples);
+    voice_[active_string_].Refresh();
     if (++active_string_ == kNumStrings) active_string_ = 0;
     triggered = active_string_;
   }
@@ -107,6 +126,7 @@ void StringEngine::RenderRun(
                        last_note_ != parameters.note, 0)) {
     last_note_ = parameters.note;
     f0_[active_string_] = NoteToFrequency(parameters.note);
+    voice_[active_string_].Refresh();
   }
   const float f0 = f0_[active_string_];
   for (size_t i = 0; i < size; i += kBlockSize) f0_delay_.Write(f0);
@@ -165,30 +185,27 @@ void StringEngine::RenderRun(
         parameters.accent, parameters.harmonics,
         parameters.timbre * parameters.timbre, parameters.morph);
     shared_.Update(controls.non_linearity, controls.brightness, controls.damping);
+    for (int i = 0; i < kNumStrings; ++i) voice_[i].Refresh();
+  }
+  if (__builtin_expect(size % kBlockSize, 0)) {
+    for (int i = 0; i < kNumStrings; ++i) voice_[i].Refresh();
   }
   // Strings that hear their noise take turns drawing it in blocks of 12.
   const bool dispersion = shared_.non_linearity > 0.0f;
+  float* const temp = line(kNumStrings);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang loop unroll(disable)
 #endif
   for (int i = 0; i < kNumStrings; ++i) {
-    if (i < held_count) {
-      voice_[i].RenderHeld(f0_[i], shared_, out, size);
-      continue;
-    }
-    voice_[i].RenderPrepared(
-        i == triggered,
-        f0_[i],
-        shared_,
-        temp_buffer_,
-        out,
-        aux,
-        size);
+    // Settled voices come first, and their excitations are already in aux.
+    const bool held = i < held_count || voice_[i].Excite(
+        i == triggered, f0_[i], shared_.brightness, temp, aux, size);
+    voice_[i].Render(f0_[i], shared_, held, line(i), temp, out, size);
   }
   // All strings must be at full rate and past their excitation bursts.
   static_assert(kNumStrings == 3, "test every rotating string");
   const float lowest = FiniteMin(FiniteMin(f0_[0], f0_[1]), f0_[2]);
-  const size_t noise_left = voice_[0].noise_samples_left() |
+  const uint32_t noise_left = voice_[0].noise_samples_left() |
       voice_[1].noise_samples_left() | voice_[2].noise_samples_left();
   steady = !noise_left && String::FullRate(lowest) &&
       (!dispersion || shared_.noise_amount == 0.0f);

@@ -37,6 +37,9 @@ namespace plaits {
   
 class HiHatEngine : public Engine {
  public:
+  typedef HiHat<SquareNoise, SwingVCA, true, false> HiHat1;
+  typedef HiHat<RingModNoise, LinearVCA, false, true> HiHat2;
+
   HiHatEngine() { }
   ~HiHatEngine() { }
   
@@ -49,9 +52,19 @@ class HiHatEngine : public Engine {
       size_t size,
       bool* already_enveloped);
 
+  /* State that outlives the engine object while another model is selected.
+   * Plaits keeps every engine, so a drum selected again resumes its tail.
+   * Restore into an engine that has just been through Init. */
+  struct SavedState {
+    HiHat1::SavedState hi_hat_1;
+    HiHat2::SavedState hi_hat_2;
+  };
+  void SaveState(SavedState* dest) const;
+  void RestoreState(const SavedState& src);
+
  private:
-  HiHat<SquareNoise, SwingVCA, true, false> hi_hat_1_;
-  HiHat<RingModNoise, LinearVCA, false, true> hi_hat_2_;
+  HiHat1 hi_hat_1_;
+  HiHat2 hi_hat_2_;
   
   float* temp_buffer_;
   float cached_tone_;

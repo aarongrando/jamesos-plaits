@@ -820,6 +820,9 @@ def canon(op):
     """Match equivalent immediate spellings and commutative integer forms."""
     op = re.sub('^(r\\d+) (<<|>>|>>>)= ', '\\1 = \\1 \\2 ', op)
     op = re.sub('\\b0x[0-9a-fA-F]+\\b', lambda m: str(int(m[0], 16)), op)
+    # LLVM 23.1.6 can print a 32-bit complement as XOR with all ones
+    # when the same instruction is paired with a load or store.
+    op = re.sub(rf'^({reg} = )({reg}) \^ 4294967295$', r'\1~\2', op)
     m = re.fullmatch('(r\\d+ = )(r\\d+) ([+&^|]) (r\\d+)', op)
     if m:
         (a, b) = sorted([m[2], m[4]])

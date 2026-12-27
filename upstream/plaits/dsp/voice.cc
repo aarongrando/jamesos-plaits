@@ -55,12 +55,12 @@ static const PostProcessingSettings kModelPostProcessing[kMaxEngines] = {
 
 PLAITS_COLD_INIT_ATTR void Voice::Init(BufferAllocator* allocator) {
   allocator_ = allocator;
+  visited_engines_ = 0;
   active_engine_ = NULL;
   engine_quantizer_.Init(kMaxEngines, 0.05f, true);
   previous_engine_index_ = -1;
   reload_user_data_ = false;
-  output_skip_ = 0;
-  rendered_output_skip_ = 0;
+  has_rendered_ = false;
   engine_cv_ = 0.0f;
   
   out_post_processor_.Init();
@@ -87,80 +87,135 @@ PLAITS_COLD_INIT_ATTR void Voice::Init(BufferAllocator* allocator) {
   direct_state_ = DIRECT_CHANGED;
   held_chunks_ = 0;
   limited_outputs_ = 0;
-  silenced_outputs_ = 0;
   trigger_history_ = 0;
   raw_position_ = raw_end_ = 0;
+  raw_buffer_ = short_buffer_;
+  raw_capacity_ = kMaxBlockSize;
   chunk_enveloped_ = chunk_twin_ = chunk_moving_ = false;
 #endif
 }
 
-PLAITS_COLD_INIT_ATTR void Voice::DestroyActiveEngine() {
+namespace {
+
+template<typename T>
+void Save(Engine* engine, typename T::SavedState* state) {
+  T* current = static_cast<T*>(engine);
+  current->SaveState(state);
+  current->~T();
+}
+
+template<typename T>
+T* Start(BufferAllocator* allocator) {
+  T* storage = allocator->Allocate<T>();
+  // The previous model may have used these bytes for delay samples.
+  __builtin_memset(static_cast<void*>(storage), 0, sizeof(T));
+  T* engine = ::new (storage) T();
+  engine->Init(allocator);
+  return engine;
+}
+
+template<>
+SixOpEngine* Start<SixOpEngine>(BufferAllocator* allocator) {
+  auto* engine = ::new (allocator->Allocate<SixOpEngine>()) SixOpEngine();
+  engine->InitForVoice(allocator);
+  return engine;
+}
+
+template<typename T>
+T* Start(BufferAllocator* allocator, bool returning,
+         const typename T::SavedState& state) {
+  T* engine = Start<T>(allocator);
+  if (returning) engine->RestoreState(state);
+  return engine;
+}
+
+}  // namespace
+
+PLAITS_COLD_INIT_ATTR void Voice::SaveActiveEngine() {
+  auto& s = engine_storage_;
   switch (previous_engine_index_) {
-    case 0: engine_storage_.virtual_analog_vcf.~VirtualAnalogVCFEngine(); break;
-    case 1: engine_storage_.phase_distortion.~PhaseDistortionEngine(); break;
-    case 2: case 3: case 4: engine_storage_.six_op.~SixOpEngine(); break;
-    case 5: engine_storage_.wave_terrain.~WaveTerrainEngine(); break;
-    case 6: engine_storage_.string_machine.~StringMachineEngine(); break;
-    case 7: engine_storage_.chiptune.~ChiptuneEngine(); break;
-    case 8: engine_storage_.virtual_analog.~VirtualAnalogEngine(); break;
-    case 9: engine_storage_.waveshaping.~WaveshapingEngine(); break;
-    case 10: engine_storage_.fm.~FMEngine(); break;
-    case 11: engine_storage_.grain.~GrainEngine(); break;
-    case 12: engine_storage_.additive.~AdditiveEngine(); break;
-    case 13: engine_storage_.wavetable.~WavetableEngine(); break;
-    case 14: engine_storage_.chord.~ChordEngine(); break;
-    case 15: engine_storage_.speech.~SpeechEngine(); break;
-    case 16: engine_storage_.swarm.~SwarmEngine(); break;
-    case 17: engine_storage_.noise.~NoiseEngine(); break;
-    case 18: engine_storage_.particle.~ParticleEngine(); break;
-    case 19: engine_storage_.string.~StringEngine(); break;
-    case 20: static_cast<ModalEngine*>(active_engine_)->~ModalEngine(); break;
-    case 21: engine_storage_.bass_drum.~BassDrumEngine(); break;
-    case 22: engine_storage_.snare_drum.~SnareDrumEngine(); break;
-    case 23: engine_storage_.hi_hat.~HiHatEngine(); break;
-    default: break;
+    case 2: case 3: case 4: Save<SixOpEngine>(active_engine_, &s.six_op); break;
+    case 12: Save<AdditiveEngine>(active_engine_, &s.additive); break;
+    case 16: static_cast<SwarmEngine*>(active_engine_)->~SwarmEngine(); break;
+    case 19: Save<StringEngine>(active_engine_, &s.string); break;
+    case 20: Save<ModalEngine>(active_engine_, &s.modal); break;
+    case 21: Save<BassDrumEngine>(active_engine_, &s.bass_drum); break;
+    case 22: Save<SnareDrumEngine>(active_engine_, &s.snare_drum); break;
+    case 23: Save<HiHatEngine>(active_engine_, &s.hi_hat); break;
   }
-  active_engine_ = NULL;
+}
+
+PLAITS_COLD_INIT_ATTR void Voice::ConstructEngine(int index) {
+  SaveActiveEngine();
+  allocator_->Free();
+#if FM1_PLAITS_DIRECT_OUTPUT
+  // String uses four-block interpolation. Limit Snare to its hold buffer.
+  // Speech shares the remaining space with the decoded words.
+  raw_capacity_ = index == 15 ? kSpeechRunSize
+      : index == 18 ? kMaxBlockSize
+      : index == 19 ? kStringRunSize
+      : index == 22 ? 11 * kBlockSize : kMaxRunSize;
+  raw_buffer_ = index == 18 ? short_buffer_
+      : allocator_->Allocate<float>(2 * raw_capacity_);
+#endif
+  const uint32_t bit = 1u << (index >= 2 && index <= 4 ? 2 : index);
+  const bool returning = (visited_engines_ & bit) != 0;
+  visited_engines_ |= bit;
+  auto& s = engine_storage_;
+  switch (index) {
+    case 0: active_engine_ = &s.virtual_analog_vcf; break;
+    case 1: active_engine_ = &s.phase_distortion; break;
+    case 2: case 3: case 4:
+      active_engine_ = Start<SixOpEngine>(allocator_, returning, s.six_op);
+      return;
+    case 5: active_engine_ = &s.wave_terrain; break;
+    case 6: active_engine_ = &s.string_machine; break;
+    case 7: active_engine_ = &s.chiptune; break;
+    case 8: active_engine_ = &s.virtual_analog; break;
+    case 9: active_engine_ = &s.waveshaping; break;
+    case 10: active_engine_ = &s.fm; break;
+    case 11: active_engine_ = &s.grain; break;
+    case 12:
+      active_engine_ = Start<AdditiveEngine>(allocator_, returning, s.additive);
+      return;
+    case 13: active_engine_ = &s.wavetable; break;
+    case 14: active_engine_ = &s.chord; break;
+    case 15: active_engine_ = &s.speech; break;
+    case 16:
+      // Reset builds every swarm oscillator afresh.
+      active_engine_ = Start<SwarmEngine>(allocator_);
+      return;
+    case 17: active_engine_ = &s.noise; break;
+    case 18: active_engine_ = &s.particle; break;
+    case 19:
+      active_engine_ = Start<StringEngine>(allocator_, returning, s.string);
+      return;
+    case 20:
+      active_engine_ = Start<ModalEngine>(allocator_, returning, s.modal);
+      return;
+    case 21:
+      active_engine_ = Start<BassDrumEngine>(allocator_, returning, s.bass_drum);
+      return;
+    case 22:
+      active_engine_ = Start<SnareDrumEngine>(allocator_, returning, s.snare_drum);
+      return;
+    case 23:
+      active_engine_ = Start<HiHatEngine>(allocator_, returning, s.hi_hat);
+      return;
+  }
+  // Resident engines reuse the same scratch addresses on every visit.
+  // LoadUserData and Reset rebuild their contents, just as in Plaits.
+  if (!returning) active_engine_->Init(allocator_);
 }
 
 PLAITS_COLD_INIT_ATTR Engine* Voice::ActivateEngine(int index) {
-  DestroyActiveEngine();
-  allocator_->Free();
-  switch (index) {
-    case 0: active_engine_ = ::new (&engine_storage_.virtual_analog_vcf) VirtualAnalogVCFEngine(); break;
-    case 1: active_engine_ = ::new (&engine_storage_.phase_distortion) PhaseDistortionEngine(); break;
-    case 2: case 3: case 4:
-      active_engine_ = ::new (&engine_storage_.six_op) SixOpEngine(); break;
-    case 5: active_engine_ = ::new (&engine_storage_.wave_terrain) WaveTerrainEngine(); break;
-    case 6: active_engine_ = ::new (&engine_storage_.string_machine) StringMachineEngine(); break;
-    case 7: active_engine_ = ::new (&engine_storage_.chiptune) ChiptuneEngine(); break;
-    case 8: active_engine_ = ::new (&engine_storage_.virtual_analog) VirtualAnalogEngine(); break;
-    case 9: active_engine_ = ::new (&engine_storage_.waveshaping) WaveshapingEngine(); break;
-    case 10: active_engine_ = ::new (&engine_storage_.fm) FMEngine(); break;
-    case 11: active_engine_ = ::new (&engine_storage_.grain) GrainEngine(); break;
-    case 12: active_engine_ = ::new (&engine_storage_.additive) AdditiveEngine(); break;
-    case 13: active_engine_ = ::new (&engine_storage_.wavetable) WavetableEngine(); break;
-    case 14: active_engine_ = ::new (&engine_storage_.chord) ChordEngine(); break;
-    case 15: active_engine_ = ::new (&engine_storage_.speech) SpeechEngine(); break;
-    case 16: active_engine_ = ::new (&engine_storage_.swarm) SwarmEngine(); break;
-    case 17: active_engine_ = ::new (&engine_storage_.noise) NoiseEngine(); break;
-    case 18: active_engine_ = ::new (&engine_storage_.particle) ParticleEngine(); break;
-    case 19: active_engine_ = ::new (&engine_storage_.string) StringEngine(); break;
-    case 20:
-      // The resonator needs little scratch. Use that model's arena for
-      // the filters as well, keeping the header within the chord slot.
-      static_assert(sizeof(ModalEngine) + kMaxBlockSize * sizeof(float) <= 8192,
-                    "modal engine and scratch must fit the compact arena");
-      active_engine_ = ::new (allocator_->Allocate<ModalEngine>()) ModalEngine();
-      break;
-    case 21: active_engine_ = ::new (&engine_storage_.bass_drum) BassDrumEngine(); break;
-    case 22: active_engine_ = ::new (&engine_storage_.snare_drum) SnareDrumEngine(); break;
-    default: active_engine_ = ::new (&engine_storage_.hi_hat) HiHatEngine(); break;
+  // Plaits registers the same engine for all three FM banks. Loading a
+  // new bank keeps both operator sets, LFOs and the queued half-block.
+  const bool fm = index >= 2 && index <= 4;
+  if (!fm || previous_engine_index_ < 2 || previous_engine_index_ > 4) {
+    ConstructEngine(index);
   }
-  active_engine_->Init(allocator_);
-  const uint8_t* data = NULL;
-  if (index >= 2 && index <= 4) data = fm_patches_table[index - 2];
-  active_engine_->LoadUserData(data);
+  active_engine_->LoadUserData(fm ? fm_patches_table[index - 2] : nullptr);
   active_engine_->Reset();
   active_engine_->post_processing_settings = kModelPostProcessing[index];
 #if FM1_PLAITS_DIRECT_OUTPUT
@@ -177,7 +232,10 @@ PLAITS_COLD_INIT_ATTR Engine* Voice::ActivateEngine(int index) {
 }
 
 void Voice::PrepareEngine(int index) {
-  if (index < 0 || index >= kMaxEngines) return;
+  // Reusing the arena would erase a playing model's delay lines even if
+  // the next render never selects the proposed model. Only prewarm cold
+  // voices. A live switch takes place after the queued frames are read.
+  if (has_rendered_ || index < 0 || index >= kMaxEngines) return;
   const int engine_index = engine_quantizer_.Process(index, engine_cv_);
   if (engine_index != previous_engine_index_ || reload_user_data_) {
     ActivateEngine(engine_index);
@@ -192,9 +250,12 @@ void Voice::Render(
     const Modulations& modulations,
     Frame* frames,
     size_t size) {
+  has_rendered_ = true;
 #if FM1_PLAITS_DIRECT_OUTPUT
-  float* const out_buffer_ = raw_buffer_;
-  float* const aux_buffer_ = raw_buffer_ + kRawFrames;
+  float* const out_buffer_ = short_buffer_;
+  float* const aux_buffer_ = short_buffer_ + kMaxBlockSize;
+#else
+  float out_buffer_[kMaxBlockSize], aux_buffer_[kMaxBlockSize];
 #endif
   // Trigger, LPG, internal envelope.
 
@@ -277,32 +338,14 @@ void Voice::Render(
       patch.engine,
       engine_cv_);
   
-  Engine* e = active_engine_;
-  bool engine_started = false;
-  
   if (engine_index != previous_engine_index_ || reload_user_data_) {
-    e = ActivateEngine(engine_index);
-    // A new engine renders both outputs in its first block, whatever the
-    // caller reads: that block sets the frequencies and the phase relations
-    // between its oscillators that a later suspend has to preserve.
-    rendered_output_skip_ = 0;
-    engine_started = true;
-
+    ActivateEngine(engine_index);
     out_post_processor_.Reset();
     previous_engine_index_ = engine_index;
     reload_user_data_ = false;
   }
-  EngineParameters p;
-  const uint8_t skip = engine_started ? 0 : output_skip_;
-  p.skip = skip;
-  p.resume = rendered_output_skip_ & ~skip;
-  p.suspend = skip & ~rendered_output_skip_;
-  rendered_output_skip_ = skip;
-  if (p.resume & ENGINE_SKIP_OUT) out_post_processor_.Resume();
-  if (p.resume & ENGINE_SKIP_AUX) aux_post_processor_.Resume();
-  p.note_frequency = 0.0f;
-  p.note_frequency_cached = false;
-
+  Engine* const e = active_engine_;
+  EngineParameters p = {};
   bool rising_edge = trigger_state_ && !previous_trigger_state;
   float note = (modulations.note + previous_note_) * 0.5f;
   previous_note_ = modulations.note;
@@ -480,7 +523,6 @@ void Voice::Render(
     }
   }
   
-  if (!(skip & ENGINE_SKIP_OUT))
   out_post_processor_.Process(
       pp_s.out_gain,
       lpg_bypass,
@@ -497,15 +539,12 @@ void Voice::Render(
 #ifndef FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
 #define FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS 0
 #endif
-  if (skip & ENGINE_SKIP_AUX) return;
 #if FM1_PLAITS_SIX_OP_SHARE_POSTPROCESS
   // SixOpEngine writes the same float to both channels. With a positive
   // matching gain and bypassed LPG the postprocessors only convert samples;
   // neither limiter nor LPG state advances. Preserve their independent state
   // for later engine changes and retain both channels in the output FIFO.
-  // Without OUT there is nothing to copy, and AUX is converted by itself.
-  if (!(skip & ENGINE_SKIP_OUT) &&
-      engine_index >= 2 && engine_index <= 4 && lpg_bypass &&
+  if (engine_index >= 2 && engine_index <= 4 && lpg_bypass &&
       pp_s.out_gain >= 0.0f && pp_s.out_gain == pp_s.aux_gain) {
     for (size_t i = 0; i < size; ++i) frames[i].aux = frames[i].out;
   } else
@@ -532,17 +571,12 @@ void Voice::Render(
 __attribute__((noinline)) void Voice::PrepareDirect(
     const PostProcessingSettings& settings,
     bool enveloped,
-    size_t size,
-    uint8_t skip) {
-  // A negative gain asks for the limiter, which leaves its own gain to us.
+    size_t size) {
+  // A negative gain asks for the limiter, followed by unity gain.
   const float out_gain = settings.out_gain < 0.0f
       ? -32767.0f : settings.out_gain * -32767.0f;
   const float aux_gain = settings.aux_gain < 0.0f
       ? -32767.0f : settings.aux_gain * -32767.0f;
-  const float out_scale =
-      settings.out_gain < 0.0f ? settings.out_gain * -0.8f : 1.0f;
-  const float aux_scale =
-      settings.aux_gain < 0.0f ? settings.aux_gain * -0.8f : 1.0f;
   chunk_enveloped_ = enveloped;
   chunk_moving_ = false;
   // The six-operator engine writes one signal to both outputs.
@@ -550,27 +584,23 @@ __attribute__((noinline)) void Voice::PrepareDirect(
       previous_engine_index_ <= 4;
   if (enveloped) {
     lpg_envelope_.Init();
-    direct_gain_[0] = out_gain * out_scale;
-    direct_gain_[1] = aux_gain * aux_scale;
+    direct_gain_[0] = out_gain;
+    direct_gain_[1] = aux_gain;
     direct_state_ = DIRECT_ENVELOPED;
     return;
   }
   // DECAY 0.5 and gate colour 0, the adapter's fixed patch.
-  const float step = static_cast<float>(size) / kSampleRate;
-  const float short_decay = 200.0f * step * SemitonesToRatio(-48.0f);
-  const float decay_tail = 20.0f * step * SemitonesToRatio(-36.0f) -
-      short_decay;
+  const float frames = static_cast<float>(size);
+  const float short_decay =
+      (200.0f * frames) / kSampleRate * SemitonesToRatio(-48.0f);
+  const float decay_tail =
+      (20.0f * frames) / kSampleRate * SemitonesToRatio(-36.0f) - short_decay;
   const float previous = lpg_envelope_.gain();
   lpg_envelope_.ProcessLP(compressed_level_, short_decay, decay_tail, 0.0f);
   const float gain = lpg_envelope_.gain();
   output_gate_.set_frequency(lpg_envelope_.frequency());
-  // An output that is not rendered keeps the gain it had.
-  if (!(skip & ENGINE_SKIP_OUT)) {
-    chunk_moving_ |= output_gate_.set_gain(0, out_gain * gain, out_scale);
-  }
-  if (!(skip & ENGINE_SKIP_AUX)) {
-    chunk_moving_ |= output_gate_.set_gain(1, aux_gain * gain, aux_scale);
-  }
+  chunk_moving_ = output_gate_.set_gain(0, out_gain * gain, size);
+  chunk_moving_ |= output_gate_.set_gain(1, aux_gain * gain, size);
   direct_state_ = gain != previous || chunk_moving_
       ? DIRECT_CHANGED : DIRECT_GATED;
 }
@@ -583,42 +613,163 @@ inline __attribute__((always_inline)) void Voice::LimitDirect(
     out_post_processor_.Limit(-settings.out_gain, raw_buffer_, size);
   }
   if (outputs & ENGINE_SKIP_AUX) {
-    aux_post_processor_.Limit(-settings.aux_gain, raw_buffer_ + kRawFrames, size);
+    aux_post_processor_.Limit(-settings.aux_gain, raw_buffer_ + raw_capacity_, size);
   }
 }
 
 namespace {
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+// For an already enveloped voice, overlap each conversion with the
+// next load and each store with the next multiply. Both source registers
+// in a packet are read before either result is written. Enter at the
+// remainder and finish the last frame without fetching past the input.
+#define PLAITS_WRITE_GROUP(frame) \
+    "if (r7 == 0) goto .Lwrite8%=\n" \
+    "if (r7 == 4) goto .Lwrite4%=\n" \
+    "if (r7 == 1) goto .Lwrite1%=\n" \
+    "if (r7 == 2) goto .Lwrite2%=\n" \
+    "if (r7 == 3) goto .Lwrite3%=\n" \
+    "if (r7 == 5) goto .Lwrite5%=\n" \
+    "if (r7 == 6) goto .Lwrite6%=\n" \
+    "goto .Lwrite7%=\n" \
+    ".LwriteNext%=:\n" frame \
+    ".Lwrite8%=:\n" frame \
+    ".Lwrite7%=:\n" frame \
+    ".Lwrite6%=:\n" frame \
+    ".Lwrite5%=:\n" frame \
+    ".Lwrite4%=:\n" frame \
+    ".Lwrite3%=:\n" frame \
+    ".Lwrite2%=:\n" frame \
+    ".Lwrite1%=:\n" \
+    "if (--%[n] != 0) goto .LwriteNext%=\n"
+
+#define PLAITS_WRITE_LOAD " #\nr4 = [%[in]++=4]"
+#define PLAITS_WRITE_STORE "h[%[out]++=2] = r6\n"
+
+// share applies exactly the Q15 mix weight of 32767 to a single signal.
+template<bool share>
+__attribute__((noinline)) void WriteOne(
+    const float* in, float gain, int16_t* out, size_t size) {
+  if (!size) return;
+#define PLAITS_WRITE_CLIP(fetch) \
+    "r6 = ftoi(r6) (trunc)" fetch "\n" \
+    "r6 = r6 + 1\n" \
+    "r6 = sat16(r6) (s)\n" \
+    ".if %c[share]\n" \
+    "r6 *= %[scale]\n" \
+    "r6 = r6 >> 15\n" \
+    ".endif\n"
+#define PLAITS_WRITE_SINGLE \
+    PLAITS_WRITE_CLIP(PLAITS_WRITE_LOAD) \
+    "r6 = r4 * %[gain] (f) #\n" PLAITS_WRITE_STORE
+  __asm__ volatile(
+      "r7 = %[n] & 7" PLAITS_WRITE_LOAD "\n"
+      "%[n] = %[n] + 7\n"
+      "%[n] = %[n] >> 3\n"
+      "r6 = r4 * %[gain] (f)\n"
+      PLAITS_WRITE_GROUP(PLAITS_WRITE_SINGLE)
+      PLAITS_WRITE_CLIP("") PLAITS_WRITE_STORE
+      : [in] "+&w"(in), [n] "+&r"(size), [out] "+&w"(out)
+      : [gain] "r"(gain), [share] "i"(share), [scale] "r"(32767)
+      : "r4", "r6", "r7", "cc", "memory");
+#undef PLAITS_WRITE_CLIP
+#undef PLAITS_WRITE_SINGLE
+}
+
+__attribute__((noinline)) void WriteTwo(
+    const float* in, const float* aux, const float* gains,
+    int16_t* out, size_t size, int32_t aux_mix) {
+  if (!size) return;
+  // Saturate each channel separately, then mix the two signed integers.
+#define PLAITS_WRITE_MIX(x, y) \
+    "r6 = ftoi(r6) (trunc)" x "\n" \
+    "r7 = ftoi(r5) (trunc)" y "\n" \
+    "r6 = r6 + 1\n" \
+    "r7 = r7 + 1\n" \
+    "r6 = sat16(r6) (s)\n" \
+    "r7 = sat16(r7) (s)\n" \
+    "r6 *= %[weight]\n" \
+    "r7 *= %[mix]\n" \
+    "r6 += r7\n" \
+    "r6 = r6 >> 15\n"
+#define PLAITS_WRITE_BOTH \
+    PLAITS_WRITE_MIX(PLAITS_WRITE_LOAD, " #\nr5 = [%[aux]++=4]") \
+    "r6 = r4 * %[gain] (f) #\n" PLAITS_WRITE_STORE \
+    "r5 = r5 * %[gain2] (f)\n"
+  __asm__ volatile(
+      "r7 = %[n] & 7" PLAITS_WRITE_LOAD "\n"
+      "%[n] = %[n] + 7 #\nr5 = [%[aux]++=4]\n"
+      "%[n] = %[n] >> 3\n"
+      "r6 = r4 * %[gain] (f)\n"
+      "r5 = r5 * %[gain2] (f)\n"
+      PLAITS_WRITE_GROUP(PLAITS_WRITE_BOTH)
+      PLAITS_WRITE_MIX("", "") PLAITS_WRITE_STORE
+      : [in] "+&w"(in), [n] "+&r"(size), [out] "+&w"(out), [aux] "+&w"(aux)
+      : [gain] "r"(gains[0]), [gain2] "r"(gains[1]),
+        [weight] "r"(32767 - aux_mix), [mix] "r"(aux_mix)
+      : "r4", "r5", "r6", "r7", "cc", "memory");
+#undef PLAITS_WRITE_MIX
+#undef PLAITS_WRITE_BOTH
+}
+#undef PLAITS_WRITE_GROUP
+#undef PLAITS_WRITE_LOAD
+#undef PLAITS_WRITE_STORE
+#else
+// Keep four independent conversions in flight before storing their results.
+// This gives the R3 scheduler loads to pair with arithmetic and saturation.
+template<typename Sample>
+inline __attribute__((always_inline)) void WriteFour(
+    int16_t* out, const Sample& sample) {
+  int16_t values[4];
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+  for (int i = 0; i < 4; ++i) values[i] = sample(i);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+  for (int i = 0; i < 4; ++i) out[i] = values[i];
+}
+
 /* Raw frames of an engine with its own envelope, one output. `share` applies
  * the 32767/32768 of a mix that reads this signal at full weight. */
 template<bool share>
-inline __attribute__((always_inline)) void WriteOne(
+__attribute__((noinline)) void WriteOne(
     const float* in, float gain, int16_t* out, size_t size) {
-  auto next = [&]() __attribute__((always_inline)) {
-    int32_t x = VoiceSample(*in++ * gain);
-    if (share) x = (x * 32767) >> 15;
-    *out++ = static_cast<int16_t>(x);
+  auto sample = [&](size_t i) __attribute__((always_inline)) {
+    int32_t x = VoiceSample(in[i] * gain);
+    return share ? (x * 32767) >> 15 : x;
   };
-  for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
-  for (size &= 3; size; --size) next();
+  for (size_t left = size / 4; left; --left) {
+    WriteFour(out, sample);
+    in += 4;
+    out += 4;
+  }
+  for (size_t i = 0; i < size % 4; ++i) out[i] = sample(i);
 }
 
-/* Both outputs. AUX is kRawFrames after OUT. */
-inline __attribute__((always_inline)) void WriteTwo(
-    const float* in, const float* gains, int16_t* out, size_t size,
-    int32_t aux_mix) {
+/* Both outputs, with independent clipping before mixing. */
+__attribute__((noinline)) void WriteTwo(
+    const float* in, const float* aux, const float* gains,
+    int16_t* out, size_t size, int32_t aux_mix) {
   const float gain = gains[0];
   const float gain2 = gains[1];
   const int32_t out_mix = 32767 - aux_mix;
-  auto next = [&]() __attribute__((always_inline)) {
-    int32_t x = VoiceSample(*in * gain) * out_mix;
-    x += VoiceSample(in[kRawFrames] * gain2) * aux_mix;
-    ++in;
-    *out++ = static_cast<int16_t>(x >> 15);
+  auto sample = [&](size_t i) __attribute__((always_inline)) {
+    int32_t x = VoiceSample(in[i] * gain) * out_mix;
+    x += VoiceSample(aux[i] * gain2) * aux_mix;
+    return x >> 15;
   };
-  for (size_t i = size >> 2; i; --i) { next(); next(); next(); next(); }
-  for (size &= 3; size; --size) next();
+  for (size_t left = size / 4; left; --left) {
+    WriteFour(out, sample);
+    in += 4;
+    aux += 4;
+    out += 4;
+  }
+  for (size_t i = 0; i < size % 4; ++i) out[i] = sample(i);
 }
+#endif
 
 // Keep the full delay even when a 24-frame engine reads a shorter history.
 // Once these bits all match the gate, shifting in more copies changes none.
@@ -630,40 +781,29 @@ inline __attribute__((always_inline)) bool TriggerRests(
 
 }  // namespace
 
-/* `size` of the raw frames from `position` to `end`, gated and mixed. */
+/* Gate and mix the requested portion of the raw frames. */
 inline __attribute__((always_inline)) void Voice::WriteDirect(
     int16_t* out,
     size_t position,
     size_t size,
-    size_t end,
-    uint8_t unread,
     int32_t aux_mix) {
   const float* const in = raw_buffer_ + position;
-  const int only = unread & ENGINE_SKIP_OUT ? 1 : 0;
+  const float* const aux = in + raw_capacity_;
   if (!chunk_enveloped_) {
     if (__builtin_expect(chunk_moving_, 0)) {
-      const size_t left = end - position;
-      if (!only) output_gate_.Moving(0, in, out, size, left, false, 0);
-      if (!(unread & ENGINE_SKIP_AUX)) {
-        output_gate_.Moving(1, in + kRawFrames, out, size, left, !only,
-                            aux_mix);
-      }
-    } else if (!unread) {
-      output_gate_.Two(in, out, size, aux_mix);
-      return;
+      output_gate_.Process<true>(in, aux, out, size, aux_mix);
+    } else if (!aux_mix) {
+      output_gate_.Process<false, true>(in, aux, out, size, 0);
     } else {
-      output_gate_.One(only, in + (only ? kRawFrames : 0), out, size);
+      output_gate_.Process<false>(in, aux, out, size, aux_mix);
     }
-    if (only) {
-      for (size_t i = 0; i < size; ++i) out[i] = (out[i] * 32767) >> 15;
-    }
-  } else if (unread & ENGINE_SKIP_AUX) {
+  } else if (!aux_mix) {
     WriteOne<false>(in, direct_gain_[0], out, size);
-  } else if (only | chunk_twin_) {
-    WriteOne<true>(in + (only ? kRawFrames : 0), direct_gain_[only], out,
-                   size);
+  } else if (chunk_twin_ || aux_mix == 32767) {
+    const int channel = aux_mix == 32767;
+    WriteOne<true>(channel ? aux : in, direct_gain_[channel], out, size);
   } else {
-    WriteTwo(in, direct_gain_, out, size, aux_mix);
+    WriteTwo(in, aux, direct_gain_, out, size, aux_mix);
   }
 }
 
@@ -671,36 +811,12 @@ uint32_t Voice::RenderDirect(
     const DirectRequest& request,
     int16_t* out,
     size_t n) {
-  float* const main = raw_buffer_;
-  float* const aux = raw_buffer_ + kRawFrames;
-  // String interpolates its delay across a run. Preserve its four-chunk
-  // boundaries even on short requests, retriggers and changes of pitch.
-  // Keep Snare runs short enough for the bounded hold path and the
-  // silent resonator updates, whose grouping affects their rounding.
-  const size_t capacity = request.engine == 19 ? kStringRunSize
-      : request.engine == 22 ? 11 * kBlockSize : kRawFrames;
-  const uint8_t unread = !request.aux_mix ? ENGINE_SKIP_AUX
-      : request.aux_mix >= 32767u ? ENGINE_SKIP_OUT : 0;
   const int32_t aux_mix = request.aux_mix < 32767u ? request.aux_mix : 32767;
 
-  // An output that comes back into the mix. The queued frames hold nothing
-  // for it, so they are given silence there, or the other side in the
-  // six-operator banks, which play one signal on both. Its gate starts at rest.
-  const uint8_t returning =
-      rendered_output_skip_ & ~(unread | silenced_outputs_);
-  if (__builtin_expect(returning, 0)) {
-    const bool out_returns = returning & ENGINE_SKIP_OUT;  // Never both.
-    float* const buffer = out_returns ? main : aux;
-    const float* const other = out_returns ? aux : main;
-    for (size_t i = raw_position_; i < raw_end_; ++i) {
-      buffer[i] = chunk_twin_ ? other[i] : 0.0f;
-    }
-    output_gate_.Rest(returning & ENGINE_SKIP_OUT ? 0 : 1);
-    silenced_outputs_ |= returning;
-    direct_state_ = DIRECT_CHANGED;
-  }
-
+  // OSC MIX can change between requests, even in the middle of a queued
+  // block. Advance both signal paths continuously and mix only on readout.
   EngineParameters p;
+  p.skip = p.resume = p.suspend = 0;
   const size_t size = request.chunk;
   const uint32_t gate = request.gate ? 1 : 0;
   // Preserve the reference lag of kTriggerDelay - 1 twelve-frame chunks.
@@ -718,16 +834,15 @@ uint32_t Voice::RenderDirect(
   for (;;) {
     if (end != position) {
       const size_t count = end - position < n ? end - position : n;
-      WriteDirect(out, position, count, end, unread, aux_mix);
+      WriteDirect(out, position, count, aux_mix);
       out += count;
       n -= count;
       position += count;
     }
     if (!n) break;
 
-    // Whether the outputs the engine renders change after this chunk.
-    bool outputs_change = false;
     if (!chunks) {
+      has_rendered_ = true;
       // String is sensitive to grouping after a retrigger. Keep its two
       // short calls at each request boundary.
       held = request.held && request.engine != 19 ? held_chunks_ : 0;
@@ -753,42 +868,27 @@ uint32_t Voice::RenderDirect(
         out_post_processor_.Reset();
         previous_engine_index_ = request.engine;
         reload_user_data_ = false;
-        // A new engine renders both outputs in its first block, whatever the
-        // caller reads (see Render).
-        rendered_output_skip_ = 0;
-        p.skip = p.resume = p.suspend = 0;
-        outputs_change = unread != 0;
         held = 0;
-      } else {
-        p.skip = unread;
-        p.resume = rendered_output_skip_ & ~unread;
-        p.suspend = unread & ~rendered_output_skip_;
-        rendered_output_skip_ = unread;
-        outputs_change = (p.resume | p.suspend) != 0;
-        if (outputs_change) held = 0;
       }
-      silenced_outputs_ = 0;
       // The speech engine takes its first chunk by itself, see below.
-      settled = !outputs_change && direct_state_ != DIRECT_CHANGED &&
-          trigger == gate && trigger_state_ == request.gate &&
-          TriggerRests(history, gate) && request.engine != 15;
-    } else if (__builtin_expect(rendered_output_skip_ != unread, 0)) {
-      p.skip = p.suspend = rendered_output_skip_ = unread;
-      outputs_change = true;
-    } else {
-      p.resume = p.suspend = 0;
+      settled = direct_state_ != DIRECT_CHANGED && trigger == gate &&
+          trigger_state_ == request.gate && TriggerRests(history, gate) &&
+          request.engine != 15;
     }
 
     // Render what is still wanted, as far as the frames share one gate
     // setting and the raw buffers hold them. Only the speech engine can
     // switch between its own envelope and the gate, in the first chunk that
     // has new controls.
+    const size_t capacity = raw_capacity_;
+    float* const main = raw_buffer_;
+    float* const aux = main + capacity;
     Engine* const e = active_engine_;
     bool enveloped = e->post_processing_settings.already_enveloped;
     bool again = true;
     position = end = 0;
     if (!settled) {
-      const bool together = !outputs_change && (request.engine != 15 || chunks);
+      const bool together = request.engine != 15 || chunks;
       p.in_blocks = false;
       do {
         history = (history << 1) | trigger;
@@ -805,14 +905,10 @@ uint32_t Voice::RenderDirect(
         if (__builtin_expect(
                 direct_state_ != (enveloped ? DIRECT_ENVELOPED : DIRECT_GATED),
                 0)) {
-          PrepareDirect(e->post_processing_settings, enveloped, size, p.skip);
-          if (unread && !p.skip) {
-            output_gate_.Settle(unread & ENGINE_SKIP_OUT ? 0 : 1);
-          }
+          PrepareDirect(e->post_processing_settings, enveloped, size);
           again = again && direct_state_ != DIRECT_CHANGED;
         }
-        settled = rendered_output_skip_ == unread &&
-            direct_state_ != DIRECT_CHANGED && TriggerRests(history, gate);
+        settled = direct_state_ != DIRECT_CHANGED && TriggerRests(history, gate);
       } while (again && !settled);
     }
     if (again) {
@@ -823,8 +919,8 @@ uint32_t Voice::RenderDirect(
         size_t run = size;
         if (e->steady && size == kBlockSize && held + chunks > 1) {
           // The last short call renders the frames up to a full chunk.
-          static_assert(kRawFrames <= kMaxRunSize && kRawFrames <= 65535 &&
-                        kRawFrames % kBlockSize == 0, "one run fills the rest");
+          static_assert(kMaxRunSize <= 65535 && kMaxRunSize % kBlockSize == 0,
+                        "one run fills the rest");
           run = capacity - end;
           if (n - end < run) {
             run = (n - end + kBlockSize - 1) / kBlockSize * kBlockSize;
@@ -836,8 +932,7 @@ uint32_t Voice::RenderDirect(
         end += run;
       } while (end < n && end + size <= capacity);
     }
-    const uint8_t limited = limited_outputs_ & ~p.skip;
-    if (limited) LimitDirect(limited, end);
+    if (limited_outputs_) LimitDirect(limited_outputs_, end);
   }
   raw_position_ = position;
   raw_end_ = end;

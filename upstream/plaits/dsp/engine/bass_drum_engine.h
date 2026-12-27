@@ -59,6 +59,17 @@ class BassDrumEngine : public Engine {
       size_t size,
       bool* already_enveloped);
 
+  /* State that outlives the engine object while another model is selected.
+   * Plaits keeps every engine, so a drum selected again resumes its tail.
+   * Restore into an engine that has just been through Init. */
+  struct SavedState {
+    AnalogBassDrum::SavedState analog_bass_drum;
+    SyntheticBassDrum::SavedState synthetic_bass_drum;
+    Overdrive::SavedState overdrive;
+  };
+  void SaveState(SavedState* dest) const;
+  void RestoreState(const SavedState& src);
+
  private:
   AnalogBassDrum analog_bass_drum_;
   SyntheticBassDrum synthetic_bass_drum_;

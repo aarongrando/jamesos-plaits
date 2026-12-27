@@ -52,8 +52,8 @@ class NoiseEngine : public Engine {
   
  private:
   ClockedNoise clocked_noise_[2];
-  float cached_g0_, cached_rg0_, cached_h0_;
-  float cached_g1_, cached_rg1_, cached_h1_;
+  float cached_g0_, cached_h0_;
+  float cached_g1_, cached_h1_, cached_r_;
   float cached_gain_;
   
   // The first band-pass and the multimode output share one integrator
@@ -65,8 +65,6 @@ class NoiseEngine : public Engine {
   float previous_f1_;
   float previous_q_;
   float previous_mode_;
-  
-  float* temp_buffer_;
   
   DISALLOW_COPY_AND_ASSIGN(NoiseEngine);
 };

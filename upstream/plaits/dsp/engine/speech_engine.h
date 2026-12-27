@@ -38,6 +38,10 @@
 
 namespace plaits {
 
+// Blending two speech models needs two extra channels. Their buffers and
+// the voice's OUT/AUX fit beside the decoded word bank in the 16 KiB arena.
+const size_t kSpeechRunSize = 10 * kBlockSize;
+
 class SpeechEngine : public Engine {
  public:
   SpeechEngine() { }
@@ -69,10 +73,8 @@ class SpeechEngine : public Engine {
   LPCSpeechSynthController lpc_speech_synth_controller_;
   LPCSpeechSynthWordBank lpc_speech_synth_word_bank_;
   
-  // The word bank and one run fill the arena. Keep the other channel
-  // in the storage shared by the engines.
   float* temp_aux_;
-  float temp_out_[kMaxRunSize];
+  float* temp_out_;
   float prosody_amount_;
   float speed_;
   

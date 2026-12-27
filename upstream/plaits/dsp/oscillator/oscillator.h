@@ -59,25 +59,6 @@ class Oscillator {
  public:
   Oscillator() { }
   ~Oscillator() { }
-  
-  // HoldPhase / ReleasePhase bracket blocks in which this oscillator is not
-  // rendered while another oscillator at the same frequency keeps running.
-  // HoldPhase replaces the phase by its offset to the running oscillator;
-  // ReleasePhase turns the offset back into a phase, so the two oscillators
-  // come back with the phase relation they had.
-  // ReleaseTrianglePhase is for an oscillator rendered as a triangle.
-  float phase() const { return phase_; }
-  void HoldPhase(float running_phase) {
-    phase_ = WrapPhase(phase_ - running_phase);
-  }
-  void ReleaseTrianglePhase(float running_phase) {
-    phase_ = WrapPhase(phase_ + running_phase);
-    high_ = phase_ < 0.5f;
-  }
-  static inline float WrapPhase(float x) {
-    x -= static_cast<float>(static_cast<int32_t>(x));
-    return x < 0.0f ? x + 1.0f : x;
-  }
 
   void Init() {
     phase_ = 0.5f;
@@ -88,6 +69,26 @@ class Oscillator {
 
     frequency_ = 0.001f;
     pw_ = 0.5f;
+  }
+
+  // All that a saw or a square with the initial pulse width of 0.5 carries
+  // from one block to the next. The other shapes also need the filter states,
+  // and a variable width its ramp.
+  struct EdgeState {
+    float phase;
+    float next_sample;
+    float frequency;
+    bool high;
+  };
+  EdgeState edge_state() const {
+    return { phase_, next_sample_, frequency_, high_ };
+  }
+  // Call after Init.
+  void set_edge_state(const EdgeState& state) {
+    phase_ = state.phase;
+    next_sample_ = state.next_sample;
+    frequency_ = state.frequency;
+    high_ = state.high;
   }
 
   template<OscillatorShape shape>
@@ -110,20 +111,17 @@ class Oscillator {
   }
 
   // Render the oscillator below for a block with held controls, as
-  // value * gain + offset with the value in [0, 1]. Returns false, with
+  // value * gain + offset with the value in [-1, 1]. Returns false, with
   // nothing rendered, if the frequency or the width moves.
   // Straight runs up to the next edge, then single frames across it.
-  template<bool triangle>
+  template<bool triangle, int gain, int offset>
   __attribute__((noinline)) bool TryShaperHeld(
-      float frequency, float pw, float gain, float offset, float* out,
-      size_t size) {
+      float frequency, float pw, float* out, size_t size) {
+    static_assert(!triangle || gain == (1 << 28), "triangle in phase units");
     frequency = FiniteClamp(frequency, kMinFrequency, kMaxFrequency);
     pw = FiniteClamp(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
-    const float per_frame = 1.0f / static_cast<float>(size);
-    if (!size ||
-        RoundedSum(frequency_, (frequency - frequency_) * per_frame) !=
-            frequency_ ||
-        (!triangle && RoundedSum(pw_, (pw - pw_) * per_frame) != pw_)) {
+    if (!size || !RampHolds(frequency_, frequency, size) ||
+        (!triangle && !RampHolds(pw_, pw, size))) {
       return false;
     }
     const float f = frequency_;
@@ -143,36 +141,63 @@ class Oscillator {
           static_cast<float>(static_cast<int32_t>(size)));
       if (steps >= 2.0f && high == (phase < width)) {
         const size_t n = static_cast<size_t>(static_cast<int32_t>(steps));
-        const float first = next_sample * gain + offset;
-        phase = RenderLine<false>(
-            phase, f, high ? 0.0f : width, high ? up * gain : -down * gain,
-            high ? offset : gain + offset, out, n);
-        *out = first;
-        out += n;
-        size -= n;
+        // Emit the pending BLEP first. Advance each phase independently
+        // in signed power-of-two units so each sum still rounds as before.
+        // The last phase supplies the pending sample for the next run.
+        *out++ = (2.0f * next_sample - 1.0f) * gain + offset;
+        const float units = triangle ? (high ? 4.0f : -4.0f) * gain : 1.0f;
+        const float center = high ? -gain : 3.0f * gain;
+        float x = phase * units;
+        const float step = f * units;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
+        for (size_t i = 1; i < n; ++i) {
+#if defined(__clang__) && __clang_major__ >= 12
+#pragma clang fp reassociate(off)
+#endif
+          x += step;
+          if (triangle) {
+            // With gain = 2^28, the falling phase is a multiple of
+            // 2^-24 in [0.5, 1). Both subtractions before offset are
+            // exact. Rising, keep the rounding before adding offset.
+            *out++ = (center + x) + offset;
+          } else {
+            // Double the slope instead of doubling each sample.
+            const float twice = high ? x * (up * 2.0f)
+                                     : 2.0f - (x - width) * (down * 2.0f);
+            *out++ = (twice - 1.0f) * gain + offset;
+          }
+        }
+        phase = RoundedSum(x, step) / units;
         next_sample = value(phase);
-        continue;
+        size -= n;
+        // Two frames no longer fit before the next edge or reset, so the
+        // next one goes straight to the single step.
+        if (!size) break;
       }
       --size;
       float this_sample = next_sample;
       next_sample = 0.0f;
       phase += f;
       const float discontinuity = (up + down) * f;
+      // Keep stock division at the BLEP edges. A rounded reciprocal
+      // suffices only to bound the run above.
       if (high != (phase < width)) {
-        const float t = (phase - width) * per_f;
+        const float t = (phase - width) / f;
         this_sample -= stmlib::ThisIntegratedBlepSample(t) * discontinuity;
         next_sample -= stmlib::NextIntegratedBlepSample(t) * discontinuity;
         high = phase < width;
       }
       if (phase >= 1.0f) {
         phase -= 1.0f;
-        const float t = phase * per_f;
+        const float t = phase / f;
         this_sample += stmlib::ThisIntegratedBlepSample(t) * discontinuity;
         next_sample += stmlib::NextIntegratedBlepSample(t) * discontinuity;
         high = true;
       }
       next_sample += value(phase);
-      *out++ = this_sample * gain + offset;
+      *out++ = (2.0f * this_sample - 1.0f) * gain + offset;
     } while (size);
     phase_ = phase;
     next_sample_ = next_sample;
@@ -183,60 +208,30 @@ class Oscillator {
   // The waveshaper drives both oscillators with positive frequencies
   // and no external FM. Keep phase and polarity local through the block.
   template<bool triangle>
-  __attribute__((noinline)) void RenderShaper(
+  PLAITS_COMPACT __attribute__((noinline)) void RenderShaper(
       float frequency, float pw, float* out, size_t size) {
     frequency = FiniteClamp(frequency, kMinFrequency, kMaxFrequency);
     pw = FiniteClamp(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // With positive frequency, a triangle stays on one side of its peak
-    // if the final unwrapped phase is still on that side. Step the ramp
-    // with the original rounding before committing the block.
-    if (triangle && size == 12) {
-#pragma clang fp reassociate(off)
-      const float step = (frequency - frequency_) / 12.0f;
-      float f = frequency_;
-      float phase = phase_;
-      float frames[12];
-#pragma clang loop unroll(full)
-      for (int j = 0; j < 12; ++j) {
-        f += step;
-        phase += f;
-        frames[j] = phase;
-      }
-      if (phase < (high_ ? 0.5f : 1.0f) && f > 0.0f && frequency_ > 0.0f &&
-          (high_ || phase_ >= 0.5f)) {
-        // On the falling side 1 - phase is exact by Sterbenz's lemma.
-        // Combining the powers of two leaves just the final rounding.
-        *out++ = 2.0f * next_sample_ - 1.0f;
-        const float mul = high_ ? 4.0f : -4.0f;
-        const float add = high_ ? -1.0f : 3.0f;
-#pragma clang loop unroll(full)
-        for (int j = 0; j < 11; ++j) {
-          *out++ = add + mul * frames[j];
-        }
-        next_sample_ = high_ ? 2.0f * phase : 2.0f - 2.0f * phase;
-        phase_ = phase;
-        frequency_ = f;
-        return;
-      }
-    }
+    // Both shapes can use the same test. The triangle has a fixed width.
     // Stay below the smallest width on a rising slope, or above the
     // largest width and below wrap on a falling slope. Allowing 2^-23 per
     // ramp operation and per phase addition (including width and both
     // increments) costs less than 0.0001 in the accumulated bound.
-    if (!triangle && size == 12) {
+    if (size == 12) {
       const float max_frequency = FiniteMax(frequency, frequency_);
-      const float min_width = FiniteMin(pw, pw_);
+      const float min_width = triangle ? 0.5f : FiniteMin(pw, pw_);
+      const float max_width = triangle ? 0.5f : FiniteMax(pw_, pw);
       if (phase_ + 12.0f * max_frequency + 0.0001f < (high_ ? min_width : 1.0f) &&
-          (high_ || phase_ > FiniteMax(pw_, pw) + 0.0001f)) {
+          (high_ || phase_ > max_width + 0.0001f)) {
 #pragma clang fp reassociate(off)
         float f = frequency_;
-        float width = pw_;
+        float width = triangle ? 0.5f : pw_;
         const float df = (frequency - f) / 12.0f;
-        const float dw = (pw - width) / 12.0f;
+        const float dw = triangle ? 0.0f : (pw - width) / 12.0f;
         float phase = phase_;
         float value = next_sample_;
-#pragma clang loop unroll_count(6)
+#pragma clang loop unroll_count(2)
         for (int j = 0; j < 12; ++j) {
           *out++ = 2.0f * value - 1.0f;
           f += df;
@@ -247,7 +242,7 @@ class Oscillator {
         }
         phase_ = phase;
         frequency_ = f;
-        pw_ = width;
+        if (!triangle) pw_ = width;
         next_sample_ = value;
         return;
       }

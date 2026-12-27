@@ -38,6 +38,10 @@ class AdditiveEngine : public Engine {
  public:
   AdditiveEngine() { }
   ~AdditiveEngine() { }
+
+  using SavedState = HarmonicOscillator::SavedState;
+  void SaveState(SavedState* dest) const { harmonic_oscillator_.SaveState(dest); }
+  void RestoreState(const SavedState& src) { harmonic_oscillator_.RestoreState(src); }
   
   virtual void Init(stmlib::BufferAllocator* allocator);
   virtual void Reset();
@@ -49,27 +53,27 @@ class AdditiveEngine : public Engine {
       bool* already_enveloped);
  
  private:
-  // The sums of the amplitudes and targets of MAIN or the organ.
-  struct Totals {
-    float amplitude;
-    float target;
-  };
-
-  // Smooth and normalize a bank. Returns whether any amplitude changed.
-  static bool UpdateAmplitudes(
-      float* amplitudes, const float* targets, int count, Totals* totals,
-      bool twice);
+  // Smooth both banks. Returns their sums, which normalize the results.
+  static void Smooth(
+      const float* amplitudes, const float* targets, float* next,
+      float* main_sum, float* organ_sum);
+  // Leave the held state.
+  void Release();
+  // Whether the normalized results leave every amplitude as it was.
+  bool Settled(
+      const float* amplitudes, const float* next, float main_scale,
+      float organ_scale);
 
   HarmonicOscillator harmonic_oscillator_;
 
   // The amplitudes, their targets and the controls of these targets.
   float* amplitudes_;
-  Totals main_;
-  Totals organ_;
-  float last_frequency_;
-  bool targets_valid_;
-  // Step counts (1 and 2, as bits) that leave all the amplitudes unchanged.
-  uint8_t fixed_;
+  float last_note_;
+  bool fixed_;
+  bool held_;
+  // The harmonics that moved last, in the main bank and in either bank.
+  uint8_t moving_main_;
+  uint8_t moving_;
 
   DISALLOW_COPY_AND_ASSIGN(AdditiveEngine);
 };

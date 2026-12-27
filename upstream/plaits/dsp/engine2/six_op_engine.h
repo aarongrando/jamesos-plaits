@@ -49,8 +49,21 @@ class FMVoice {
   
   void Init(fm::Algorithms<6>* algorithms, float sample_rate);
   void LoadPatch(const fm::Patch* patch);
-  void Render(float* buffer, size_t size);
+#if FM1_FM_R3_KERNELS
+  typedef fm::Voice<6>::BlockCache BlockCache;
+#else
+  struct BlockCache { bool ready; };
+#endif
+  void Render(float* buffer, size_t size, BlockCache* cache);
   
+  struct State {
+    fm::Voice<6>::State voice;
+    fm::Lfo::State lfo;
+  };
+
+  void SaveState(State* dest) const;
+  void RestoreState(const State& src);  // Leaves no patch loaded.
+
   inline void UnloadPatch() {
     patch_ = NULL;
   }
@@ -90,7 +103,24 @@ class SixOpEngine : public Engine {
   SixOpEngine() { }
   ~SixOpEngine() { }
   
+  // What LoadUserData() and Reset() leave in place.
+  struct SavedState {
+    FMVoice::State voice[kNumSixOpVoices];
+    float tail[kMaxBlockSize];
+    int32_t patch_index;
+    uint8_t active_voice;
+    uint8_t rendered_voice;
+  };
+
   virtual void Init(stmlib::BufferAllocator* allocator);
+  // Unpacks only the patches the two voices play. LoadUserData() then takes
+  // nothing but the banks of fm_patches_table, and keeps a pointer to them.
+  void InitForVoice(stmlib::BufferAllocator* allocator);
+
+  // Call RestoreState() on an initialized engine, then LoadUserData().
+  void SaveState(SavedState* dest) const;
+  void RestoreState(const SavedState& src);
+
   virtual void Reset();
   virtual void LoadUserData(const uint8_t* user_data);
   virtual void Render(const EngineParameters& parameters,
@@ -107,28 +137,26 @@ class SixOpEngine : public Engine {
   fm::Algorithms<6> algorithms_;
 #endif
   fm::Patch* patches_;
-#if FM1_SIX_OP_PACK_BANKS
   struct BankCache {
     const uint8_t* bank;
+    bool per_voice;  // patches_ has one slot per voice, not the whole bank.
+    int8_t slot_index[kNumSixOpVoices];  // The patch in each slot, or -1.
+#if FM1_SIX_OP_PACK_BANKS
     uint32_t ready;
     uint8_t syx[fm::Patch::SYX_SIZE];
+#endif
   };
   BankCache* cache_;
+  void InitWithPatches(stmlib::BufferAllocator* allocator, int num_patches);
+  void UnpackPatch(int index, fm::Patch* patch);
+  // The patch for the active voice to load.
   fm::Patch* GetPatch(int index);
-#else
-  fm::Patch* GetPatch(int index) { return &patches_[index]; }
-#endif
   FMVoice voice_[kNumSixOpVoices];
   float* temp_buffer_;
   float* acc_buffer_;
-#if FM1_SIX_OP_PACK_BANKS
   // Both are 0 or 1. Recover the cache pointer's four bytes on the unit.
   uint16_t active_voice_;
   uint16_t rendered_voice_;
-#else
-  int active_voice_;
-  int rendered_voice_;
-#endif
   
   DISALLOW_COPY_AND_ASSIGN(SixOpEngine);
 };

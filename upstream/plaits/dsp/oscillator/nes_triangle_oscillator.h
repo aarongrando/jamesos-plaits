@@ -54,26 +54,86 @@ class NESTriangleOscillator {
     frequency_ = 0.001f;
   }
   
-  inline void Render(float frequency, float* out, size_t size) {
+  inline void Render(float frequency, float* out, size_t size,
+                     bool in_blocks = false) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
     frequency = FiniteMin(frequency, 0.25f);
+    if (in_blocks && size > kBlockSize) {
+      float next = frequency_ + (frequency - frequency_) / float(kBlockSize);
+#if defined(__clang__)
+      __asm__("" : "+r"(next));
+#endif
+      if (size % kBlockSize == 0 && next == frequency_) {
+        Process(frequency_, out, size);
+      } else {
+        for (size_t i = 0; i < size; i += kBlockSize) {
+          Process(frequency, out + i, std::min(kBlockSize, size - i));
+        }
+      }
+    } else {
+      Process(frequency, out, size);
+    }
+  }
 
-    stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
-
+ private:
+  void Process(float frequency, float* out, size_t size) {
     float phase = phase_;
     float next_sample = next_sample_;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     // A positive ramp below half a step per sample stays entirely in
     // the stepped waveform. Over 24 additions the rounding error of a
     // 32-step ramp is below 1e-6. Leave a margin at both limits.
-    if (__builtin_expect(kNumSteps == 32 && size <= kMaxBlockSize &&
+    if (__builtin_expect(kNumSteps == 32 &&
+        (size <= kMaxBlockSize || frequency_ == frequency) &&
         frequency_ > 1.0e-6f && frequency > 1.0e-6f &&
         FiniteMax(frequency_, frequency) < 0.5f / kNumStepsF - 5.0e-6f, 1)) {
       int step = step_;
       float boundary = (step + 1) * (1.0f / kNumStepsF);
       float level = static_cast<float>(step < kHalf ? step : kTop - step);
-      while (size--) {
+      const float target = frequency_;
+      float f = target;
+      const float df = (frequency - target) / static_cast<float>(size);
+      const float* end = out + size;
+      while (out != end) {
+        // Stop on exactly the same step as the scalar oscillator. Until
+        // then the stored sample has one of the 16 plateau levels.
+        if (end - out >= 4) {
+          const float level_out = level * kScale - 1.0f;
+          float pending = next_sample * kScale - 1.0f;
+          float* first = out;
+#define PLAITS_CHIP_PAIR(sample) \
+          "r4 = %[f] + %[df] (f)\n" \
+          "r5 = %[phase] + r4 (f)\n" \
+          "iff (r5 >= %[boundary]) goto .LnesExit%=\n" \
+          "%[f] = r4 + %[df] (f) #\n" \
+          "[%[out]++=4] = " sample "\n" \
+          "%[phase] = r5 + %[f] (f)\n" \
+          "iff (%[phase] >= %[boundary]) goto .LnesOdd%=\n" \
+          "[%[out]++=4] = %[value]\n"
+          __asm__ volatile(
+              ".LnesNext%=:\n"
+              PLAITS_CHIP_PAIR("%[pending]")
+              PLAITS_CHIP_PAIR("%[value]")
+              "%[pending] = %[value]\n"
+              "if (%[out] < %[limit]) goto .LnesNext%=\n"
+              "goto .LnesExit%=\n"
+              ".LnesOdd%=:\n"
+              "%[f] = r4\n"
+              "%[phase] = r5\n"
+              ".LnesExit%=:\n"
+              : [phase] "+&r"(phase), [f] "+&r"(f), [out] "+&w"(out),
+                [pending] "+&w"(pending)
+              : [value] "w"(level_out), [limit] "r"(end - 3),
+                [boundary] "r"(boundary), [df] "r"(df)
+              : "r4", "r5", "memory", "cc");
+#undef PLAITS_CHIP_PAIR
+          if (out != first) next_sample = level;
+          if (out == end) break;
+        }
         float sample = next_sample;
-        const float f = fm.Next();
+        f += df;
         phase += f;
         next_sample = level;
         if (__builtin_expect(phase >= boundary, 0)) {
@@ -96,12 +156,14 @@ class NESTriangleOscillator {
         }
         *out++ = sample * kScale - 1.0f;
       }
+      frequency_ = f;
       step_ = step;
       ascending_ = step < kHalf;
       phase_ = phase;
       next_sample_ = next_sample;
       return;
     }
+    stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
     // A ramp can start in the stepped region and cross into the
     // smooth triangle within one block. Share the step correction
     // through the fade. Above it, the step gain is exactly zero.
@@ -122,6 +184,7 @@ class NESTriangleOscillator {
       *out++ = this_sample * kScale - 1.0f;
     }
 #else
+    stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
     while (size--) {
       const float f = fm.Next();
       phase += f;
@@ -152,8 +215,6 @@ class NESTriangleOscillator {
     phase_ = phase;
     next_sample_ = next_sample;
   }
-
- private:
   static constexpr int kNumSteps = 1 << num_bits;
   static constexpr int kHalf = kNumSteps / 2;
   static constexpr int kTop = kNumSteps != 2 ? kNumSteps - 1 : 2;

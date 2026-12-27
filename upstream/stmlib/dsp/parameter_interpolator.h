@@ -69,13 +69,6 @@ class ParameterInterpolator {
     increment_ = (new_value - *state) / static_cast<float>(size);
   }
 
-  STMLIB_PARAMETER_INTERPOLATOR_VCF_INLINE
-  void InitWithStep(float* state, float new_value, float step) {
-    state_ = state;
-    value_ = *state;
-    increment_ = (new_value - *state) * step;
-  }
-
   STMLIB_PARAMETER_INTERPOLATOR_VCF_INLINE float Next() {
     value_ += increment_;
     return value_;

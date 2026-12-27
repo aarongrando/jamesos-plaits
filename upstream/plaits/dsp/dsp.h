@@ -44,31 +44,23 @@ namespace plaits {
 #ifndef PLAITS_INTERNAL_SAMPLE_RATE
 #define PLAITS_INTERNAL_SAMPLE_RATE 44100
 #endif
-#ifndef FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK
-#define FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK 0x00001000u
-#endif
-#ifndef FM1_MODAL20_RENDER_CHUNK24
-#define FM1_MODAL20_RENDER_CHUNK24 1
-#endif
-#if 0 || FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK || \
-    FM1_MODAL20_RENDER_CHUNK24
+#if FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK || FM1_MODAL20_RENDER_CHUNK24
 #define PLAITS_USE_RENDER_CHUNK24 1
 #else
 #define PLAITS_USE_RENDER_CHUNK24 0
 #endif
 
+#ifndef PLAITS_ORIGINAL_CLOCK
+#define PLAITS_ORIGINAL_CLOCK 0
+#endif
+#if PLAITS_ORIGINAL_CLOCK && PLAITS_INTERNAL_SAMPLE_RATE != 48000
+#error "The original Plaits clock requires a nominal sample rate of 48 kHz"
+#endif
 #if PLAITS_INTERNAL_SAMPLE_RATE != 32000 && \
     PLAITS_INTERNAL_SAMPLE_RATE != 38400 && \
     PLAITS_INTERNAL_SAMPLE_RATE != 44100 && \
     PLAITS_INTERNAL_SAMPLE_RATE != 48000
 #error "Plaits adapters currently support only 32 kHz, 38.4 kHz, 44.1 kHz, and 48 kHz source rates"
-#endif
-#if 1 && \
-    PLAITS_INTERNAL_SAMPLE_RATE != 32000 && \
-    PLAITS_INTERNAL_SAMPLE_RATE != 38400 && \
-    PLAITS_INTERNAL_SAMPLE_RATE != 44100 && \
-    PLAITS_INTERNAL_SAMPLE_RATE != 48000
-#error "FM1_PLAITS_RATE_TIME_CALIBRATION requires a calibrated source rate"
 #endif
 
 static const uint32_t kSampleRateHz = PLAITS_INTERNAL_SAMPLE_RATE;
@@ -83,16 +75,12 @@ static const float kSampleRate = static_cast<float>(kSampleRateHz);
 //
 // That's only 4.6 cts of error, but we care!
 
-/* The legacy correction below is specific to the original STM32 board's
- * measured 47,872.34 Hz frame clock. Explicit 44.1 kHz and FM-1 native48
- * source profiles use their nominal source rates; their physical clocks are
- * measured separately. */
-#if 1 || \
-    (0 && 0)
-static const float kCorrectedSampleRate = kSampleRate;
+// Match Plaits 1.2's tuning and per-sample coefficients when using the
+// original module's clock. JamesOS uses its actual sample rate for both.
+#if PLAITS_ORIGINAL_CLOCK
+static const float kCorrectedSampleRate = 47872.34f;
 #else
-static const float kCorrectedSampleRate =
-    (47872.34f / 48000.0f) * kSampleRate;
+static const float kCorrectedSampleRate = kSampleRate;
 #endif
 const float a0 = (440.0f / 8.0f) / kCorrectedSampleRate;
 

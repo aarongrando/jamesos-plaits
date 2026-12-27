@@ -60,7 +60,7 @@ class ChiptuneEngine : public Engine {
   }
   
  private:
-  SuperSquareOscillator voice_[kChordNumVoices];
+  SuperSquareOscillator voice_;
   NESTriangleOscillator<> bass_;
   
   ChordBank chords_;

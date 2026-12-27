@@ -45,8 +45,8 @@ PLAITS_COLD_INIT_ATTR void SpeechEngine::Init(BufferAllocator* allocator) {
   lpc_speech_synth_controller_.Init(&lpc_speech_synth_word_bank_);
   word_bank_quantizer_.Init(LPC_SPEECH_SYNTH_NUM_WORD_BANKS + 1, 0.1f, false);
   
-  temp_aux_ = allocator->Allocate<float>(kMaxRunSize);
-  
+  temp_aux_ = allocator->Allocate<float>(kSpeechRunSize);
+  temp_out_ = allocator->Allocate<float>(kSpeechRunSize);
   prosody_amount_ = 0.0f;
   speed_ = 0.0f;
 }
@@ -69,10 +69,13 @@ void SpeechEngine::Render(
   // The voice renders gate transitions and the first control steps
   // separately. Only a change of LPC frame can split the settled run.
   const bool split = parameters.in_blocks && group > 1.0f;
+  int trigger = parameters.trigger;
   do {
-    const size_t size = split
+    size_t size = split
         ? lpc_speech_synth_controller_.LimitRun(remaining)
         : remaining;
+    // Longer runs stay on the 12-frame grid as they pass through the mix.
+    if (group <= 2.0f && size > kSpeechRunSize) size = kSpeechRunSize;
     // Interpolates between the 3 models: naive, SAM, LPC.
     if (group <= 2.0f) {
       *already_enveloped = false;
@@ -80,7 +83,7 @@ void SpeechEngine::Render(
       float blend = group;
       if (group <= 1.0f) {
         naive_speech_synth_.Render(
-            parameters.trigger == TRIGGER_RISING_EDGE,
+            trigger == TRIGGER_RISING_EDGE,
             f0,
             parameters.morph,
             parameters.timbre,
@@ -91,7 +94,7 @@ void SpeechEngine::Render(
       } else {
         lpc_speech_synth_controller_.Render(
             trigger_unpatched,
-            parameters.trigger & TRIGGER_RISING_EDGE,
+            trigger & TRIGGER_RISING_EDGE,
             -1,
             f0,
             0.0f,
@@ -106,7 +109,7 @@ void SpeechEngine::Render(
       }
 
       sam_speech_synth_.Render(
-          parameters.trigger == TRIGGER_RISING_EDGE,
+          trigger == TRIGGER_RISING_EDGE,
           f0,
           parameters.morph,
           parameters.timbre,
@@ -131,7 +134,7 @@ void SpeechEngine::Render(
 
       lpc_speech_synth_controller_.Render(
           trigger_unpatched,
-          parameters.trigger & TRIGGER_RISING_EDGE,
+          trigger & TRIGGER_RISING_EDGE,
           word_bank,
           f0,
           prosody_amount_,
@@ -146,6 +149,8 @@ void SpeechEngine::Render(
     out += size;
     aux += size;
     remaining -= size;
+    // Only the first part of a divided run holds the onset.
+    trigger &= ~TRIGGER_RISING_EDGE;
   } while (remaining);
   steady = true;
 }

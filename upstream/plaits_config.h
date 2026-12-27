@@ -29,9 +29,6 @@
 #error "FM1_PLAITS_NATIVE_BLOCK_BOUNDS_FASTPATH must be 0 or 1"
 #endif
 
-/* With the OUT/AUX mix at one end, do not render the output that the mix
- * multiplies by zero. The output that is heard keeps its exact samples. */
-
 /* Optional one-LSB OUT/AUX mix approximation for the native-rate sample path. */
 #ifndef FM1_PLAITS_AUX_MIX_Q15_SHIFT
 #define FM1_PLAITS_AUX_MIX_Q15_SHIFT 1
@@ -40,11 +37,13 @@
 #error "FM1_PLAITS_AUX_MIX_Q15_SHIFT must be 0 or 1"
 #endif
 
-/* Experimental source cadence change for Modal engine 20 only. The existing
- * model-mask policy (including Harmonic model 12) remains independently
- * selected; this bit adds Modal to that mask. */
+/* Optional longer control interval. The device default follows Plaits'
+ * 12-frame control rate, including Harmonic and Modal. */
+#ifndef FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK
+#define FM1_PLAITS_RENDER_CHUNK24_MODEL_MASK 0u
+#endif
 #ifndef FM1_MODAL20_RENDER_CHUNK24
-#define FM1_MODAL20_RENDER_CHUNK24 1
+#define FM1_MODAL20_RENDER_CHUNK24 0
 #endif
 #if FM1_MODAL20_RENDER_CHUNK24 != 0 && FM1_MODAL20_RENDER_CHUNK24 != 1
 #error "FM1_MODAL20_RENDER_CHUNK24 must be 0 or 1"
@@ -55,30 +54,6 @@
 #ifndef FM1_PLAITS_PREWARM_MODEL
 #define FM1_PLAITS_PREWARM_MODEL 1
 #endif
-
-/* Use a render-local Particle RNG word to avoid repeated core-state lookups. */
-
-/* Fast-path stable modal direct-form coefficient-cache hits with persistent
- * float recurrence state. */
-#if 1 != 0 && \
-    1 != 1
-#error "FM1_MODAL_PERSISTENT_FLOAT_DIRECT_CACHE_HIT must be 0 or 1"
-#endif
-
-/* Prototype: inline the cache-hit helper at its single batch call site. */
-#if 1 != 0 && \
-    1 != 1
-#error "FM1_MODAL_CACHE_HIT_FORCE_INLINE must be 0 or 1"
-#endif
-
-/* Prototype: let the existing ProcessInternal fallback own alias-safe input
- * copying instead of reserving a second copy buffer in the cache helper. */
-#if 1 != 0 && \
-    1 != 1
-#error "FM1_MODAL_CACHE_HIT_ALIAS_FALLBACK must be 0 or 1"
-#endif
-
-/* Use a render-local LCG word for synthesized kick/snare noise draws. */
 
 /* Every Plaits caller in this firmware drives the trigger as patched: the
  * synth-track C API sets Modulations::trigger_patched = true at both of its
@@ -149,21 +124,6 @@
 #if 1 && \
     !1
 #error "Hi-hat rate calibration requires the shared rate-time calibration policy"
-#endif
-
-/* Experimental: retime only the synthetic auxiliary KCK1/KCK2 voice. */
-/* Experimental two-step reciprocal only for analog kick SVF coefficients. */
-#if 1 != 0 && \
-    1 != 1
-#error "BR_PLAITS_KIT_KICK_FAST_COEFFICIENT_RECIP must be 0 or 1"
-#endif
-/* Replace the two common LPG size divisions with a shared constant inverse. */
-#ifndef FM1_PLAITS_FAST_LPG_INVERSE_SIZE
-#define FM1_PLAITS_FAST_LPG_INVERSE_SIZE 1
-#endif
-#if FM1_PLAITS_FAST_LPG_INVERSE_SIZE != 0 && \
-    FM1_PLAITS_FAST_LPG_INVERSE_SIZE != 1
-#error "FM1_PLAITS_FAST_LPG_INVERSE_SIZE must be 0 or 1"
 #endif
 
 /* Prepare OUT/AUX LPG SVF coefficients once and share the coefficients while
@@ -296,6 +256,17 @@
 #define PLAITS_COLD_INIT_ATTR __attribute__((minsize, noinline))
 #else
 #define PLAITS_COLD_INIT_ATTR
+#endif
+
+/* Control code that runs once per block, or on paths heard only now and then,
+ * is generated for size. The sample loops keep the normal optimization. */
+#ifndef FM1_PLAITS_COMPACT_CONTROL
+#define FM1_PLAITS_COMPACT_CONTROL 1
+#endif
+#if FM1_PLAITS_COMPACT_CONTROL && __has_attribute(minsize)
+#define PLAITS_COMPACT __attribute__((minsize))
+#else
+#define PLAITS_COMPACT
 #endif
 
 #endif  // DINGHY_PLAITS_CONFIG_H_

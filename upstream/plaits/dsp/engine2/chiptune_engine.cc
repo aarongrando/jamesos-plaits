@@ -36,10 +36,9 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void ChiptuneEngine::Init(BufferAllocator* allocator) {
+  steady = true;
   bass_.Init();
-  for (int i = 0; i < kChordNumNotes; ++i) {
-    voice_[i].Init();
-  }
+  voice_.Init();
   
   chords_.Init(allocator);
   
@@ -62,80 +61,47 @@ void ChiptuneEngine::Render(
     float* __restrict aux,
     size_t size,
     bool* already_enveloped) {
-  const bool trigger_unpatched = false;  // Unreachable here; see plaits_config.h.
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+  // The trigger is always patched in this port. The arpeggiator plays
+  // one square oscillator and its bass voice, keeping both phases between
+  // visits to the model.
   const float f0 = NoteToFrequency(parameters.note);
   const float shape = parameters.morph * 0.995f;
-  const bool clocked = !trigger_unpatched;
-  float root_transposition = 1.0f;
-  uint8_t skip = 0;
-  
-  *already_enveloped = clocked;
-  
-  if (clocked) {
-    if (parameters.trigger & TRIGGER_RISING_EDGE) {
-      chords_.set_chord(parameters.harmonics);
-      chords_.Sort();
-
-      int pattern = arpeggiator_pattern_selector_.Process(parameters.timbre);
-      arpeggiator_.set_mode(ArpeggiatorMode(pattern / 3));
-      arpeggiator_.set_range(1 << (pattern % 3));
-      arpeggiator_.Clock(chords_.num_notes());
-      envelope_state_ = 1.0f;
-    }
-    const float octave = float(1 << arpeggiator_.octave());
-    const float note_f0 = f0 * chords_.sorted_ratio(
-        arpeggiator_.note()) * octave;
-    root_transposition = octave;
-    // Clocked: OUT is this one voice and AUX the bass note below. A side the
-    // caller does not read is not rendered; the shared envelope still runs.
-    skip = parameters.skip;
-    if (!(skip & ENGINE_SKIP_OUT)) voice_[0].Render(note_f0, shape, out, size);
-  } else {
-    float ratios[kChordNumVoices];
-    float amplitudes[kChordNumVoices];
-
+  *already_enveloped = true;
+  if (parameters.trigger & TRIGGER_RISING_EDGE) {
     chords_.set_chord(parameters.harmonics);
-    chords_.ComputeChordInversion(parameters.timbre, ratios, amplitudes);
-    for (int j = 1; j < kChordNumVoices; j += 2) {
-      amplitudes[j] = -amplitudes[j];
-    }
-  
-    fill(&out[0], &out[size], 0.0f);
-    for (int voice = 0; voice < kChordNumVoices; ++voice) {
-      const float voice_f0 = f0 * ratios[voice];
-      voice_[voice].Render(voice_f0, shape, aux, size);
-      for (size_t j = 0; j < size; ++j) {
-        out[j] += aux[j] * amplitudes[voice];
-      }
-    }
+    chords_.Sort();
+
+    int pattern = arpeggiator_pattern_selector_.Process(parameters.timbre);
+    arpeggiator_.set_mode(ArpeggiatorMode(pattern / 3));
+    arpeggiator_.set_range(1 << (pattern % 3));
+    arpeggiator_.Clock(chords_.num_notes());
+    envelope_state_ = 1.0f;
   }
-  
-  // Render bass note.
-  if (!(skip & ENGINE_SKIP_AUX)) {
-    bass_.Render(f0 * 0.5f * root_transposition, aux, size);
-  }
-  
+  const float octave = float(1 << arpeggiator_.octave());
+  const float note_f0 = f0 * chords_.sorted_ratio(arpeggiator_.note()) * octave;
+  // The arpeggiator only clocks on a rising edge. A settled run shares
+  // its pitches, but both interpolators still restart every 12 frames.
+  const float bass = f0 * 0.5f * octave;
+  voice_.Render(note_f0, shape, out, size, parameters.in_blocks);
+  bass_.Render(bass, aux, size, parameters.in_blocks);
+
   // Apply envelope if necessary.
   if (envelope_shape_ != NO_ENVELOPE) {
+    // With the gate patched and no TIMBRE modulation, decay is exactly
+    // one. Once struck, both envelope multipliers then stay at unity.
+    if (envelope_shape_ == 0.0f && envelope_state_ == 1.0f &&
+        aux_envelope_amount_ == 0.0f) {
+      return;
+    }
     const float shape = __builtin_fabsf(envelope_shape_);
     const float decay = 1.0f - \
         2.0f / kSampleRate * SemitonesToRatio(60.0f * shape) * shape;
     float aux_envelope_amount = envelope_shape_ * 20.0f;
     CONSTRAIN(aux_envelope_amount, 0.0f, 1.0f);
     
-    if (skip & ENGINE_SKIP_AUX) {
-      for (size_t i = 0; i < size; ++i) {
-        ONE_POLE(aux_envelope_amount_, aux_envelope_amount, 0.01f);
-        envelope_state_ *= decay;
-        out[i] *= envelope_state_;
-      }
-    } else if (skip & ENGINE_SKIP_OUT) {
-      for (size_t i = 0; i < size; ++i) {
-        ONE_POLE(aux_envelope_amount_, aux_envelope_amount, 0.01f);
-        envelope_state_ *= decay;
-        aux[i] *= 1.0f + aux_envelope_amount_ * (envelope_state_ - 1.0f);
-      }
-    } else
     for (size_t i = 0; i < size; ++i) {
       ONE_POLE(aux_envelope_amount_, aux_envelope_amount, 0.01f);
       envelope_state_ *= decay;

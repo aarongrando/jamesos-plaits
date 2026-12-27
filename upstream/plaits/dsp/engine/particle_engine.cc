@@ -40,13 +40,41 @@ PLAITS_COLD_INIT_ATTR void ParticleEngine::Init(BufferAllocator* allocator) {
     particle_[i].Init();
   }
   diffuser_.Init(allocator->Allocate<uint16_t>(8192));
-  post_filter_.Init();
   post_state_1_ = post_state_2_ = 0.0f;
   steady = true;
 }
 
 PLAITS_COLD_INIT_ATTR void ParticleEngine::Reset() {
   diffuser_.Reset();
+}
+
+// Low-pass Svf on local coefficients and states: the members would be reloaded
+// every sample because the output buffer may alias them. Kept apart from
+// Render() so that the loop has the registers to itself.
+__attribute__((noinline)) void ParticleEngine::RenderPostFilter(
+    const Svf& filter, float* out, size_t size) {
+  const float g = filter.g();
+  const float r = filter.r();
+  const float h = filter.h();
+  float state_1 = post_state_1_;
+  float state_2 = post_state_2_;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  for (; size >= kBlockSize; size -= kBlockSize) {
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < kBlockSize; ++i) {
+      out[i] = Svf::ProcessSample<FILTER_MODE_LOW_PASS>(
+          out[i], r, g, h, state_1, state_2);
+    }
+    out += kBlockSize;
+  }
+#pragma clang loop unroll(disable)
+#endif
+  for (; size; --size, ++out) {
+    *out = Svf::ProcessSample<FILTER_MODE_LOW_PASS>(
+        *out, r, g, h, state_1, state_2);
+  }
+  post_state_1_ = state_1;
+  post_state_2_ = state_2;
 }
 
 void ParticleEngine::Render(
@@ -59,9 +87,10 @@ void ParticleEngine::Render(
   const float density_sqrt = NoteToFrequency(
       60.0f + parameters.timbre * parameters.timbre * 72.0f);
   float density = density_sqrt * density_sqrt * (1.0f / kNumParticles);
-  /* Convert the normalized-frequency-squared event probability back to the
-   * 44.1 kHz event rate per second. */
+#if !PLAITS_ORIGINAL_CLOCK
+  // Experimental rates preserve the event rate of the JamesOS profile.
   density *= kSampleRate * (1.0f / 44100.0f);
+#endif
 
   const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
   // The particles take turns drawing from the random sequence, and pick a new
@@ -71,38 +100,17 @@ void ParticleEngine::Render(
   const ParticleRandomGate random_gate = PrepareParticleRandomGate(density, sync);
 #endif
   
-#ifdef FM1_PARTICLE_HAS_RENDER_AUX_ONLY
-  // OUT is the filtered and diffused impulses; AUX is the raw impulses. When
-  // the caller reads only AUX, the filters and the diffuser are not run, and
-  // they start from rest when OUT is read again.
-  if (parameters.resume & ENGINE_SKIP_OUT) {
-    for (int i = 0; i < kNumParticles; ++i) particle_[i].Init();
-    post_state_1_ = post_state_2_ = 0.0f;
-    diffuser_.Reset();
-  }
-  if (parameters.skip & ENGINE_SKIP_OUT) {
-    fill(&aux[0], &aux[size], 0.0f);
-    const float gain = 1.0f / density;
-    uint32_t state = Random::state();
-    for (size_t start = 0; start < size; start += block) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      // Keep one copy of the AUX gate and its RNG state in the loop.
-#pragma clang loop unroll(disable)
-#endif
-      for (int i = 0; i < kNumParticles; ++i) {
-        particle_[i].RenderAuxOnly(
-            random_gate, gain, aux + start, block, &state);
-      }
-    }
-    Random::Seed(state);
-    return;
-  }
-#endif
   // Impulses accumulate into AUX, including when only OUT is requested.
+  size_t cleared = 0;
+  for (; size - cleared >= kBlockSize; cleared += kBlockSize) {
 #if defined(__clang__)
-#pragma clang loop unroll_count(12)
+#pragma clang loop unroll(full)
 #endif
-  for (size_t i = 0; i < size; ++i) out[i] = aux[i] = 0.0f;
+    for (size_t j = 0; j < kBlockSize; ++j) {
+      out[cleared + j] = aux[cleared + j] = 0.0f;
+    }
+  }
+  for (; cleared < size; ++cleared) out[cleared] = aux[cleared] = 0.0f;
   uint32_t local_random_state = Random::state();
   
   // Particle by particle and block by block. Blocks without an impulse only
@@ -125,9 +133,15 @@ void ParticleEngine::Render(
   while (true) {
 #ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
     if (can_be_quiet) {
+      const size_t blocks_left = left / kBlockSize;
+      const int limit = static_cast<int>(blocks_left) * kNumParticles - i;
       int quiet = Particle::SkipQuietBlocks(
-          static_cast<int>(left / kBlockSize) * kNumParticles - i,
-          random_gate.threshold, &local_random_state);
+          limit, random_gate.threshold, &local_random_state);
+      // A run with no events can ring straight to the end of the buffer.
+      if (i == 0 && quiet && quiet == limit) {
+        Particle::RenderTails(particle_, kNumParticles, o, blocks_left);
+        break;
+      }
       while (quiet) {
         // Only whole blocks can share a tail pass. A partial block
         // either finishes the current mix or ends at the next event.
@@ -183,37 +197,10 @@ void ParticleEngine::Render(
 
   // With a fixed resonance and a cubic tangent approximation, compute
   // the coefficients directly and avoid maintaining a cache key.
-  post_filter_.set_f_q_uncached<FREQUENCY_DIRTY>(FiniteMin(f0, 0.49f), 0.5f);
-  {
-    // Low-pass Svf on block-local coefficients and states: the members would
-    // be reloaded every sample because the output buffer may alias them.
-    const float g = post_filter_.g();
-    const float r = post_filter_.r();
-    const float h = post_filter_.h();
-    float state_1 = post_state_1_;
-    float state_2 = post_state_2_;
-    for (size_t start = 0; start < size; start += block) {
-      float* p = out + start;
-      size_t n = block;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(4)
-#endif
-      while (n--) {
-        const float in = *p;
-        const float hp = (in - r * state_1 - g * state_1 - state_2) * h;
-        const float bp = g * hp + state_1;
-        state_1 = g * hp + bp;
-        const float lp = g * bp + state_2;
-        state_2 = g * bp + lp;
-        *p++ = lp;
-      }
-      if (__builtin_fabsf(state_1) < 1.0e-20f) state_1 = 0.0f;
-      if (__builtin_fabsf(state_2) < 1.0e-20f) state_2 = 0.0f;
-    }
-    post_state_1_ = state_1;
-    post_state_2_ = state_2;
-  }
-  
+  Svf post_filter;
+  post_filter.set_f_q_uncached<FREQUENCY_DIRTY>(FiniteMin(f0, 0.49f), 0.5f);
+  RenderPostFilter(post_filter, out, size);
+
   const float raw_diffusion_sqrt = 2.0f * __builtin_fabsf(parameters.morph - 0.5f);
   const float raw_diffusion = raw_diffusion_sqrt * raw_diffusion_sqrt;
   const float diffusion = parameters.morph < 0.5f

@@ -48,10 +48,6 @@ class LowPassGate {
     filter_.Init();
   }
 
-  void ResetFilterState() {
-    filter_.Reset();
-  }
-
   bool PrepareFilter(float frequency) {
     return filter_.set_f_q_if_changed<stmlib::FREQUENCY_DIRTY>(frequency, 0.4f);
   }
@@ -67,18 +63,7 @@ class LowPassGate {
       float* in_out,
       size_t size,
       bool filter_prepared = false) {
-    stmlib::ParameterInterpolator gain_modulation;
-#if FM1_PLAITS_FAST_LPG_INVERSE_SIZE
-    if (size == 12u) {
-      gain_modulation.InitWithStep(&previous_gain_, gain, 1.0f / 12.0f);
-    } else if (size == 24u) {
-      gain_modulation.InitWithStep(&previous_gain_, gain, 1.0f / 24.0f);
-    } else {
-      gain_modulation.Init(&previous_gain_, gain, size);
-    }
-#else
-    gain_modulation.Init(&previous_gain_, gain, size);
-#endif
+    stmlib::ParameterInterpolator gain_modulation(&previous_gain_, gain, size);
     if (!filter_prepared) filter_.set_f_q<stmlib::FREQUENCY_DIRTY>(frequency, 0.4f);
     while (size--) {
       const float s = *in_out * gain_modulation.Next();
@@ -96,12 +81,11 @@ class LowPassGate {
       size_t size,
       size_t stride,
       bool filter_prepared = false) {
-#if FM1_PLAITS_FAST_LPG_INVERSE_SIZE && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     float current = previous_gain_;
-    float add = gain - current;
-    if (size == 12u) add *= 1.0f / 12.0f;
-    else if (size == 24u) add *= 1.0f / 24.0f;
-    else add /= static_cast<float>(size);
+    // The final rounded gain carries into the next block. Dividing here
+    // matches ParameterInterpolator, including at 12 and 24 frames.
+    const float add = (gain - current) / static_cast<float>(size);
     if (!filter_prepared) filter_.set_f_q<stmlib::FREQUENCY_DIRTY>(frequency, 0.4f);
     stmlib::Svf::Gate gate(filter_);
     // Keep each gain increment separately rounded after unrolling.
@@ -131,18 +115,7 @@ class LowPassGate {
     gate.Save(filter_);
     previous_gain_ = current;
 #else
-    stmlib::ParameterInterpolator gain_modulation;
-#if FM1_PLAITS_FAST_LPG_INVERSE_SIZE
-    if (size == 12u) {
-      gain_modulation.InitWithStep(&previous_gain_, gain, 1.0f / 12.0f);
-    } else if (size == 24u) {
-      gain_modulation.InitWithStep(&previous_gain_, gain, 1.0f / 24.0f);
-    } else {
-      gain_modulation.Init(&previous_gain_, gain, size);
-    }
-#else
-    gain_modulation.Init(&previous_gain_, gain, size);
-#endif
+    stmlib::ParameterInterpolator gain_modulation(&previous_gain_, gain, size);
     if (!filter_prepared) filter_.set_f_q<stmlib::FREQUENCY_DIRTY>(frequency, 0.4f);
     while (size--) {
       const float s = *in++ * gain_modulation.Next();

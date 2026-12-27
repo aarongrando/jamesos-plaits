@@ -51,7 +51,7 @@ class FMEngine : public Engine {
   
  private:
   enum Feedback { FREQUENCY, PHASE, NONE };
-  template<Feedback route, bool with_sub = true>
+  template<Feedback route>
   void RenderRun(const FMControls& c, float* out, float* aux, size_t size);
 
   uint32_t carrier_phase_;

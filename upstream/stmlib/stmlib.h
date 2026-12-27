@@ -25,6 +25,12 @@
 #ifndef STMLIB_STMLIB_H_
 #define STMLIB_STMLIB_H_
 
+// A one-bit change to a pitch increment can accumulate into a different
+// waveform. Preserve the source order in the private Plaits build.
+#if defined(__clang__) && defined(stmlib)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+
 #include <inttypes.h>
 #include <stddef.h>
 

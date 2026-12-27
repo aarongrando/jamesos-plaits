@@ -30,7 +30,6 @@
 #define PLAITS_DSP_PHYSICAL_STRING_VOICE_H_
 
 #include "stmlib/dsp/filter.h"
-#include "stmlib/utils/buffer_allocator.h"
 
 #include "plaits/dsp/dsp.h"
 #include "plaits/dsp/physical_modelling/string.h"
@@ -42,8 +41,8 @@ class StringVoice {
   StringVoice() { }
   ~StringVoice() { }
   
-  void Init(stmlib::BufferAllocator* allocator);
-  void Reset();
+  void Init(float* line);
+  void Reset(float* line);
 
   // Every voice sees the same accent and knob settings for the block.
   struct Controls {
@@ -58,58 +57,64 @@ class StringVoice {
     float brightness, damping, non_linearity;
   };
 
-  void RenderTriggered(
-      bool trigger, float f0, const Controls& controls,
-      float* temp, float* out, float* aux, size_t size) {
-    RenderPrepared(trigger, f0, String::Parameters(
-        controls.non_linearity, controls.brightness, controls.damping),
-        temp, out, aux, size);
+  // The excitation filter, without the key that Svf keeps to reuse its
+  // coefficients. Only a trigger changes them.
+  struct FilterState {
+    stmlib::Svf::History history;
+    float g, r, h;
+  };
+
+  // What the original keeps across Reset(). A settled filter is detected
+  // again by the next render, which gives the same samples.
+  struct SavedState {
+    FilterState filter;
+    float delay;
+    uint32_t remaining_noise_samples;
+  };
+  void SaveState(SavedState* dest) const;
+  void RestoreState(const SavedState& src);
+
+  // Writes the excitation to temp and adds it to aux.
+  // The unpatched trigger (sustain) is unreachable here. See
+  // plaits_config.h.
+  // Returns true if it was held for the whole call, with temp unchanged.
+  bool Excite(bool trigger, float f0, float brightness, float* temp,
+              float* aux, size_t size);
+
+  // Every string shares the knob-dependent coefficients and the scratch
+  // buffer, which holds at least size samples. "line" is this string's own
+  // delay memory.
+  inline void Render(float f0, const String::Parameters& controls, bool held,
+                     float* line, float* temp, float* out, size_t size) {
+    string_.Process(line, f0, controls, held, constant_excitation_,
+                    temp, out, size);
   }
 
-  // Share the knob-dependent coefficients across the rotating strings.
-  void RenderPrepared(
-      bool trigger, float f0, const String::Parameters& controls,
-      float* temp, float* out, float* aux, size_t size);
-
-  void Render(
-      bool sustain,
-      bool trigger,
-      float accent,
-      float f0,
-      float structure,
-      float brightness,
-      float damping,
-      float* temp,
-      float* out,
-      float* aux,
-      size_t size) {
-    // Unpatched trigger (sustain) is unreachable here. See plaits_config.h.
-    (void)sustain;
-    RenderTriggered(trigger, f0, Controls(accent, structure, brightness, damping),
-                    temp, out, aux, size);
-  }
-  
  private:
   friend class StringEngine;
 
-  // RenderHeld is used after checking this filter and ruling out a trigger.
-  // Only the excitation is held. Run the string and its RNG as usual.
   inline bool excitation_held() const { return excitation_held_; }
-  inline size_t noise_samples_left() const { return remaining_noise_samples_; }
+  inline uint32_t noise_samples_left() const { return remaining_noise_samples_; }
   inline float excitation_sample() const { return constant_excitation_; }
 
-  inline void RenderHeld(float f0, const String::Parameters& controls,
-                         float* out, size_t size) {
-    string_.Process(f0, controls, held_input_, out, size);
+  inline void Refresh() { string_.Refresh(); }
+
+  inline void LoadFilter(stmlib::Svf* filter) const {
+    filter->set_g_r_h(filter_.g, filter_.r, filter_.h);
+    filter->set_history(filter_.history);
+  }
+  inline void StoreFilter(const stmlib::Svf& filter) {
+    filter_.history = filter.history();
+    filter_.g = filter.g();
+    filter_.r = filter.r();
+    filter_.h = filter.h();
   }
 
-  stmlib::Svf excitation_filter_;
+  FilterState filter_;
   String string_;
-  size_t remaining_noise_samples_;
+  uint32_t remaining_noise_samples_;
   float constant_excitation_;
   bool excitation_held_;
-  // Stored inside Voice's engine union. No extra arena allocation.
-  float held_input_[kStringRunSize];
   
   DISALLOW_COPY_AND_ASSIGN(StringVoice);
 };

@@ -98,12 +98,6 @@ class ChannelPostProcessor {
     limiter_.Init();
   }
 
-  /* After blocks in which this channel was not processed: drop the stale
-   * filter history, keep the prepared coefficients. */
-  void Resume() {
-    lpg_.ResetFilterState();
-  }
-
 #if FM1_PLAITS_DIRECT_OUTPUT
   void Limit(float pre_gain, float* in_out, size_t size) {
     const float peak = limiter_.peak();
@@ -209,10 +203,6 @@ class Voice {
   void ReloadUserData() {
     reload_user_data_ = true;
   }
-  /* Outputs whose frames the caller will not read (ENGINE_SKIP_*). Their
-   * Frame fields are left unwritten by Render. */
-  void set_output_skip(uint8_t skip) { output_skip_ = skip; }
-  uint8_t rendered_output_skip() const { return rendered_output_skip_; }
   void Render(
       const Patch& patch,
       const Modulations& modulations,
@@ -238,14 +228,14 @@ class Voice {
   uint32_t RenderDirect(const DirectRequest& request, int16_t* out, size_t n);
   uint32_t queued_frames() const { return raw_end_ - raw_position_; }
 #endif
-  /* Activate one integer-selected engine without advancing envelopes, trigger
-   * delay, output samples, or model DSP state. */
+  // Prewarm a new voice without advancing the trigger or envelopes.
   void PrepareEngine(int index);
   inline int active_engine() const { return previous_engine_index_; }
     
  private:
   Engine* ActivateEngine(int index);
-  void DestroyActiveEngine();
+  void ConstructEngine(int index);
+  void SaveActiveEngine();
   void ComputeDecayParameters(const Patch& settings);
   
   inline float ApplyModulations(
@@ -274,44 +264,40 @@ class Voice {
     return value;
   }
 
-  // The stock Voice keeps every engine alive (10.4 KiB) although only one
-  // model is selected at a time. Keep the exact upstream engine classes and
-  // swap them into a single union; this saves about 4.5 KiB per voice.
-  union EngineStorage {
-    EngineStorage() { }
-    ~EngineStorage() { }
+  // Each engine keeps the history that survives its Reset in Plaits.
+  // Small engines live here. Larger ones share the arena with their
+  // scratch buffers and leave only their persistent state in the voice.
+  struct EngineStorage {
+    VirtualAnalogVCFEngine virtual_analog_vcf;
+    PhaseDistortionEngine phase_distortion;
+    SixOpEngine::SavedState six_op;
+    WaveTerrainEngine wave_terrain;
+    StringMachineEngine string_machine;
+    ChiptuneEngine chiptune;
     VirtualAnalogEngine virtual_analog;
     WaveshapingEngine waveshaping;
     FMEngine fm;
     GrainEngine grain;
-    AdditiveEngine additive;
+    AdditiveEngine::SavedState additive;
     WavetableEngine wavetable;
     ChordEngine chord;
     SpeechEngine speech;
-    SwarmEngine swarm;
     NoiseEngine noise;
     ParticleEngine particle;
-    StringEngine string;
-    BassDrumEngine bass_drum;
-    SnareDrumEngine snare_drum;
-    HiHatEngine hi_hat;
-    VirtualAnalogVCFEngine virtual_analog_vcf;
-    PhaseDistortionEngine phase_distortion;
-    SixOpEngine six_op;
-    WaveTerrainEngine wave_terrain;
-    StringMachineEngine string_machine;
-    ChiptuneEngine chiptune;
+    StringEngine::SavedState string;
+    ModalEngine::SavedState modal;
+    BassDrumEngine::SavedState bass_drum;
+    SnareDrumEngine::SavedState snare_drum;
+    HiHatEngine::SavedState hi_hat;
   } engine_storage_;
+  uint32_t visited_engines_;
   Engine* active_engine_;
   stmlib::BufferAllocator* allocator_;
 
   stmlib::HysteresisQuantizer2 engine_quantizer_;
   
   bool reload_user_data_;
-  /* Outputs the caller does not read (ENGINE_SKIP_*): requested for the next
-   * Render, and used by the last one. They sit in existing padding. */
-  uint8_t output_skip_;
-  uint8_t rendered_output_skip_;
+  bool has_rendered_;
   int previous_engine_index_;
   float engine_cv_;
   
@@ -339,8 +325,11 @@ class Voice {
   ChannelPostProcessor aux_post_processor_;
   
 #if FM1_PLAITS_DIRECT_OUTPUT
-  // OUT and AUX share one array so a pointer into OUT can also index AUX.
-  float raw_buffer_[2 * kRawFrames];
+  // OUT and AUX are adjacent in the arena. Particles needs its entire
+  // arena for the delay line, so it uses this short buffer instead.
+  float short_buffer_[2 * kMaxBlockSize];
+  float* raw_buffer_;
+  uint16_t raw_capacity_;
 
   /* What RenderDirect has prepared for the chunks of this engine. */
   enum DirectState {
@@ -349,9 +338,9 @@ class Voice {
     DIRECT_ENVELOPED = 2  // the engine shapes its own level: no gate
   };
   void PrepareDirect(const PostProcessingSettings& settings, bool enveloped,
-                     size_t size, uint8_t skip);
-  void WriteDirect(int16_t* out, size_t position, size_t size, size_t end,
-                   uint8_t unread, int32_t aux_mix);
+                     size_t size);
+  void WriteDirect(int16_t* out, size_t position, size_t size,
+                   int32_t aux_mix);
   void LimitDirect(uint8_t outputs, size_t size);
   OutputGate output_gate_;
   float direct_gain_[2];      // raw OUT / AUX to 16-bit steps, before the gate
@@ -359,7 +348,6 @@ class Voice {
   uint8_t level_velocity_;
   uint8_t direct_state_;
   uint8_t limited_outputs_;   // ENGINE_SKIP_* bits of outputs with a limiter
-  uint8_t silenced_outputs_;  // back in the mix, not yet rendered
   uint8_t trigger_history_;   // bit k: the trigger k chunks ago
   uint16_t raw_position_;      // the queued frames of the raw buffers
   uint16_t raw_end_;
@@ -367,9 +355,6 @@ class Voice {
   bool chunk_enveloped_;
   bool chunk_moving_;         // a gate gain moves during the chunk
   bool chunk_twin_;           // the engine wrote the same signal to both
-#else
-  float out_buffer_[kMaxBlockSize];
-  float aux_buffer_[kMaxBlockSize];
 #endif
   
   DISALLOW_COPY_AND_ASSIGN(Voice);

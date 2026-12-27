@@ -59,7 +59,10 @@ static __attribute__((always_inline)) inline float VcfReciprocal(float x) {
  * the same values as the two range tests. */
 static __attribute__((always_inline)) inline float VcfSoftClip(float x) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  x = FiniteClamp(x, -3.0f, 3.0f);
+  // Signed minimum bounds positives. Unsigned minimum with the
+  // negative limit bounds negatives without changing the sign of zero.
+  __asm__("%0 = smin(%1, %2)" : "=r"(x) : "r"(x), "r"(3.0f));
+  __asm__("%0 = umin(%1, %2)" : "=r"(x) : "r"(x), "r"(-3.0f));
 #else
   x = __builtin_fminf(__builtin_fmaxf(x, -3.0f), 3.0f);
 #endif
@@ -93,28 +96,27 @@ static __attribute__((always_inline)) inline void SetCoefficients(
   const float r0 = VcfReciprocal(0.5f + q);
   const float r1 = VcfReciprocal(0.5f + 0.025f * q);
   c->g = g;
-  c->rg0 = r0 + g;
+  c->r0 = r0;
   c->h0 = VcfReciprocal(1.0f + r0 * g + g * g);
-  c->rg1 = r1 + g;
-  c->gh1 = g * VcfReciprocal(1.0f + r1 * g + g * g);
+  c->r1 = r1;
+  c->h1 = VcfReciprocal(1.0f + r1 * g + g * g);
 }
 
 // The input arrives in out, scaled by the input gain. Only the integrator
 // states persist.
-template<bool with_aux>
 __attribute__((always_inline)) inline void VirtualAnalogVCFEngine::Filter(
     const Coefficients& c, float* out, float* aux, size_t size) {
-  const float g = c.g, rg0 = c.rg0, h0 = c.h0, rg1 = c.rg1, gh1 = c.gh1;
+  const float g = c.g, r0 = c.r0, h0 = c.h0, r1 = c.r1, h1 = c.h1;
   const float gain = c.gain, stage2_gain = c.stage2_gain;
   float s0_1 = stage_[0].state_1, s0_2 = stage_[0].state_2;
   float s1_1 = stage_[1].state_1, s1_2 = stage_[1].state_2;
   float* const end = out + size;
   do {
 #if defined(__clang__)
-    // Freeze the grouping of both feedback sums.
+    // Each subtraction and the high-pass term round before feedback.
 #pragma clang fp reassociate(off)
 #endif
-    const float hp = (VcfSoftClip(*out) + (-rg0 * s0_1 - s0_2)) * h0;
+    const float hp = (VcfSoftClip(*out) - r0 * s0_1 - g * s0_1 - s0_2) * h0;
     const float step_0 = g * hp;
     const float bp = step_0 + s0_1;
     s0_1 = step_0 + bp;
@@ -123,7 +125,8 @@ __attribute__((always_inline)) inline void VirtualAnalogVCFEngine::Filter(
     s0_2 = step_1 + lp;
 
     lp = VcfSoftClip(lp * gain);
-    const float step_2 = (lp + (-rg1 * s1_1 - s1_2)) * gh1;
+    const float hp1 = (lp - r1 * s1_1 - g * s1_1 - s1_2) * h1;
+    const float step_2 = g * hp1;
     const float bp1 = step_2 + s1_1;
     s1_1 = step_2 + bp1;
     const float step_3 = g * bp1;
@@ -132,11 +135,107 @@ __attribute__((always_inline)) inline void VirtualAnalogVCFEngine::Filter(
     lp += stage2_gain * (VcfSoftClip(lp1) - lp);
 
     *out++ = lp;
-    if (with_aux) *aux++ = VcfSoftClip(hp * gain);
+    *aux++ = VcfSoftClip(hp * gain);
   } while (out != end);
   stage_[0].state_1 = s0_1; stage_[0].state_2 = s0_2;
   stage_[1].state_1 = s1_1; stage_[1].state_2 = s1_2;
 }
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+// Same operations as Filter. Keep all four integrators live. The
+// input clip, AUX clip and both low-pass clips use the same rational
+// function. Read coefficients and store AUX beside that arithmetic.
+//
+// Load a new sample only at the start of each iteration. Apply both
+// input limits after mixing the main oscillator and sub. Preload the
+// next filter coefficients beside the arithmetic on the last output.
+#define PLAITS_VCF_CLIP(v, load, next) \
+      "%[z] = " v " * " v " (f) #\n%[t] = [%[k]+28]\n" \
+      "%[z] = %[z] + %[base] (f)" load "\n" \
+      "%[t] = " v " * %[t] (f)\n" \
+      "%[z] = " v " * %[z] (f)\n" \
+      "%[t] = %[t] * " v " (f)\n" \
+      "%[t] = %[t] + %[base] (f)\n" \
+      v " = %[z] / %[t] (f)" next "\n"
+#define PLAITS_VCF_LIMIT(v, store) \
+      v " = smin(" v ", %[plus])" store "\n" \
+      v " = umin(" v ", %[minus])\n"
+#define PLAITS_VCF_FRAME(I, W, G, R, END) \
+      W " = %[t] * %[a] (f) #\n" I " = [%[out]+0]\n" \
+      PLAITS_VCF_LIMIT(I, "") \
+      PLAITS_VCF_CLIP(I, "", " #\n%[t] = [%[k]+0]") \
+      I " = " I " - %[y] (f) #\n%[y] = [%[k]+8]\n" \
+      I " = " I " - " W " (f)\n" \
+      I " = " I " - %[b] (f)\n" \
+      I " = " I " * %[y] (f) #\n%[y] = [%[k]+20]\n" \
+      "%[z] = %[t] * " I " (f)\n" \
+      I " = " I " * %[y] (f)\n" \
+      "%[a] = %[a] + %[z] (f)\n" \
+      "%[t] = %[t] * %[a] (f)\n" \
+      "%[a] = %[z] + %[a] (f)\n" \
+      "%[b] = %[b] + %[t] (f)\n" \
+      "%[y] = %[b] * %[y] (f)\n" \
+      "%[b] = %[t] + %[b] (f)\n" \
+      /* High-pass AUX, then the first stage low-pass. */ \
+      PLAITS_VCF_LIMIT(I, "") \
+      PLAITS_VCF_CLIP(I, "", "") \
+      PLAITS_VCF_LIMIT("%[y]", " #\n[%[aux]++=4] = " I) \
+      PLAITS_VCF_CLIP("%[y]", " #\n" I " = [%[k]+12]", \
+                      " #\n%[t] = [%[k]+0]") \
+      I " = " I " * %[c] (f)\n" \
+      I " = %[y] - " I " (f)\n" \
+      "%[z] = %[t] * %[c] (f)\n" \
+      I " = " I " - %[z] (f) #\n%[z] = [%[k]+16]\n" \
+      I " = " I " - %[d] (f)\n" \
+      I " = " I " * %[z] (f)\n" \
+      "%[z] = %[t] * " I " (f)\n" \
+      "%[c] = %[z] + %[c] (f)\n" \
+      "%[t] = %[t] * %[c] (f)\n" \
+      "%[c] = %[z] + %[c] (f)\n" \
+      I " = %[t] + %[d] (f)\n" \
+      "%[d] = %[t] + " I " (f)\n" \
+      PLAITS_VCF_LIMIT(I, "") \
+      PLAITS_VCF_CLIP(I, "", " #\n%[z] = [%[k]+24]") \
+      I " = " I " - %[y] (f) #\n%[t] = [%[k]+" G "]\n" \
+      I " = %[z] * " I " (f) #\n%[z] = [%[k]+" R "]\n" \
+      I " = %[y] + " I " (f)\n" \
+      "%[y] = %[z] * %[a] (f) #\n[%[out]++=4] = " I "\n" \
+      END
+
+// Filter with its own coefficients for every frame.
+__attribute__((noinline)) void VirtualAnalogVCFEngine::FilterMoving(
+    Coefficients* c, float* out, float* aux, size_t size) {
+  static_assert(__builtin_offsetof(Coefficients, g) == 0 &&
+                __builtin_offsetof(Coefficients, r0) == 4 &&
+                __builtin_offsetof(Coefficients, h0) == 8 &&
+                __builtin_offsetof(Coefficients, r1) == 12 &&
+                __builtin_offsetof(Coefficients, h1) == 16 &&
+                __builtin_offsetof(Coefficients, gain) == 20 &&
+                __builtin_offsetof(Coefficients, stage2_gain) == 24 &&
+                __builtin_offsetof(Coefficients, nine) == 28,
+                "R3 VCF coefficients");
+  float a = stage_[0].state_1, b = stage_[0].state_2;
+  float u = stage_[1].state_1, v = stage_[1].state_2;
+  float x, y, z, t, w;
+  float* const end = out + size;
+  __asm__ volatile(
+      "%[t] = [%[k]+0]\n"
+      "%[z] = [%[k]+4]\n"
+      "%[y] = %[z] * %[a] (f)\n"
+      ".Lvcf_moving%=:\n"
+      PLAITS_VCF_FRAME("%[x]", "%[w]", "32", "36",
+          "%[k] = %[k] + 32\n")
+      "if (%[out] != %[end]) goto .Lvcf_moving%=\n"
+      : [out] "+&w"(out), [aux] "+&w"(aux), [k] "+&w"(c), [a] "+&r"(a),
+        [b] "+&r"(b), [c] "+&r"(u), [d] "+&r"(v), [x] "=&w"(x),
+        [y] "=&w"(y), [z] "=&w"(z), [t] "=&w"(t), [w] "=&w"(w)
+      : [end] "r"(end), [plus] "r"(3.0f), [minus] "r"(-3.0f),
+        [base] "r"(27.0f)
+      : "cc", "memory");
+  stage_[0].state_1 = a; stage_[0].state_2 = b;
+  stage_[1].state_1 = u; stage_[1].state_2 = v;
+}
+#endif
 
 // Render one oscillator, straight from a held block when it can.
 static __attribute__((noinline)) void RenderOscillator(
@@ -220,23 +319,55 @@ __attribute__((noinline)) bool VirtualAnalogVCFEngine::Prepare(
     c->gain = gain;
     c->stage2_gain = stage2_gain_modulation.Next();
     SetCoefficients(cutoff_modulation.Next(), q_modulation.Next(), c);
-    RenderOscillator(&self->oscillator_, f0, pw, shape, RUN_WRITE, gain, temp,
+    RenderOscillator(&self->oscillator_, f0, pw, shape, RUN_WRITE, sub_mode == RUN_SKIP ? gain : 1.0f, temp,
                      out, size);
     RenderOscillator(&self->sub_oscillator_, f0 * 0.501f, 0.5f, 1.0f, sub_mode,
-                     sub_gain_modulation.Next() * gain, temp, out, size);
+                     sub_gain_modulation.Next(), temp, out, size);
+    if (sub_mode != RUN_SKIP) {
+#pragma clang loop unroll_count(4)
+      for (size_t i = 0; i < size; ++i) out[i] *= gain;
+    }
     return true;
   }
   RenderOscillator(&self->oscillator_, f0, pw, shape, RUN_WRITE, 1.0f, temp,
                    out, size);
-  RenderOscillator(&self->sub_oscillator_, f0 * 0.501f, 0.5f, 1.0f, RUN_WRITE,
+  // A silent sub adds zeros, and the oscillator never writes a negative zero.
+  RenderOscillator(&self->sub_oscillator_, f0 * 0.501f, 0.5f, 1.0f,
+                   sub_mode == RUN_SKIP ? RUN_SKIP : RUN_WRITE,
                    1.0f, temp, aux, size);
-  for (size_t i = 0; i < size; ++i) {
-    SetCoefficients(cutoff_modulation.Next(), q_modulation.Next(), c);
-    c->gain = gain_modulation.Next();
-    c->stage2_gain = stage2_gain_modulation.Next();
-    out[i] = (out[i] + aux[i] * sub_gain_modulation.Next()) * c->gain;
-    self->Filter<true>(*c, out + i, aux + i, 1);
+  if (sub_mode != RUN_SKIP) {
+    for (size_t i = 0; i < size; ++i) {
+      out[i] += aux[i] * sub_gain_modulation.Next();
+    }
   }
+  // Half a block at a time, to keep the stack below other models' peak.
+  const size_t kMovingFrames = 6;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The final iteration preloads g and r0 from the extra entry.
+  Coefficients moving[kMovingFrames + 1];
+#else
+  Coefficients moving[kMovingFrames];
+#endif
+  do {
+    const size_t n = size < kMovingFrames ? size : kMovingFrames;
+    for (size_t i = 0; i < n; ++i) {
+      Coefficients* const m = &moving[i];
+      SetCoefficients(cutoff_modulation.Next(), q_modulation.Next(), m);
+      m->gain = gain_modulation.Next();
+      m->stage2_gain = stage2_gain_modulation.Next();
+      m->nine = 9.0f;
+      out[i] *= m->gain;
+    }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    moving[n].g = moving[n].r0 = 0.0f;
+    self->FilterMoving(moving, out, aux, n);
+#else
+    for (size_t i = 0; i < n; ++i) self->Filter(moving[i], out + i, aux + i, 1);
+#endif
+    out += n;
+    aux += n;
+    size -= n;
+  } while (size);
   return false;
 }
 
@@ -249,19 +380,42 @@ void VirtualAnalogVCFEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
-  // Only the two loops of a held block run from RAM. The rest is in XIP,
-  // out of direct call range.
+  // The held filter runs from RAM. Prepare runs from flash, beyond
+  // direct call range. Both outputs feed the continuously running gate.
   auto prepare = &VirtualAnalogVCFEngine::Prepare;
 #if defined(__clang__)
   __asm__ volatile("" : "+r"(prepare));
 #endif
   Coefficients c;
   if (!prepare(this, parameters, out, aux, size, &c)) return;
-  if (parameters.skip & ENGINE_SKIP_AUX) {
-    Filter<false>(c, out, aux, size);
-  } else {
-    Filter<true>(c, out, aux, size);
-  }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  float a = stage_[0].state_1, b = stage_[0].state_2;
+  float u = stage_[1].state_1, v = stage_[1].state_2;
+  float x, y, z, t, w;
+  c.nine = 9.0f;
+  float* const end = out + size;
+  __asm__ volatile(
+      "%[t] = [%[k]+0]\n"
+      "%[z] = [%[k]+4]\n"
+      "%[x] = %[end] - %[out]\n"
+      "%[y] = %[z] * %[a] (f)\n"
+      "if ((%[x] & 4) != 0) goto .Lvcf_second%=\n"
+      ".Lvcf%=:\n"
+      PLAITS_VCF_FRAME("%[x]", "%[w]", "0", "4", "")
+      ".Lvcf_second%=:\n"
+      PLAITS_VCF_FRAME("%[x]", "%[w]", "0", "4", "")
+      "if (%[out] != %[end]) goto .Lvcf%=\n"
+      : [out] "+&w"(out), [aux] "+&w"(aux), [a] "+&r"(a), [b] "+&r"(b),
+        [c] "+&r"(u), [d] "+&r"(v), [x] "=&w"(x), [y] "=&w"(y),
+        [z] "=&w"(z), [t] "=&w"(t), [w] "=&w"(w)
+      : [k] "w"(&c), [end] "r"(end), [plus] "r"(3.0f), [minus] "r"(-3.0f),
+        [base] "r"(27.0f)
+      : "cc", "memory");
+  stage_[0].state_1 = a; stage_[0].state_2 = b;
+  stage_[1].state_1 = u; stage_[1].state_2 = v;
+#else
+  Filter(c, out, aux, size);
+#endif
 }
 
 }  // namespace plaits

@@ -41,6 +41,691 @@ namespace plaits {
 using namespace std;
 using namespace stmlib;
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+static_assert(FM1_PLAITS_SINE_PAIRS, "the loops read the paired sine table");
+
+// Scheduled loops for R3, generated: each memory access shares an issue slot
+// with arithmetic. One frame reads two phases. ma and xa already hold the
+// phases of the next read, so that the last store pairs as well.
+struct PhaseSlopeConstants {
+  const float* end;
+  const float* sine;
+  float mf;
+  float step;
+  float half;
+  float one;
+  float skew;
+  float amount;
+  float quarter;
+  float slope;
+  uint32_t unit;
+};
+
+static __attribute__((always_inline)) inline void R3_pd10(
+    const void* constants,
+    float& ma,
+    float& mb,
+    float& xa,
+    float& xb,
+    float& sample,
+    float*& out) {
+  register const void* r0 __asm__("r0") = constants;
+  register float r9 __asm__("r9") = ma;
+  register float r13 __asm__("r13") = mb;
+  register float r12 __asm__("r12") = xa;
+  register float r10 __asm__("r10") = xb;
+  register float r8 __asm__("r8") = sample;
+  register float* r1 __asm__("r1") = out;
+  __asm__ volatile(
+      ".Lpd10_loop%=:\n"
+      "r10 = r9 * r9 (f) #\n"
+      "r2 = [r0+20]\n"
+      "r10 = r10 * r10 (f) #\n"
+      "r4 = [r0+20]\n"
+      "r13 = r2 - r9 (f)\n"
+      "r11 = r10 - r9 (f) #\n"
+      "r2 = [r0+16]\n"
+      "r10 = r13 * r9 (f)\n"
+      "r13 = r2 - r10 (f) #\n"
+      "r3 = [r0+36]\n"
+      "r14 = r10 * r13 (f) #\n"
+      "r2 = [r0+8]\n"
+      "r10 = r12 * r3 (f) #\n"
+      "r5 = [r0+16]\n"
+      "r13 = r9 + r2 (f) #\n"
+      "r2 = [r0+24]\n"
+      "r15 = r13 * r13 (f) #\n"
+      "r3 = [r0+28]\n"
+      "r6 = r11 * r2 (f) #\n"
+      "r2 = [r0+4]\n"
+      "r11 = r4 - r13 (f)\n"
+      "r15 = r15 * r15 (f) #\n"
+      "r4 = [r0+28]\n"
+      "r8 = r8 * r14 (f)\n"
+      "r9 = r9 + r6 (f)\n"
+      "r8 = r8 * r4 (f) #\n"
+      "r6 = [r0+40]\n"
+      "r8 = r9 + r8 (f)\n"
+      "r15 = r15 - r13 (f) #\n"
+      "r4 = [r0+40]\n"
+      "r9 = r11 * r13 (f) #\n"
+      "r7 = [r0+24]\n"
+      "r14 = r5 - r9 (f)\n"
+      "r11 = r15 * r7 (f)\n"
+      "r11 = r13 + r11 (f)\n"
+      "r9 = r9 * r14 (f) #\n"
+      "r5 = [r0+32]\n"
+      "r9 = r10 * r9 (f)\n"
+      "r9 = r9 * r3 (f)\n"
+      "r9 = r11 + r9 (f)\n"
+      "r8 = r8 + r5 (f) #\n"
+      "r5 = [r0+32]\n"
+      "r8 = r8 + r6 #\n"
+      "r3 = [r0+36]\n"
+      "r9 = r9 + r5 (f)\n"
+      "r8 = ftoi(r8) (trunc)\n"
+      "r9 = r9 + r4\n"
+      "r10 = ftoi(r9) (trunc)\n"
+      "r11_r10 <<= 14\n"
+      "r2 <= insert(r11, p:3, l:9) #\n"
+      "r4 = [r0+4]\n"
+      "r9_r8 <<= 14\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r5 = [r2+0]\n"
+      "r8 = utof(r8) #\n"
+      "r6 = [r2+4]\n"
+      "r9 = utof(r10) #\n"
+      "r2 = [r0+12]\n"
+      "r9 = r9 * r6 (f) #\n"
+      "r6 = [r4+4]\n"
+      "r9 = r5 + r9 (f) #\n"
+      "r5 = [r4+0]\n"
+      "r8 = r8 * r6 (f) #\n"
+      "r4 = [r0+8]\n"
+      "r8 = r5 + r8 (f) #\n"
+      "r6 = [r0+12]\n"
+      "r9 = r8 + r9 (f) #\n"
+      "r5 = [r0+0]\n"
+      "r10 = r12 + r6 (f) #\n"
+      "r6 = [r0+16]\n"
+      "r8 = r10 * r3 (f)\n"
+      "r3 = r9 * r6 (f)\n"
+      "r9 = r13 + r4 (f) #\n"
+      "[r1++=4] = r3\n"
+      "r12 = r10 + r2 (f)\n"
+      "if (r1 == r5) goto .Lpd10_done%=\n"
+      "r10 = r9 * r9 (f) #\n"
+      "r2 = [r0+20]\n"
+      "r10 = r10 * r10 (f) #\n"
+      "r4 = [r0+20]\n"
+      "r13 = r2 - r9 (f)\n"
+      "r11 = r10 - r9 (f) #\n"
+      "r2 = [r0+16]\n"
+      "r10 = r13 * r9 (f)\n"
+      "r13 = r2 - r10 (f) #\n"
+      "r3 = [r0+36]\n"
+      "r14 = r10 * r13 (f) #\n"
+      "r2 = [r0+8]\n"
+      "r10 = r12 * r3 (f) #\n"
+      "r5 = [r0+16]\n"
+      "r13 = r9 + r2 (f) #\n"
+      "r2 = [r0+24]\n"
+      "r15 = r13 * r13 (f) #\n"
+      "r3 = [r0+28]\n"
+      "r6 = r11 * r2 (f) #\n"
+      "r2 = [r0+4]\n"
+      "r11 = r4 - r13 (f)\n"
+      "r15 = r15 * r15 (f) #\n"
+      "r4 = [r0+28]\n"
+      "r8 = r8 * r14 (f)\n"
+      "r9 = r9 + r6 (f)\n"
+      "r8 = r8 * r4 (f) #\n"
+      "r6 = [r0+40]\n"
+      "r8 = r9 + r8 (f)\n"
+      "r15 = r15 - r13 (f) #\n"
+      "r4 = [r0+40]\n"
+      "r9 = r11 * r13 (f) #\n"
+      "r7 = [r0+24]\n"
+      "r14 = r5 - r9 (f)\n"
+      "r11 = r15 * r7 (f)\n"
+      "r11 = r13 + r11 (f)\n"
+      "r9 = r9 * r14 (f) #\n"
+      "r5 = [r0+32]\n"
+      "r9 = r10 * r9 (f)\n"
+      "r9 = r9 * r3 (f)\n"
+      "r9 = r11 + r9 (f)\n"
+      "r8 = r8 + r5 (f) #\n"
+      "r5 = [r0+32]\n"
+      "r8 = r8 + r6 #\n"
+      "r3 = [r0+36]\n"
+      "r9 = r9 + r5 (f)\n"
+      "r8 = ftoi(r8) (trunc)\n"
+      "r9 = r9 + r4\n"
+      "r10 = ftoi(r9) (trunc)\n"
+      "r11_r10 <<= 14\n"
+      "r2 <= insert(r11, p:3, l:9) #\n"
+      "r4 = [r0+4]\n"
+      "r9_r8 <<= 14\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r5 = [r2+0]\n"
+      "r8 = utof(r8) #\n"
+      "r6 = [r2+4]\n"
+      "r9 = utof(r10) #\n"
+      "r2 = [r0+12]\n"
+      "r9 = r9 * r6 (f) #\n"
+      "r6 = [r4+4]\n"
+      "r9 = r5 + r9 (f) #\n"
+      "r5 = [r4+0]\n"
+      "r8 = r8 * r6 (f) #\n"
+      "r4 = [r0+8]\n"
+      "r8 = r5 + r8 (f) #\n"
+      "r6 = [r0+12]\n"
+      "r9 = r8 + r9 (f) #\n"
+      "r5 = [r0+0]\n"
+      "r10 = r12 + r6 (f) #\n"
+      "r6 = [r0+16]\n"
+      "r8 = r10 * r3 (f)\n"
+      "r3 = r9 * r6 (f)\n"
+      "r9 = r13 + r4 (f) #\n"
+      "[r1++=4] = r3\n"
+      "r12 = r10 + r2 (f)\n"
+      "if (r1 != r5) goto .Lpd10_loop%=\n"
+      ".Lpd10_done%=:\n"
+      : "+r"(r9), "+r"(r13), "+r"(r12), "+r"(r10), "+r"(r8), "+r"(r1)
+      : "r"(r0)
+      : "r2", "r3", "r4", "r5", "r6", "r7", "r11", "r14", "r15", "cc", "memory");
+  ma = r9;
+  mb = r13;
+  xa = r12;
+  xb = r10;
+  sample = r8;
+  out = r1;
+}
+
+static __attribute__((always_inline)) inline void R3_pd11(
+    const void* constants,
+    float& ma,
+    float& mb,
+    float& xa,
+    float& xb,
+    float& sample,
+    float*& out) {
+  register const void* r0 __asm__("r0") = constants;
+  register float r11 __asm__("r11") = ma;
+  register float r12 __asm__("r12") = mb;
+  register float r10 __asm__("r10") = xa;
+  register float r8 __asm__("r8") = xb;
+  register float r9 __asm__("r9") = sample;
+  register float* r1 __asm__("r1") = out;
+  __asm__ volatile(
+      ".Lpd11_loop%=:\n"
+      "r8 = r11 * r11 (f) #\n"
+      "r2 = [r0+24]\n"
+      "r8 = r8 * r8 (f) #\n"
+      "r4 = [r0+8]\n"
+      "r8 = r8 - r11 (f) #\n"
+      "r3 = [r0+20]\n"
+      "r8 = r8 * r2 (f) #\n"
+      "r2 = [r0+20]\n"
+      "r8 = r11 + r8 (f) #\n"
+      "r5 = [r0+20]\n"
+      "r12 = r2 - r11 (f) #\n"
+      "r2 = [r0+16]\n"
+      "r13 = r12 * r11 (f) #\n"
+      "r6 = [r0+8]\n"
+      "r14 = r2 - r13 (f)\n"
+      "r12 = r11 + r6 (f) #\n"
+      "r6 = [r0+36]\n"
+      "r11 = r12 * r12 (f) #\n"
+      "r2 = [r0+4]\n"
+      "r7 = r11 * r11 (f)\n"
+      "r15 = r10 * r6 (f)\n"
+      "r11 = r12 + r4 (f) #\n"
+      "r6 = [r0+16]\n"
+      "r5 = r5 - r12 (f)\n"
+      "r7 = r7 - r12 (f)\n"
+      "r13 = r13 * r14 (f)\n"
+      "r9 = r9 * r13 (f) #\n"
+      "r4 = [r0+4]\n"
+      "r13 = r3 - r15 (f)\n"
+      "r14 = r5 * r12 (f) #\n"
+      "r3 = [r0+24]\n"
+      "r6 = r6 - r14 (f) #\n"
+      "r5 = [r0+32]\n"
+      "r15 = r7 * r3 (f)\n"
+      "r14 = r14 * r6 (f) #\n"
+      "r7 = [r0+28]\n"
+      "r13 = r13 * r14 (f) #\n"
+      "r6 = [r0+40]\n"
+      "r14 = r12 + r15 (f) #\n"
+      "r3 = [r0+36]\n"
+      "r13 = r13 * r7 (f) #\n"
+      "r7 = [r0+28]\n"
+      "r14 = r14 + r13 (f)\n"
+      "r9 = r9 * r7 (f)\n"
+      "r13 = r8 + r9 (f)\n"
+      "r8 = r14 + r5 (f)\n"
+      "r8 = r8 + r6\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r5 = [r0+32]\n"
+      "r9_r8 <<= 14\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r6 = [r0+40]\n"
+      "r9 = utof(r8)\n"
+      "r8 = r13 + r5 (f) #\n"
+      "r5 = [r0+20]\n"
+      "r8 = r8 + r6 #\n"
+      "r7 = [r4+4]\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r6 = [r0+12]\n"
+      "r14 = r9 * r7 (f) #\n"
+      "r4 = [r4+0]\n"
+      "r9_r8 <<= 14\n"
+      "r2 <= insert(r9, p:3, l:9) #\n"
+      "r7 = [r0+12]\n"
+      "r13 = utof(r8)\n"
+      "r9 = r4 + r14 (f)\n"
+      "r8 = r10 + r7 (f) #\n"
+      "r4 = [r2+4]\n"
+      "r10 = r8 + r6 (f) #\n"
+      "r2 = [r2+0]\n"
+      "r13 = r13 * r4 (f) #\n"
+      "r4 = [r0+16]\n"
+      "r13 = r2 + r13 (f) #\n"
+      "r2 = [r0+0]\n"
+      "r9 = r13 + r9 (f)\n"
+      "r4 = r9 * r4 (f)\n"
+      "r9 = r8 * r3 (f) #\n"
+      "[r1++=4] = r4\n"
+      "r9 = r5 - r9 (f)\n"
+      "if (r1 == r2) goto .Lpd11_done%=\n"
+      "r8 = r11 * r11 (f) #\n"
+      "r2 = [r0+24]\n"
+      "r8 = r8 * r8 (f) #\n"
+      "r4 = [r0+8]\n"
+      "r8 = r8 - r11 (f) #\n"
+      "r3 = [r0+20]\n"
+      "r8 = r8 * r2 (f) #\n"
+      "r2 = [r0+20]\n"
+      "r8 = r11 + r8 (f) #\n"
+      "r5 = [r0+20]\n"
+      "r12 = r2 - r11 (f) #\n"
+      "r2 = [r0+16]\n"
+      "r13 = r12 * r11 (f) #\n"
+      "r6 = [r0+8]\n"
+      "r14 = r2 - r13 (f)\n"
+      "r12 = r11 + r6 (f) #\n"
+      "r6 = [r0+36]\n"
+      "r11 = r12 * r12 (f) #\n"
+      "r2 = [r0+4]\n"
+      "r7 = r11 * r11 (f)\n"
+      "r15 = r10 * r6 (f)\n"
+      "r11 = r12 + r4 (f) #\n"
+      "r6 = [r0+16]\n"
+      "r5 = r5 - r12 (f)\n"
+      "r7 = r7 - r12 (f)\n"
+      "r13 = r13 * r14 (f)\n"
+      "r9 = r9 * r13 (f) #\n"
+      "r4 = [r0+4]\n"
+      "r13 = r3 - r15 (f)\n"
+      "r14 = r5 * r12 (f) #\n"
+      "r3 = [r0+24]\n"
+      "r6 = r6 - r14 (f) #\n"
+      "r5 = [r0+32]\n"
+      "r15 = r7 * r3 (f)\n"
+      "r14 = r14 * r6 (f) #\n"
+      "r7 = [r0+28]\n"
+      "r13 = r13 * r14 (f) #\n"
+      "r6 = [r0+40]\n"
+      "r14 = r12 + r15 (f) #\n"
+      "r3 = [r0+36]\n"
+      "r13 = r13 * r7 (f) #\n"
+      "r7 = [r0+28]\n"
+      "r14 = r14 + r13 (f)\n"
+      "r9 = r9 * r7 (f)\n"
+      "r13 = r8 + r9 (f)\n"
+      "r8 = r14 + r5 (f)\n"
+      "r8 = r8 + r6\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r5 = [r0+32]\n"
+      "r9_r8 <<= 14\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r6 = [r0+40]\n"
+      "r9 = utof(r8)\n"
+      "r8 = r13 + r5 (f) #\n"
+      "r5 = [r0+20]\n"
+      "r8 = r8 + r6 #\n"
+      "r7 = [r4+4]\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r6 = [r0+12]\n"
+      "r14 = r9 * r7 (f) #\n"
+      "r4 = [r4+0]\n"
+      "r9_r8 <<= 14\n"
+      "r2 <= insert(r9, p:3, l:9) #\n"
+      "r7 = [r0+12]\n"
+      "r13 = utof(r8)\n"
+      "r9 = r4 + r14 (f)\n"
+      "r8 = r10 + r7 (f) #\n"
+      "r4 = [r2+4]\n"
+      "r10 = r8 + r6 (f) #\n"
+      "r2 = [r2+0]\n"
+      "r13 = r13 * r4 (f) #\n"
+      "r4 = [r0+16]\n"
+      "r13 = r2 + r13 (f) #\n"
+      "r2 = [r0+0]\n"
+      "r9 = r13 + r9 (f)\n"
+      "r4 = r9 * r4 (f)\n"
+      "r9 = r8 * r3 (f) #\n"
+      "[r1++=4] = r4\n"
+      "r9 = r5 - r9 (f)\n"
+      "if (r1 != r2) goto .Lpd11_loop%=\n"
+      ".Lpd11_done%=:\n"
+      : "+r"(r11), "+r"(r12), "+r"(r10), "+r"(r8), "+r"(r9), "+r"(r1)
+      : "r"(r0)
+      : "r2", "r3", "r4", "r5", "r6", "r7", "r13", "r14", "r15", "cc", "memory");
+  ma = r11;
+  mb = r12;
+  xa = r10;
+  xb = r8;
+  sample = r9;
+  out = r1;
+}
+
+static __attribute__((always_inline)) inline void R3_pd00(
+    const void* constants,
+    float& ma,
+    float& mb,
+    float& xa,
+    float& xb,
+    float& sample,
+    float*& out) {
+  register const void* r0 __asm__("r0") = constants;
+  register float r9 __asm__("r9") = ma;
+  register float r10 __asm__("r10") = mb;
+  register float r11 __asm__("r11") = xa;
+  register float r12 __asm__("r12") = xb;
+  register float r8 __asm__("r8") = sample;
+  register float* r1 __asm__("r1") = out;
+  __asm__ volatile(
+      ".Lpd00_loop%=:\n"
+      "r2 = [r0+28]\n"
+      "r8 = r8 * r2 (f) #\n"
+      "r2 = [r0+32]\n"
+      "r8 = r9 + r8 (f) #\n"
+      "r3 = [r0+36]\n"
+      "r8 = r8 + r2 (f) #\n"
+      "r2 = [r0+8]\n"
+      "r12 = r11 * r3 (f) #\n"
+      "r4 = [r0+28]\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r3 = [r0+32]\n"
+      "r10 = r9 + r2 (f) #\n"
+      "r2 = [r0+0]\n"
+      "r12 = r12 * r4 (f)\n"
+      "r9_r8 <<= 14\n"
+      "r13 = utof(r8)\n"
+      "r8 = r10 + r12 (f) #\n"
+      "r4 = [r0+4]\n"
+      "r8 = r8 + r3 (f) #\n"
+      "r3 = [r0+12]\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r5 = [r0+36]\n"
+      "r12 = r11 + r3 (f)\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r6 = [r0+4]\n"
+      "r9_r8 <<= 14\n"
+      "r6 <= insert(r9, p:3, l:9) #\n"
+      "r3 = [r0+16]\n"
+      "r9 = utof(r8) #\n"
+      "r7 = [r4+4]\n"
+      "r8 = r12 * r5 (f) #\n"
+      "r5 = [r4+0]\n"
+      "r11 = r13 * r7 (f) #\n"
+      "r4 = [r6+4]\n"
+      "r11 = r5 + r11 (f) #\n"
+      "r5 = [r6+0]\n"
+      "r9 = r9 * r4 (f)\n"
+      "r9 = r5 + r9 (f)\n"
+      "r9 = r11 + r9 (f) #\n"
+      "r4 = [r0+12]\n"
+      "r5 = r9 * r3 (f) #\n"
+      "r3 = [r0+8]\n"
+      "r11 = r12 + r4 (f) #\n"
+      "[r1++=4] = r5\n"
+      "r9 = r10 + r3 (f)\n"
+      "if (r1 == r2) goto .Lpd00_done%=\n"
+      "r2 = [r0+28]\n"
+      "r8 = r8 * r2 (f) #\n"
+      "r2 = [r0+32]\n"
+      "r8 = r9 + r8 (f) #\n"
+      "r3 = [r0+36]\n"
+      "r8 = r8 + r2 (f) #\n"
+      "r2 = [r0+8]\n"
+      "r12 = r11 * r3 (f) #\n"
+      "r4 = [r0+28]\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r3 = [r0+32]\n"
+      "r10 = r9 + r2 (f) #\n"
+      "r2 = [r0+0]\n"
+      "r12 = r12 * r4 (f)\n"
+      "r9_r8 <<= 14\n"
+      "r13 = utof(r8)\n"
+      "r8 = r10 + r12 (f) #\n"
+      "r4 = [r0+4]\n"
+      "r8 = r8 + r3 (f) #\n"
+      "r3 = [r0+12]\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r5 = [r0+36]\n"
+      "r12 = r11 + r3 (f)\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r6 = [r0+4]\n"
+      "r9_r8 <<= 14\n"
+      "r6 <= insert(r9, p:3, l:9) #\n"
+      "r3 = [r0+16]\n"
+      "r9 = utof(r8) #\n"
+      "r7 = [r4+4]\n"
+      "r8 = r12 * r5 (f) #\n"
+      "r5 = [r4+0]\n"
+      "r11 = r13 * r7 (f) #\n"
+      "r4 = [r6+4]\n"
+      "r11 = r5 + r11 (f) #\n"
+      "r5 = [r6+0]\n"
+      "r9 = r9 * r4 (f)\n"
+      "r9 = r5 + r9 (f)\n"
+      "r9 = r11 + r9 (f) #\n"
+      "r4 = [r0+12]\n"
+      "r5 = r9 * r3 (f) #\n"
+      "r3 = [r0+8]\n"
+      "r11 = r12 + r4 (f) #\n"
+      "[r1++=4] = r5\n"
+      "r9 = r10 + r3 (f)\n"
+      "if (r1 != r2) goto .Lpd00_loop%=\n"
+      ".Lpd00_done%=:\n"
+      : "+r"(r9), "+r"(r10), "+r"(r11), "+r"(r12), "+r"(r8), "+r"(r1)
+      : "r"(r0)
+      : "r2", "r3", "r4", "r5", "r6", "r7", "r13", "r14", "r15", "cc", "memory");
+  ma = r9;
+  mb = r10;
+  xa = r11;
+  xb = r12;
+  sample = r8;
+  out = r1;
+}
+
+static __attribute__((always_inline)) inline void R3_pd01(
+    const void* constants,
+    float& ma,
+    float& mb,
+    float& xa,
+    float& xb,
+    float& sample,
+    float*& out) {
+  register const void* r0 __asm__("r0") = constants;
+  register float r9 __asm__("r9") = ma;
+  register float r10 __asm__("r10") = mb;
+  register float r8 __asm__("r8") = xa;
+  register float r11 __asm__("r11") = xb;
+  register float r12 __asm__("r12") = sample;
+  register float* r1 __asm__("r1") = out;
+  __asm__ volatile(
+      ".Lpd01_loop%=:\n"
+      "r2 = [r0+28]\n"
+      "r10 = r12 * r2 (f) #\n"
+      "r3 = [r0+32]\n"
+      "r10 = r9 + r10 (f) #\n"
+      "r2 = [r0+36]\n"
+      "r13 = r10 + r3 (f) #\n"
+      "r3 = [r0+8]\n"
+      "r12 = r8 * r2 (f) #\n"
+      "r2 = [r0+12]\n"
+      "r10 = r9 + r3 (f) #\n"
+      "r5 = [r0+28]\n"
+      "r11 = r8 + r2 (f) #\n"
+      "r4 = [r0+4]\n"
+      "r8 = ftoi(r13) (trunc) #\n"
+      "r2 = [r0+20]\n"
+      "r9_r8 <<= 14\n"
+      "r12 = r2 - r12 (f) #\n"
+      "r3 = [r0+4]\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r6 = [r0+32]\n"
+      "r13 = utof(r8) #\n"
+      "r2 = [r0+0]\n"
+      "r8 = r12 * r5 (f) #\n"
+      "r7 = [r0+36]\n"
+      "r8 = r10 + r8 (f) #\n"
+      "r5 = [r0+12]\n"
+      "r8 = r8 + r6 (f) #\n"
+      "r6 = [r4+4]\n"
+      "r12 = r11 * r7 (f)\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r7 = [r4+0]\n"
+      "r9_r8 <<= 14\n"
+      "r3 <= insert(r9, p:3, l:9) #\n"
+      "r4 = [r0+16]\n"
+      "r9 = utof(r8)\n"
+      "r8 = r11 + r5 (f)\n"
+      "r13 = r13 * r6 (f) #\n"
+      "r5 = [r3+4]\n"
+      "r13 = r7 + r13 (f) #\n"
+      "r6 = [r3+0]\n"
+      "r9 = r9 * r5 (f) #\n"
+      "r3 = [r0+20]\n"
+      "r9 = r6 + r9 (f)\n"
+      "r9 = r13 + r9 (f) #\n"
+      "r5 = [r0+8]\n"
+      "r4 = r9 * r4 (f)\n"
+      "r12 = r3 - r12 (f) #\n"
+      "[r1++=4] = r4\n"
+      "r9 = r10 + r5 (f)\n"
+      "if (r1 == r2) goto .Lpd01_done%=\n"
+      "r2 = [r0+28]\n"
+      "r10 = r12 * r2 (f) #\n"
+      "r3 = [r0+32]\n"
+      "r10 = r9 + r10 (f) #\n"
+      "r2 = [r0+36]\n"
+      "r13 = r10 + r3 (f) #\n"
+      "r3 = [r0+8]\n"
+      "r12 = r8 * r2 (f) #\n"
+      "r2 = [r0+12]\n"
+      "r10 = r9 + r3 (f) #\n"
+      "r5 = [r0+28]\n"
+      "r11 = r8 + r2 (f) #\n"
+      "r4 = [r0+4]\n"
+      "r8 = ftoi(r13) (trunc) #\n"
+      "r2 = [r0+20]\n"
+      "r9_r8 <<= 14\n"
+      "r12 = r2 - r12 (f) #\n"
+      "r3 = [r0+4]\n"
+      "r4 <= insert(r9, p:3, l:9) #\n"
+      "r6 = [r0+32]\n"
+      "r13 = utof(r8) #\n"
+      "r2 = [r0+0]\n"
+      "r8 = r12 * r5 (f) #\n"
+      "r7 = [r0+36]\n"
+      "r8 = r10 + r8 (f) #\n"
+      "r5 = [r0+12]\n"
+      "r8 = r8 + r6 (f) #\n"
+      "r6 = [r4+4]\n"
+      "r12 = r11 * r7 (f)\n"
+      "r8 = ftoi(r8) (trunc) #\n"
+      "r7 = [r4+0]\n"
+      "r9_r8 <<= 14\n"
+      "r3 <= insert(r9, p:3, l:9) #\n"
+      "r4 = [r0+16]\n"
+      "r9 = utof(r8)\n"
+      "r8 = r11 + r5 (f)\n"
+      "r13 = r13 * r6 (f) #\n"
+      "r5 = [r3+4]\n"
+      "r13 = r7 + r13 (f) #\n"
+      "r6 = [r3+0]\n"
+      "r9 = r9 * r5 (f) #\n"
+      "r3 = [r0+20]\n"
+      "r9 = r6 + r9 (f)\n"
+      "r9 = r13 + r9 (f) #\n"
+      "r5 = [r0+8]\n"
+      "r4 = r9 * r4 (f)\n"
+      "r12 = r3 - r12 (f) #\n"
+      "[r1++=4] = r4\n"
+      "r9 = r10 + r5 (f)\n"
+      "if (r1 != r2) goto .Lpd01_loop%=\n"
+      ".Lpd01_done%=:\n"
+      : "+r"(r9), "+r"(r10), "+r"(r8), "+r"(r11), "+r"(r12), "+r"(r1)
+      : "r"(r0)
+      : "r2", "r3", "r4", "r5", "r6", "r7", "r13", "r14", "r15", "cc", "memory");
+  ma = r9;
+  mb = r10;
+  xa = r8;
+  xb = r11;
+  sample = r12;
+  out = r1;
+}
+
+template<bool enable_sync, bool falling>
+void VariableShapeOscillator::RenderPhaseSlope(
+    float slope, float* out, size_t frames) {
+#pragma clang fp reassociate(off)
+  const float width = pw_;
+  // With sync the master phase also shapes the window: keep it in cycles.
+  const float units = enable_sync ? 1.0f : 134217728.0f;
+  const float mf = master_frequency_ * units;
+  float mb = master_phase_ * units;
+  float sample = next_sample_;
+  // Step from one increment before the first phase of the run.
+  float step = slave_frequency_;
+  float xb = slave_phase_;
+  if (falling) {
+    const float first = RoundedSum(xb, step);
+    step = RoundedSum(first, step) - first;
+    xb = (first - width) - step;
+  }
+  // w * (2 - w) with w = 4 * v is 16 * v * (0.5 - v). The unit scales the
+  // finished phase by 2^27 in its exponent.
+  const PhaseSlopeConstants k = {
+    out + frames, fm1_sine_pairs, mf, step, 0.5f, 1.0f,
+    __builtin_fabsf(width - 0.5f) * 2.0f,
+    phase_modulation_ * (enable_sync ? 16.0f : units), 0.25f * units, slope,
+    27u << 23
+  };
+  float ma = mb + mf;
+  float xa = xb + step;
+  if (enable_sync) {
+    if (falling) {
+      R3_pd11(&k, ma, mb, xa, xb, sample, out);
+    } else {
+      R3_pd10(&k, ma, mb, xa, xb, sample, out);
+    }
+  } else if (falling) {
+    R3_pd01(&k, ma, mb, xa, xb, sample, out);
+  } else {
+    R3_pd00(&k, ma, mb, xa, xb, sample, out);
+  }
+  master_phase_ = enable_sync ? mb : mb * (1.0f / units);
+  slave_phase_ = falling ? width + xb : xb;
+  next_sample_ = sample;
+}
+#endif
+
 PLAITS_COLD_INIT_ATTR void PhaseDistortionEngine::Init(BufferAllocator* allocator) {
   steady = true;
   modulator_.Init();
@@ -64,13 +749,9 @@ static __attribute__((always_inline)) inline void RenderOutput(
   }
   oscillator->RenderPhaseDistortion<enable_sync, true>(
       f0, modulator_f, pw, amount, phase, 2 * size);
-  const auto read = [](float x) __attribute__((always_inline)) {
-    return SinePhaseWord<true>(
-        (static_cast<uint32_t>(static_cast<int32_t>(x * 134217728.0f)) << 5) +
-            0x40000000u);
-  };
   for (size_t i = 0; i < size; ++i) {
-    out[i] = 0.5f * (read(phase[0]) + read(phase[1]));
+    out[i] = 0.5f * (VariableShapeOscillator::ReadPhase(phase[0]) +
+                    VariableShapeOscillator::ReadPhase(phase[1]));
     phase += 2;
   }
 }
@@ -90,29 +771,10 @@ void PhaseDistortionEngine::Render(
   const float amount = 8.0f * parameters.timbre * parameters.timbre * \
       (1.0f - modulator_f * 3.8f);
   
-  // OUT is the synced oscillator alone and AUX the free-running one alone.
-  // An output the caller does not read is not rendered; its oscillator keeps
-  // its phase relation to the other one.
-  // Release before hold: a jump from one end to the other does both, and
-  // the side that comes back is the reference for the one that stops.
-  if (parameters.resume & ENGINE_SKIP_AUX) {
-    modulator_.ReleasePhase(shaper_.master_phase());
-  } else if (parameters.resume & ENGINE_SKIP_OUT) {
-    shaper_.ReleasePhase(modulator_.master_phase());
-  }
-  if (parameters.suspend & ENGINE_SKIP_AUX) {
-    modulator_.HoldPhase(shaper_.master_phase());
-  } else if (parameters.suspend & ENGINE_SKIP_OUT) {
-    shaper_.HoldPhase(modulator_.master_phase());
-  }
-  if (!(parameters.skip & ENGINE_SKIP_OUT)) {
-    RenderOutput<true>(
-        &shaper_, f0, modulator_f, pw, amount, temp_buffer_, out, size);
-  }
-  if (!(parameters.skip & ENGINE_SKIP_AUX)) {
-    RenderOutput<false>(
-        &modulator_, f0, modulator_f, pw, amount, temp_buffer_, aux, size);
-  }
+  RenderOutput<true>(
+      &shaper_, f0, modulator_f, pw, amount, temp_buffer_, out, size);
+  RenderOutput<false>(
+      &modulator_, f0, modulator_f, pw, amount, temp_buffer_, aux, size);
 }
 
 }  // namespace plaits

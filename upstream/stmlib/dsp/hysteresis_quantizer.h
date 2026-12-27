@@ -125,6 +125,10 @@ class HysteresisQuantizer2 {
     return quantized_value_;
   }
 
+  inline void set_quantized_value(int value) {
+    quantized_value_ = value;
+  }
+
  private:
   int num_steps_;
   float hysteresis_;

@@ -40,28 +40,40 @@ namespace plaits {
 using namespace std;
 using namespace stmlib;
 
-__attribute__((minsize, noinline)) void StringVoice::Init(BufferAllocator* allocator) {
-  excitation_filter_.Init();
-  string_.Init(allocator);
+__attribute__((minsize, noinline)) void StringVoice::Init(float* line) {
+  Svf filter;
+  filter.Init();
+  StoreFilter(filter);
+  string_.Init(line);
   remaining_noise_samples_ = 0;
   excitation_held_ = true;
   constant_excitation_ = 0.0f;
-  fill(held_input_, held_input_ + kStringRunSize, 0.0f);
 }
 
-void StringVoice::Reset() {
-  string_.Reset();
+void StringVoice::Reset(float* line) {
+  string_.Reset(line);
 }
 
-void StringVoice::RenderPrepared(
+PLAITS_COLD_INIT_ATTR void StringVoice::SaveState(SavedState* dest) const {
+  dest->filter = filter_;
+  dest->delay = string_.delay();
+  dest->remaining_noise_samples = remaining_noise_samples_;
+}
+
+PLAITS_COLD_INIT_ATTR void StringVoice::RestoreState(const SavedState& src) {
+  filter_ = src.filter;
+  string_.set_delay(src.delay);
+  remaining_noise_samples_ = src.remaining_noise_samples;
+  excitation_held_ = false;
+}
+
+bool StringVoice::Excite(
     bool trigger,
     float f0,
-    const String::Parameters& controls,
+    float brightness,
     float* temp,
-    float* out,
     float* aux,
     size_t size) {
-  const float brightness = controls.brightness;
   if (trigger) {
     excitation_held_ = false;
     const float range = 72.0f;
@@ -70,20 +82,18 @@ void StringVoice::RenderPrepared(
         f * SemitonesToRatio((brightness * (2.0f - brightness) - 0.5f) * range),
         0.499f);
     const float q = 0.5f;
-    remaining_noise_samples_ = static_cast<size_t>(1.0f / f0);
-    excitation_filter_.set_f_q<FREQUENCY_DIRTY>(cutoff, q);
+    remaining_noise_samples_ = static_cast<uint32_t>(1.0f / f0);
+    Svf filter;
+    filter.set_f_q<FREQUENCY_DIRTY>(cutoff, q);
+    filter_.g = filter.g();
+    filter_.r = filter.r();
+    filter_.h = filter.h();
   }
 
-  if (excitation_held_) {
+  const bool held = excitation_held_;
+  if (held) {
     const float sample = constant_excitation_;
-    // When another string is still being excited, reuse this one's
-    // constant filter output just as RenderHeld does for leading settled
-    // voices. The silent filter still leaves the auxiliary sum untouched.
-    if (size <= kStringRunSize) {
-      temp = held_input_;
-    } else {
-      std::fill(temp, temp + size, sample);
-    }
+    // The silent filter still leaves the auxiliary sum untouched.
     if (sample != 0.0f) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 #pragma clang loop unroll_count(4)
@@ -93,7 +103,7 @@ void StringVoice::RenderPrepared(
       }
     }
   } else if (remaining_noise_samples_) {
-    size_t noise_samples = min(remaining_noise_samples_, size);
+    size_t noise_samples = min<size_t>(remaining_noise_samples_, size);
     remaining_noise_samples_ -= noise_samples;
     size_t tail = size - noise_samples;
     float* start = temp;
@@ -108,16 +118,20 @@ void StringVoice::RenderPrepared(
     while (tail--) {
       *start++ = 0.0f;
     }
-    excitation_filter_.ExciteLowPass<true>(temp, aux, size);
+    Svf filter;
+    LoadFilter(&filter);
+    filter.ExciteLowPass<true>(temp, aux, size);
+    filter_.history = filter.history();
   } else {
-    excitation_held_ = excitation_filter_.ExciteLowPass<false>(
+    Svf filter;
+    LoadFilter(&filter);
+    // The filter can settle during this call. The samples are still in temp.
+    excitation_held_ = filter.ExciteLowPass<false>(
         temp, aux, size, &constant_excitation_);
-    if (excitation_held_) {
-      fill(held_input_, held_input_ + kStringRunSize, constant_excitation_);
-    }
+    filter_.history = filter.history();
   }
 
-  string_.Process(f0, controls, temp, out, size);
+  return held;
 }
 
 }  // namespace plaits

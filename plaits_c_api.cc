@@ -19,12 +19,10 @@
 namespace {
 
 static const uint32_t kOutputRate = FM1_AUDIO_RATE_HZ;
-#if (0 + 1 + \
-     0 + 0) > 1
-#error "Select at most one non-default Plaits source-rate experiment"
-#endif
-#if PLAITS_INTERNAL_SAMPLE_RATE != 44100
-#error "FM1_PLAITS_SOURCE_RATE_44100 requires all Plaits units to build at 44.1 kHz"
+#if PLAITS_ORIGINAL_CLOCK
+static_assert(kOutputRate == 48000u, "Use the nominal Plaits clock for all units");
+#elif PLAITS_INTERNAL_SAMPLE_RATE != 44100
+#error "JamesOS requires all Plaits units to build at 44.1 kHz"
 #endif
 static const uint32_t kPhaseStepNumerator = 1u;
 static const uint32_t kPhaseDenominator = 1u;
@@ -94,7 +92,7 @@ static inline uint32_t QuietFramesFor(uint32_t model) {
 
 struct PlaitsState {
 #if BR_POLY_SUPPORT
-  explicit PlaitsState(uint32_t seed, void *arena, uint32_t arena_bytes)
+  PLAITS_COMPACT explicit PlaitsState(uint32_t seed, void *arena, uint32_t arena_bytes)
       : allocator(arena, arena_bytes), random_state(seed ? seed : 1u),
         model(0), pitch_q7(69 * 128), timbre_q15(0),
         morph_q15(0), harmonics_q15(0), velocity(127), gate(0),
@@ -218,28 +216,6 @@ inline int32_t MixAuxQ15(int32_t weighted) {
 
 
 #if !FM1_PLAITS_DIRECT_OUTPUT
-/* Tell the voice which output the mix will not read: AUX with the mix at 0,
- * OUT with it at full. The voice and the engines then leave that side
- * unrendered. When a side comes back into the mix, the frames still queued
- * from before hold nothing valid for it, so they are given silence there, or
- * the other side in the six-operator banks, which play one signal on both. */
-inline void SelectOutputs(PlaitsState* s, uint32_t aux_mix_q15) {
-  const uint8_t skip = !aux_mix_q15 ? plaits::ENGINE_SKIP_AUX
-      : aux_mix_q15 >= 32767u ? plaits::ENGINE_SKIP_OUT : 0;
-  const uint8_t stale = s->voice.rendered_output_skip() & ~skip;
-  if (stale) {
-    const int engine = s->voice.active_engine();
-    const bool one_signal = engine >= 2 && engine <= 4;
-    const bool out = stale & plaits::ENGINE_SKIP_OUT;  // Never both sides.
-    for (uint32_t i = 0; i < s->fifo_count; ++i) {
-      plaits::Voice::Frame& frame = s->fifo[i];
-      const int16_t other = out ? frame.aux : frame.out;
-      (out ? frame.out : frame.aux) = one_signal ? other : 0;
-    }
-  }
-  s->voice.set_output_skip(skip);
-}
-
 void AppendFrames(PlaitsState* s, const plaits::Patch& patch,
                   plaits::Modulations& mod, uint32_t frames) {
   if (!frames || frames > kMaxRenderFrames ||
@@ -307,7 +283,6 @@ inline void RenderPreparedChunk(PlaitsState* s,
                                 uint32_t n) {
   if (aux_mix_q15 > 32767u) aux_mix_q15 = 32767u;
   const uint32_t out_gain = 32767u - aux_mix_q15;
-  SelectOutputs(s, aux_mix_q15);
   // Source and output both run at 44.1 kHz. Fill the FIFO before mixing
   // so the common path can consume a contiguous span of complete frames.
   if (n) {
@@ -594,7 +569,7 @@ void plaits_render(void* state, uint32_t model, int32_t pitch_q7,
   mod.morph_patched = false;
   mod.trigger_patched = true;
   mod.level_patched = true;
-  // A zero-length call still applies the controls and output selection.
+  // A zero-length call still applies the controls.
   uint32_t offset = 0u;
   do {
     const uint32_t chunk = n - offset > 32u ? 32u : n - offset;

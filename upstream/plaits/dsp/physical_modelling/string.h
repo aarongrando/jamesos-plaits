@@ -34,18 +34,12 @@
 #include "stmlib/stmlib.h"
 
 #include "stmlib/dsp/filter.h"
-#include "stmlib/utils/buffer_allocator.h"
 
 #include "plaits/dsp/physical_modelling/delay_line.h"
 
 namespace plaits {
 
 const size_t kDelayLineSize = 1024;
-
-enum StringNonLinearity {
-  STRING_NON_LINEARITY_CURVED_BRIDGE,
-  STRING_NON_LINEARITY_DISPERSION
-};
 
 class String {
  public:
@@ -67,7 +61,7 @@ class String {
 
     float non_linearity;
     float brightness;
-    float pitch_high, pitch_low;
+    float damping_ratio;
     float to_infinite;
     float compensation;
     float stretch_point, stretch_factor;
@@ -75,65 +69,86 @@ class String {
     float ap_gain, bridge_curving;
   };
 
-  void Init(stmlib::BufferAllocator* allocator);
-  void Reset();
-  void Process(
-      float f0,
-      float non_linearity_amount,
-      float brightness,
-      float damping,
-      const float* in,
-      float* out,
-      size_t size) {
-    Process(f0, Parameters(non_linearity_amount, brightness, damping),
-            in, out, size);
+  // The caller owns the delay memory and passes the same kLineSize samples
+  // to every call: the main line, then the stretching allpass line.
+  static const size_t kStretchLineSize = kDelayLineSize / 4;
+  static const size_t kLineSize = kDelayLineSize + kStretchLineSize;
+
+  void Init(float* line);
+  void Reset(float* line);
+
+  // The interpolated delay is the only state that Reset() keeps.
+  inline float delay() const { return delay_; }
+  inline void set_delay(float delay) {
+    delay_ = delay;
+    Refresh();
   }
+
+  // Adds size samples to out. "x" holds the excitation and is overwritten.
+  // With held set, every excitation sample is "excitation" instead and the
+  // previous contents of x are ignored.
   void Process(
-      float f0, const Parameters& p,
-      const float* in, float* out, size_t size) {
-    if (p.non_linearity <= 0.0f) {
-      ProcessInternal<STRING_NON_LINEARITY_CURVED_BRIDGE>(
-          f0, p, in, out, size);
-    } else {
-      ProcessInternal<STRING_NON_LINEARITY_DISPERSION>(
-          f0, p, in, out, size);
-    }
-  }
+      float* line, float f0, const Parameters& p, bool held, float excitation,
+      float* x, float* out, size_t size);
+
+  // Call after changing the pitch or the shared parameters, and before a
+  // call that is not a multiple of kBlockSize samples long.
+  inline void Refresh() { still_from_ = kNever; }
 
  private:
-  template<StringNonLinearity non_linearity>
-  void ProcessInternal(
-      float f0, const Parameters& p,
-      const float* in, float* out, size_t size);
+  static const uint8_t kNever = 255;
 
-  void CatchUpNoise();
+  struct Run {
+    float* line;
+    size_t position;
+    float step;
+    float src_ratio, target, stretch_correction;
+    float excitation;
+    uint32_t bits;
+    bool held;
+    bool noise_idle;
+  };
 
-  DelayLine<float, kDelayLineSize> string_;
-  DelayLine<float, kDelayLineSize / 4> stretch_;
-  
+  __attribute__((noinline)) void Prepare(
+      float f0, const Parameters& p, Run* run);
+  __attribute__((noinline)) uint32_t ReadWrappedTaps(
+      float gain, const Run* run, float* x);
+  __attribute__((noinline)) size_t ReadTaps(
+      const Parameters& p, Run* run, float* x, size_t size);
+  __attribute__((noinline)) void Filter(
+      float* line, const float* x, float* out, size_t size);
+  __attribute__((noinline)) void ProcessSingle(
+      const Parameters& p, Run* run, float* x, float* out, size_t size);
+
+  typedef DelayLine<float, kDelayLineSize> StringLine;
+  typedef DelayLine<float, kStretchLineSize> StretchLine;
+
+  uint16_t string_write_ptr_;
+  uint16_t stretch_write_ptr_;
+
   // Keep only the delay elements. The fixed-Q filter coefficients
   // are local to each block.
   float svf_state_1_;
   float svf_state_2_;
-  float dc_pole_;
   float dc_x_;
   float dc_y_;
   
   float delay_;
   float dispersion_noise_;
-  // While the noise has no depth, its filter is not run. These are the
-  // generator and coefficient of the last blocks it missed. After twenty, the
-  // slowest filter has forgotten what was before.
-  static const int kMaxIdleBlocks = 20;
-  struct IdleBlock { uint32_t rng; float noise_filter; };
-  IdleBlock idle_[kMaxIdleBlocks];
-  int idle_blocks_;
-  int idle_position_;
   float curved_bridge_;
   
   // Very crappy linear interpolation upsampler used for low pitches that
   // do not fit the delay line. Rarely used.
   float src_phase_;
+
+  float g_, h_;
+
+  // From still_from_ samples on, the interpolated delay no longer moves and
+  // these offsets and both coefficients above hold until Refresh().
+  float main_fraction_;
+  uint16_t main_offset_;
+  uint8_t ap_offset_;
+  uint8_t still_from_;
 
   DISALLOW_COPY_AND_ASSIGN(String);
 };

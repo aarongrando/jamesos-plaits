@@ -73,6 +73,27 @@ class Lfo {
     phase_integral_ = 0;
   }
   
+  // What outlives an unloaded patch. The rate still matters without one: each
+  // wrap draws a random number. Set() and Reset() supply everything else
+  // before the LFO is heard again.
+  struct State {
+    float phase;
+    float frequency;
+    float random_value;
+  };
+
+  PLAITS_COLD_INIT_ATTR inline void SaveState(State* dest) const {
+    dest->phase = phase_;
+    dest->frequency = frequency_;
+    dest->random_value = random_value_;
+  }
+
+  PLAITS_COLD_INIT_ATTR inline void RestoreState(const State& src) {
+    phase_ = src.phase;
+    frequency_ = src.frequency;
+    random_value_ = src.random_value;
+  }
+
   inline void Set(const Patch::ModulationParameters& modulations) {
     frequency_ = LFOFrequency(modulations.rate) * one_hz_;
 
@@ -96,17 +117,22 @@ class Lfo {
     delay_phase_ = 0.0f;
   }
   
+  __attribute__((noinline)) void Wrap() {
+    phase_ -= 1.0f;
+    random_value_ = stmlib::Random::GetFloat();
+  }
+
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   __attribute__((always_inline))
 #endif
   inline void Advance(float scale) {
     phase_ += scale * frequency_;
-    if (phase_ >= 1.0f) {
-      phase_ -= 1.0f;
-      random_value_ = stmlib::Random::GetFloat();
+    if (__builtin_expect(phase_ >= 1.0f, 0)) Wrap();
+    // The ramp ends at exactly 1 and its increments are positive.
+    if (delay_phase_ != 1.0f) {
+      delay_phase_ += scale * delay_increment_[(delay_phase_ < 0.5f) ? 0 : 1];
+      delay_phase_ = FiniteMin(delay_phase_, 1.0f);
     }
-    delay_phase_ += scale * delay_increment_[(delay_phase_ < 0.5f) ? 0 : 1];
-    delay_phase_ = FiniteMin(delay_phase_, 1.0f);
   }
 
   inline void Evaluate() {

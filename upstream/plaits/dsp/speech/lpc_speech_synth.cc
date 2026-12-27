@@ -97,6 +97,50 @@ float LPCSpeechSynth::GenerateSample(float f, float* excitation) {
   // Each descending stage consumes its old delay before the next stage
   // overwrites it. Update the backward wave as soon as its forward wave
   // is available, so the ten intermediate errors need not stay live.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  static_assert(kLPCOrder == 10, "ten lattice stages");
+  float error = input, a, b, u, v;
+  // Alternate the two delay/coefficient pairs. By the time a stage writes
+  // its backward wave the next one has already read the old delay.
+#define FM1_LPC_WRITE(at, x) " #\n[%[s]+" #at "] = " x
+#define FM1_LPC_STAGE(x, y, k, t, below, write) \
+      t " = " x " * " k " (f)" write "\n" \
+      "%[e] = %[e] - " t " (f) #\n" \
+      y " = [%[s]+" #below "]\n" \
+      k " = " k " * %[e] (f) #\n" \
+      t " = [%[k]+" #below "]\n" \
+      x " = " x " + " k " (f)\n"
+#define FM1_LPC_A(n, store) FM1_LPC_STAGE("%[a]", "%[b]", "%[u]", "%[v]", n, store)
+#define FM1_LPC_B(n, store) FM1_LPC_STAGE("%[b]", "%[a]", "%[v]", "%[u]", n, store)
+  __asm__ volatile(
+      "%[b] = [%[s]+36]\n"
+      "%[v] = [%[k]+36]\n"
+      "%[a] = [%[s]+32]\n"
+      "%[v] = %[v] * %[b] (f) #\n"
+      "%[u] = [%[k]+32]\n"
+      "%[e] = %[e] - %[v] (f)\n"
+      FM1_LPC_A(28, "")
+      FM1_LPC_B(24, FM1_LPC_WRITE(36, "%[a]"))
+      FM1_LPC_A(20, FM1_LPC_WRITE(32, "%[b]"))
+      FM1_LPC_B(16, FM1_LPC_WRITE(28, "%[a]"))
+      FM1_LPC_A(12, FM1_LPC_WRITE(24, "%[b]"))
+      FM1_LPC_B(8, FM1_LPC_WRITE(20, "%[a]"))
+      FM1_LPC_A(4, FM1_LPC_WRITE(16, "%[b]"))
+      FM1_LPC_B(0, FM1_LPC_WRITE(12, "%[a]"))
+      "%[v] = %[u] * %[a] (f)" FM1_LPC_WRITE(8, "%[b]") "\n"
+      "%[e] = %[e] - %[v] (f)\n"
+      : [e] "+&r"(error), [a] "=&w"(a), [b] "=&w"(b),
+        [u] "=&w"(u), [v] "=&w"(v)
+      : [s] "w"(s_), [k] "w"(k_)
+      : "memory", "cc");
+#undef FM1_LPC_A
+#undef FM1_LPC_B
+#undef FM1_LPC_STAGE
+#undef FM1_LPC_WRITE
+  error = FiniteClamp(error, -2.0f, 2.0f);
+  s_[1] = a + u * error;
+  s_[0] = error;
+#else
   float error = input - k_[9] * s_[9];
   for (int i = 8; i > 0; --i) {
     error -= k_[i] * s_[i];
@@ -106,13 +150,14 @@ float LPCSpeechSynth::GenerateSample(float f, float* excitation) {
   error = FiniteClamp(error, -2.0f, 2.0f);
   s_[1] = s_[0] + k_[0] * error;
   s_[0] = error;
+#endif
 
   *excitation = input;
   next_sample_ = next_sample;
   return error;
 }
 
-void LPCSpeechSynth::PlayFrame(const Frame& f1, const Frame& f2, float blend) {
+PLAITS_COMPACT void LPCSpeechSynth::PlayFrame(const Frame& f1, const Frame& f2, float blend) {
   float frequency_1 = f1.period == 0
       ? frequency_
       : 1.0f / static_cast<float>(f1.period);

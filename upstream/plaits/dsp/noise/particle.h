@@ -147,9 +147,8 @@ class Particle {
 
   inline void Init() {
     pre_gain_ = 0.0f;
-    r_plus_g_ = two_g_ = h_ = 0.0f;
+    r_ = g_ = h_ = 0.0f;
     state_1_ = state_2_ = 0.0f;
-    ringing_ = false;
   }
   
 #if FM1_PARTICLE_FAST_RANDOM_GATE && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
@@ -162,23 +161,29 @@ class Particle {
       int limit, uint32_t threshold, uint32_t* random_state) {
     uint32_t rng = *random_state;
     int quiet = 0;
-    while (quiet < limit) {
-      const uint32_t start = rng;
-      uint32_t lowest = ParticleRandomWord(&rng);
+    // Scan one block. A block with an event leaves the sequence at its start.
+    const auto scan = [&]() __attribute__((always_inline)) {
+      uint32_t next = rng;
+      uint32_t lowest = ParticleRandomWord(&next);
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
       for (size_t i = 1; i < kBlockSize; ++i) {
-        lowest = std::min(lowest, ParticleRandomWord(&rng));
+        lowest = std::min(lowest, ParticleRandomWord(&next));
       }
-      if (lowest <= threshold) {
-        rng = start;
-        break;
-      }
+      if (lowest <= threshold) return false;
       // Render also draws once after the final sample.
-      ParticleRandomWord(&rng);
+      ParticleRandomWord(&next);
+      rng = next;
       ++quiet;
-    }
+      return true;
+    };
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Two copies of the scan share one loop branch.
+    while (quiet < limit && scan() && quiet < limit && scan()) { }
+#else
+    while (quiet < limit && scan()) { }
+#endif
     *random_state = rng;
     return quiet;
   }
@@ -189,42 +194,26 @@ class Particle {
       Particle* particle, int count, float* out, size_t blocks) {
     const Particle* const end = particle + count;
     do {
-      if (particle->pre_gain_ != 0.0f) particle->RenderTail(out, blocks);
+      if (__builtin_expect(particle->pre_gain_ != 0.0f, 1)) {
+        particle->RenderTail(out, blocks);
+      }
     } while (++particle != end);
   }
 
   inline __attribute__((always_inline)) void RenderTail(
       float* __restrict out, size_t blocks) {
-    if (!ringing_) BeginRinging();
-    float y = state_1_;
-    float d = state_2_;
-    const float damping = damping_;
-    const float stiffness = stiffness_;
-    // Six filters below this level add up to a twentieth of a 16-bit step.
-    const float quiet = 1.0e-7f;
+    float s1 = state_1_, s2 = state_2_;
+    const float r = r_, g = g_, h = h_;
     do {
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
       for (size_t i = 0; i < kBlockSize; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-        out[i] += y;
-        y += d;
-        d -= d * damping + y * stiffness;
+        out[i] += Ring(r, g, h, s1, s2);
       }
       out += kBlockSize;
-      if (__builtin_expect(__builtin_fabsf(y) < quiet, 0) &&
-          d * d < stiffness * (quiet * quiet)) {
-        y = d = 0.0f;
-        pre_gain_ = 0.0f;
-        ringing_ = false;
-        break;
-      }
     } while (--blocks);
-    state_1_ = y;
-    state_2_ = d;
+    StoreState(s1, s2);
   }
 #endif
 
@@ -261,23 +250,11 @@ class Particle {
     }
 #endif
     bool can_radomize_frequency = true;
-    // The filter's band-pass path uses the same two products twice to advance
-    // its TPT integrator states. Cache the equivalent grouped coefficients for
-    // this render block and refresh them only when the randomized cutoff is
-    // installed.
-    float bp_r_plus_g = r_plus_g_;
-    float bp_two_g = two_g_;
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-    if (ringing_) EndRinging();
-#endif
-    // Block-local copies: the filter integrators, pre-gain, filter divisor and
-    // random state stay in registers for the sample loop. Writing them
-    // through members would be reloaded and stored every sample because the
-    // output pointers may alias them.
+    // Keep the filter and random state local across the sample loop.
+    float r = r_, g = g_, h = h_;
     float state_1 = state_1_;
     float state_2 = state_2_;
     float pre_gain = pre_gain_;
-    float filter_h = h_;
     uint32_t rng = *local_random_state;
     while (size) {
 #if 1 && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
@@ -334,27 +311,16 @@ class Particle {
           // Carry just the derived coefficients between events.
           stmlib::Svf filter;
           filter.set_f_q_uncached<stmlib::FREQUENCY_DIRTY>(f, q);
-          r_plus_g_ = filter.r() + filter.g();
-          two_g_ = 2.0f * filter.g();
-          h_ = filter.h();
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-          // Match the R3 zero-input path's two rounded products.
-          // An inactive voice skips both gains until its first impulse.
-          tail_gain_ = -two_g_ * h_;
-          damping_ = -tail_gain_ * filter.r();
-          stiffness_ = -two_g_ * tail_gain_;
-#endif
-          bp_r_plus_g = r_plus_g_;
-          bp_two_g = two_g_;
-          filter_h = h_;
+          r = r_ = filter.r();
+          g = g_ = filter.g();
+          h = h_ = filter.h();
           // Keep the cutoff constant for this whole block.
           can_radomize_frequency = false;
         }
       }
       *aux++ += s;
       if (pre_gain != 0.0f) {
-        *out += BandPassReduced(pre_gain * s, bp_r_plus_g, bp_two_g, filter_h,
-                                &state_1, &state_2);
+        *out += BandPass(pre_gain * s, r, g, h, state_1, state_2);
       }
       ++out;
 #if FM1_PARTICLE_FAST_RANDOM_GATE
@@ -371,53 +337,11 @@ class Particle {
     pre_gain_ = pre_gain;
     StoreState(state_1, state_2);
   }
- 
-#if FM1_PARTICLE_FAST_RANDOM_GATE && 1 && \
-    1 && 1 && \
-    1 && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
-#define FM1_PARTICLE_HAS_RENDER_AUX_ONLY 1
-  // Render() for a caller that reads only AUX (the raw impulses): the same
-  // events, impulse values and random draws in the same order, without the
-  // band-pass filter that feeds OUT. The filter is left as it was; Init() it
-  // before OUT is rendered again.
-  inline void RenderAuxOnly(
-      const ParticleRandomGate& random_gate,
-      float gain,
-      float* aux,
-      size_t size,
-      uint32_t* local_random_state) {
-    uint32_t rng = *local_random_state;
-    uint32_t random_word = ParticleRandomWord(&rng) | random_gate.disable;
-    bool force_first_event = random_gate.force_first_event;
-    bool can_radomize_frequency = true;
-    while (size--) {
-      if (force_first_event || random_gate.always ||
-          random_word <= random_gate.threshold) {
-        const float u = force_first_event
-            ? random_gate.density : ParticleRandomFloatFromWord(random_word);
-        *aux += u * gain;
-        if (can_radomize_frequency) {
-          // The draw that picks this block's filter cutoff.
-          (void)ParticleRandomFloat(&rng);
-          can_radomize_frequency = false;
-        }
-        force_first_event = false;
-      }
-      ++aux;
-      random_word = ParticleRandomWord(&rng) | random_gate.disable;
-    }
-    *local_random_state = rng;
-  }
-#endif
 
  private:
   inline void StoreState(float state_1, float state_2) {
-    const bool tiny_1 = __builtin_fabsf(state_1) < 1.0e-20f;
-    const bool tiny_2 = __builtin_fabsf(state_2) < 1.0e-20f;
-    if (__builtin_expect(tiny_1 || tiny_2, 0)) {
-      if (tiny_1) state_1 = 0.0f;
-      if (tiny_2) state_2 = 0.0f;
-      if (tiny_1 && tiny_2) pre_gain_ = 0.0f;
+    if (__builtin_expect(state_1 == 0.0f, 0) && state_2 == 0.0f) {
+      pre_gain_ = 0.0f;
     }
     state_1_ = state_1;
     state_2_ = state_2;
@@ -426,40 +350,6 @@ class Particle {
 #if FM1_PARTICLE_FAST_RANDOM_GATE && 1 && \
     1 && 1 && \
     1 && FM1_PARTICLE_EXACT_RANDOM_GATE_THRESHOLD
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-  // Without an impulse the band-pass output y is a damped oscillation. It is
-  // the same sequence as a mass on a spring: y moves by d in each frame, then
-  // d loses a share to the damping and a share of y to the spring. While the
-  // filter rings, state_1_ holds the next y and state_2_ the d after it.
-  inline void BeginRinging() {
-    const float t = state_2_ + state_1_ * r_plus_g_;
-    const float y = state_1_ + t * (0.5f * tail_gain_);
-    state_1_ = y;
-    state_2_ = t * tail_gain_ * h_ - y * (0.5f * stiffness_);
-    ringing_ = true;
-  }
-
-  inline void EndRinging() {
-    const float y = state_1_;
-    const float t = (state_2_ + y * (0.5f * stiffness_)) / (tail_gain_ * h_);
-    state_1_ = y - t * (0.5f * tail_gain_);
-    state_2_ = t - state_1_ * r_plus_g_;
-    ringing_ = false;
-  }
-
-  // The impulse-free SVF uses the same two rounded products in the quiet
-  // intervals between the impulses of a block.
-  static inline float TailSample(
-      float r_plus_g, float two_g, float gain, float half_gain,
-      float* state_1, float* state_2) {
-    const float t = *state_2 + *state_1 * r_plus_g;
-    const float bp = *state_1 + t * half_gain;
-    *state_1 += t * gain;
-    *state_2 += bp * two_g;
-    return bp;
-  }
-#endif
-
   // The independent mix buffer lets both integrators stay in registers.
   // Each word is the current RNG state with gate.disable applied. Inline
   // short runs on R3 so the impulse path can share the same state.
@@ -471,30 +361,12 @@ class Particle {
   size_t RenderTailUntilEvent(
       float* __restrict out, size_t size,
       const ParticleRandomGate& gate, uint32_t* rng) {
-    const float r_plus_g = r_plus_g_;
-    const float two_g = two_g_;
+    const float r = r_, g = g_, h = h_;
     float state_1 = state_1_;
     float state_2 = state_2_;
     uint32_t state = *rng;
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-    const float gain = tail_gain_;
-    const float half_gain = 0.5f * tail_gain_;
-#pragma clang loop unroll(disable)
-#else
-    // Retain the same contraction choices as the impulse path.
-    static const volatile float silence = 0.0f;
-    const float zero_input = silence;
-    const float filter_h = h_;
-#endif
     while (size && (state | gate.disable) > gate.threshold) {
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-      const float bp = TailSample(
-          r_plus_g, two_g, gain, half_gain, &state_1, &state_2);
-      *out++ += bp;
-#else
-      *out++ += BandPassReduced(zero_input, r_plus_g, two_g, filter_h,
-                                &state_1, &state_2);
-#endif
+      *out++ += Ring(r, g, h, state_1, state_2);
       ParticleRandomWord(&state);
       --size;
     }
@@ -505,33 +377,36 @@ class Particle {
   }
 #endif
 
-  // Svf::ProcessBandPassReduced on caller-held integrator states.
-  static inline float BandPassReduced(
-      float in, float r_plus_g, float two_g, float h,
-      float* state_1_io, float* state_2_io) {
-    const float state_1 = *state_1_io;
-    const float state_2 = *state_2_io;
-    const float hp = (in - r_plus_g * state_1 - state_2) * h;
-    const float twice_ghp = two_g * hp;
-    const float bp = 0.5f * twice_ghp + state_1;
-    *state_1_io = state_1 + twice_ghp;
-    *state_2_io = state_2 + two_g * bp;
+  // Use the same two integrators for an impulse and for its tail.
+  // Even a small change to the state feeds back through the diffuser.
+  static inline float BandPass(
+      float in, float r, float g, float h, float& s1, float& s2) {
+    return stmlib::Svf::ProcessSample<stmlib::FILTER_MODE_BAND_PASS>(
+        in, r, g, h, s1, s2);
+  }
+
+  // BandPass() without an input. Rounding to nearest is symmetric, so the
+  // high-pass sum can be formed with the opposite sign and subtracted later.
+  // Every intermediate has the same magnitude as in ProcessSample().
+  static inline __attribute__((always_inline)) float Ring(
+      float r, float g, float h, float& s1, float& s2) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#pragma clang fp reassociate(off)
+    const float ghp = g * ((r * s1 + g * s1 + s2) * h);
+    const float bp = s1 - ghp;
+    s1 = bp - ghp;
+    const float gbp = g * bp;
+    s2 = gbp + (gbp + s2);
     return bp;
+#else
+    return BandPass(0.0f, r, g, h, s1, s2);
+#endif
   }
 
   float pre_gain_;
-  float r_plus_g_;
-  float two_g_;
-  float h_;
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-  float tail_gain_;
-  float damping_;
-  float stiffness_;
-#endif
-  float state_1_;
-  float state_2_;
-  bool ringing_;
-  
+  float r_, g_, h_;
+  float state_1_, state_2_;
+
   DISALLOW_COPY_AND_ASSIGN(Particle);
 };
 

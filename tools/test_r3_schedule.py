@@ -263,6 +263,13 @@ rts
         for op in ('-', '/'):
             self.assertNotEqual(s.canon(f'r4 = r2 {op} r6'), s.canon(f'r4 = r6 {op} r2'))
 
+    def test_paired_complement(self):
+        complement = s.canon('r9 = ~r1')
+        self.assertEqual(s.canon('r9 = r1 ^ 0xFFFFFFFF'), complement)
+        for op in ('r9 = r1 ^ 0xFFFFFFFE', 'r9 = r1 ^ 0xFFFF',
+                   'r9 = r2 ^ 0xFFFFFFFF', 'r8 = r1 ^ 0xFFFFFFFF'):
+            self.assertNotEqual(s.canon(op), complement)
+
 
 if __name__ == '__main__':
     unittest.main()

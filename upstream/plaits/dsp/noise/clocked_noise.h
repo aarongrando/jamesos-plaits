@@ -31,7 +31,6 @@
 
 #include "plaits/dsp/dsp.h"
 #include "stmlib/dsp/dsp.h"
-#include "stmlib/dsp/parameter_interpolator.h"
 #include "stmlib/dsp/polyblep.h"
 #include "stmlib/utils/random.h"
 
@@ -49,20 +48,23 @@ class ClockedNoise {
     frequency_ = 0.001f;
   }
 
+  // Write the noise times gain. The caller has limited the frequency to
+  // between 0 and 1, and holds the state of the random sequence.
   __attribute__((always_inline)) void Render(
-      bool sync, float frequency, float* out, size_t size) {
-    frequency = FiniteClamp(frequency, 0.0f, 1.0f);
+      bool sync, float frequency, float gain, float* out, size_t size,
+      uint32_t* state) {
     
     const float previous = frequency_;
-    stmlib::ParameterInterpolator fm(&frequency_, frequency, size);
+    const float increment = (frequency - previous) / static_cast<float>(size);
+    float f = previous;
 
     float next_sample = next_sample_;
     float sample = sample_;
-    // Phase and RNG state are block-local: members and the shared RNG table
-    // would be loaded and stored every sample because the output may alias
-    // them. The LCG is Random::GetWord()'s, so the stream is unchanged.
+    // Phase and RNG state are block-local: members would be loaded and stored
+    // every sample because the output may alias them. The LCG is
+    // Random::GetWord()'s, so the stream is unchanged.
     float phase = phase_;
-    uint32_t random_state = stmlib::Random::state();
+    uint32_t random_state = *state;
     
     if (sync) {
       phase = 1.0f;
@@ -77,19 +79,21 @@ class ClockedNoise {
                 0.9999f, 1)) {
       // No clock edge and no raw component. The margin covers rounding of
       // twelve frequency and phase updates. Keep the additions in order.
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang fp reassociate(off)
-#pragma clang loop unroll(full)
-#endif
+      // A frequency which an addition leaves alone will not move at all.
+      const float held = sample * gain;
+      out[0] = next_sample * gain;
+      next_sample = sample;
+      if (__builtin_expect(f + increment == f, 1)) {
+        phase = Hold<false>(phase, &f, increment, held, out);
+      } else {
+        phase = Hold<true>(phase, &f, increment, held, out);
+      }
       for (size_t i = 0; i < 12; ++i) {
-        phase += fm.Next();
-        *out++ = next_sample;
-        next_sample = sample;
         random_state = random_state * 1664525u + 1013904223u;
       }
     } else if (size <= 24 && previous < 0.24999f && frequency < 0.24999f) {
       while (size--) {
-        const float f = fm.Next();
+        f += increment;
         random_state = random_state * 1664525u + 1013904223u;
         phase += f;
         float this_sample = next_sample;
@@ -104,25 +108,25 @@ class ClockedNoise {
           this_sample += discontinuity * stmlib::ThisBlepSample(t);
           next_sample = sample + discontinuity * stmlib::NextBlepSample(t);
         }
-        *out++ = this_sample;
+        *out++ = this_sample * gain;
       }
     } else {
       while (size--) {
         float this_sample = next_sample;
         next_sample = 0.0f;
 
-        const float frequency = fm.Next();
+        f += increment;
         random_state = random_state * 1664525L + 1013904223L;
         const float raw_sample =
             static_cast<float>(random_state) / 4294967296.0f * 2.0f - 1.0f;
-        float raw_amount = 4.0f * (frequency - 0.25f);
+        float raw_amount = 4.0f * (f - 0.25f);
         raw_amount = FiniteClamp(raw_amount, 0.0f, 1.0f);
 
-        phase += frequency;
+        phase += f;
 
         if (phase >= 1.0f) {
           phase -= 1.0f;
-          float t = phase / frequency;
+          float t = phase / f;
           float new_sample = raw_sample;
           float discontinuity = new_sample - sample;
           this_sample += discontinuity * stmlib::ThisBlepSample(t);
@@ -130,16 +134,58 @@ class ClockedNoise {
           sample = new_sample;
         }
         next_sample += sample;
-        *out++ = this_sample + raw_amount * (raw_sample - this_sample);
+        *out++ =
+            (this_sample + raw_amount * (raw_sample - this_sample)) * gain;
       }
     }
     next_sample_ = next_sample;
     sample_ = sample;
     phase_ = phase;
-    stmlib::Random::Seed(random_state);
+    frequency_ = f;
+    *state = random_state;
   }
   
  private:
+  // Take twelve steps of the phase, and hold the output from the second frame.
+  template<bool moving>
+  static inline __attribute__((always_inline)) float Hold(
+      float phase, float* frequency, float increment, float held, float* out) {
+    float f = *frequency;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Each # pairs a store with an addition.
+    register float* o __asm__("r1") = out + 1;
+    register float sample __asm__("r3") = held;
+#define FM1_NOISE_STORE " #\n [%[o]++=4] = %[sample]\n"
+#define FM1_NOISE_HOLD(FIRST, NEXT) \
+    __asm__ volatile( \
+        FIRST NEXT NEXT NEXT NEXT NEXT NEXT NEXT NEXT NEXT NEXT NEXT \
+        : [phase] "+r"(phase), [f] "+r"(f), [o] "+r"(o) \
+        : [increment] "r"(increment), [sample] "r"(sample) \
+        : "memory")
+#define FM1_NOISE_PHASE "%[phase] = %[phase] + %[f] (f)"
+#define FM1_NOISE_MOVE "%[f] = %[f] + %[increment] (f)"
+    if (moving) {
+      FM1_NOISE_HOLD(FM1_NOISE_MOVE "\n" FM1_NOISE_PHASE "\n",
+                     FM1_NOISE_MOVE FM1_NOISE_STORE FM1_NOISE_PHASE "\n");
+    } else {
+      FM1_NOISE_HOLD(FM1_NOISE_PHASE "\n",
+                     FM1_NOISE_PHASE FM1_NOISE_STORE);
+    }
+#undef FM1_NOISE_MOVE
+#undef FM1_NOISE_PHASE
+#undef FM1_NOISE_HOLD
+#undef FM1_NOISE_STORE
+#else
+    for (size_t i = 0; i < 12; ++i) {
+      if (moving) f += increment;
+      phase += f;
+      if (i) out[i] = held;
+    }
+#endif
+    *frequency = f;
+    return phase;
+  }
+
   // Oscillator state.
   float phase_;
   float sample_;

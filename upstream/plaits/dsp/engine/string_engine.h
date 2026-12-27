@@ -50,21 +50,48 @@ class StringEngine : public Engine {
       size_t size,
       bool* already_enveloped);
 
- private:
-  StringVoice voice_[kNumStrings];
+  // Voice keeps one engine at a time. This is what the original engine
+  // still remembers when another model has played: Reset() clears only the
+  // delay lines and the state inside their loops.
+  //
+  // Save before leaving. To return: Init(), RestoreState(), then Reset().
+  struct SavedState {
+    StringVoice::SavedState voice[kNumStrings];
+    float f0[kNumStrings];
+    uint8_t active_string;
+  };
+  void SaveState(SavedState* dest) const;
+  void RestoreState(const SavedState& src);
 
-  float f0_[kNumStrings];
-  DelayLine<float, 16> f0_delay_;
-  int active_string_;
+  // Everything Init() allocates, in bytes.
+  static const size_t kF0DelaySize = 16;
+  static const size_t kScratchBytes = sizeof(float) *
+      (kStringRunSize + kNumStrings * String::kLineSize + kF0DelaySize);
+
+ private:
   void RenderRun(const EngineParameters& parameters,
                  float* out, float* aux, size_t size);
-  float* temp_buffer_;
+
+  inline float* line(int string) const {
+    return lines_ + string * String::kLineSize;
+  }
+
+  float* lines_;  // followed by kStringRunSize samples of scratch
+  DelayLine<float, kF0DelaySize> f0_delay_;
+  StringVoice voice_[kNumStrings];
+  float f0_[kNumStrings];
   String::Parameters shared_;
   float last_note_, last_accent_, last_harmonics_, last_timbre_, last_morph_;
+  uint8_t active_string_;
   bool cached_;
   
   DISALLOW_COPY_AND_ASSIGN(StringEngine);
 };
+
+// The full arena holds the engine, its scratch and one run of raw output.
+static_assert(sizeof(StringEngine) + StringEngine::kScratchBytes +
+              2 * kStringRunSize * sizeof(float) <= 16384,
+              "string engine, scratch and output must fit the full arena");
 
 }  // namespace plaits
 

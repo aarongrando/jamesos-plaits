@@ -52,10 +52,11 @@ class ParticleEngine : public Engine {
       bool* already_enveloped);
 
  private:
+  void RenderPostFilter(
+      const stmlib::Svf& filter, float* out, size_t size);
+
   Particle particle_[kNumParticles];
   Diffuser diffuser_;
-  // Coefficients only; the integrator states are kept in the two floats.
-  stmlib::Svf post_filter_;
   float post_state_1_;
   float post_state_2_;
   

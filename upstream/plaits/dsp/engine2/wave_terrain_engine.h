@@ -51,7 +51,7 @@ class WaveTerrainEngine : public Engine {
   virtual void LoadUserData(const uint8_t* user_data) {
     // Dropping a custom grid also removes the last interpolation pair.
     // Start the next ramp inside the remaining eight surfaces.
-    if (!user_data && terrain_ > 6.9999f) terrain_ = 6.9999f;
+    if (user_terrain_ && !user_data && terrain_ > 6.9999f) terrain_ = 6.9999f;
     user_terrain_ = reinterpret_cast<const int8_t*>(user_data);
   }
   virtual void Render(const EngineParameters& parameters,
@@ -61,7 +61,18 @@ class WaveTerrainEngine : public Engine {
       bool* already_enveloped);
   
  private:
-  FastSineOscillator path_;
+  // The circular path, and its ramps of frequency and radius.
+  struct Path {
+    float x;
+    float y;
+    float epsilon;
+    float radius;
+  };
+
+  void RenderPath(
+      float frequency, float radius, float* path_x, float* path_y, size_t size);
+
+  Path path_;
   float offset_;
   float terrain_;
   

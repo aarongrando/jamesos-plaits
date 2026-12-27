@@ -47,6 +47,18 @@ PLAITS_COLD_INIT_ATTR void BassDrumEngine::Reset() {
   
 }
 
+PLAITS_COLD_INIT_ATTR void BassDrumEngine::SaveState(SavedState* dest) const {
+  analog_bass_drum_.SaveState(&dest->analog_bass_drum);
+  synthetic_bass_drum_.SaveState(&dest->synthetic_bass_drum);
+  overdrive_.SaveState(&dest->overdrive);
+}
+
+PLAITS_COLD_INIT_ATTR void BassDrumEngine::RestoreState(const SavedState& src) {
+  analog_bass_drum_.RestoreState(src.analog_bass_drum);
+  synthetic_bass_drum_.RestoreState(src.synthetic_bass_drum);
+  overdrive_.RestoreState(src.overdrive);
+}
+
 void BassDrumEngine::Render(
     const EngineParameters& parameters,
     float* out,
@@ -67,12 +79,6 @@ void BassDrumEngine::Render(
   const fm1_drum_profile_scope_t main_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_MAIN, static_cast<uint32_t>(size));
 #endif
-  // OUT is the analog kick and AUX the synthetic one. The kick the caller
-  // does not read is not rendered. When it is read again it starts from
-  // rest, so a note it missed stays silent instead of resuming a held tail.
-  if (parameters.resume & ENGINE_SKIP_OUT) analog_bass_drum_.Init();
-  if (parameters.resume & ENGINE_SKIP_AUX) synthetic_bass_drum_.Init();
-  if (!(parameters.skip & ENGINE_SKIP_OUT)) {
   analog_bass_drum_.Render(
       sustain,
       parameters.trigger & TRIGGER_RISING_EDGE,
@@ -89,35 +95,30 @@ void BassDrumEngine::Render(
       drive,
       out,
       size);
-  }
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(main_scope);
   const fm1_drum_profile_scope_t aux_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_AUX, static_cast<uint32_t>(size));
 #endif
 
-  if (!(parameters.skip & ENGINE_SKIP_AUX)) {
-    uint32_t local_random_state = Random::state();
-    synthetic_bass_drum_.Render(
-        sustain,
-        parameters.trigger & TRIGGER_RISING_EDGE,
-        parameters.accent,
-        f0,
-        parameters.timbre,
-        parameters.morph,
-        sustain
-            ? parameters.harmonics
-            : 0.4f - 0.25f * parameters.morph * parameters.morph,
-        FiniteMin(parameters.harmonics * 2.0f, 1.0f),
-        FiniteMax(parameters.harmonics * 2.0f - 1.0f, 0.0f),
-        aux,
-        size
-        , &local_random_state
-        );
-    Random::Seed(local_random_state);
-  }
-  steady = (parameters.skip & ENGINE_SKIP_AUX) ||
-      synthetic_bass_drum_.at_pitch(f0);
+  uint32_t local_random_state = Random::state();
+  synthetic_bass_drum_.Render(
+      sustain,
+      parameters.trigger & TRIGGER_RISING_EDGE,
+      parameters.accent,
+      f0,
+      parameters.timbre,
+      parameters.morph,
+      sustain
+          ? parameters.harmonics
+          : 0.4f - 0.25f * parameters.morph * parameters.morph,
+      FiniteMin(parameters.harmonics * 2.0f, 1.0f),
+      FiniteMax(parameters.harmonics * 2.0f - 1.0f, 0.0f),
+      aux,
+      size,
+      &local_random_state);
+  Random::Seed(local_random_state);
+  steady = synthetic_bass_drum_.at_pitch(f0);
 
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(aux_scope);

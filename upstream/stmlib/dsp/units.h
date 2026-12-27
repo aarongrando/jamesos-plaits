@@ -34,7 +34,12 @@
 
 namespace stmlib {
 
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+extern float lut_pitch_ratio_high[257];
+void InitPitchRatios();
+#else
 extern const float lut_pitch_ratio_high[257];
+#endif
 extern const float lut_pitch_ratio_low[257];
 
 #if defined(FM1_PLAITS_VCF_RENDER_RAM) && \

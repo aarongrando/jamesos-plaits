@@ -45,13 +45,7 @@
 #include "plaits/dsp/drums/kit_random.h"
 #include "plaits/dsp/noise/random_blocks.h"
 
-#include <float.h>
-
 namespace plaits {
-
-static_assert(sizeof(float) == sizeof(uint32_t) && FLT_RADIX == 2 &&
-                  FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128,
-              "snare reciprocal bit seed requires IEEE-754 binary32");
 
 class SyntheticSnareDrum {
  public:
@@ -75,38 +69,10 @@ class SyntheticSnareDrum {
   }
   
   inline float DistortedSine(float phase) {
-    return DistortedSineImpl<false>(phase);
-  }
-
-  template<bool bounded>
-  __attribute__((always_inline)) inline float DistortedSineImpl(float phase) {
-    float triangle = FiniteMin(phase, 1.0f - phase) * 4.0f - 1.3f;
-    float denominator = 1.0f + __builtin_fabsf(triangle);
-    if (bounded || __builtin_expect(denominator <= 4.0f, 1)) {
-      // The denominator is positive and bounded here. This IEEE-754 bit seed
-      // plus one Newton step gives about 0.255% maximum reciprocal error over
-      // [1, 4]. Keep the exact divide for unusual out-of-range phases.
-      uint32_t bits;
-      __builtin_memcpy(&bits, &denominator, sizeof(bits));
-      bits = 0x7ef311c3u - bits;
-      float reciprocal;
-      __builtin_memcpy(&reciprocal, &bits, sizeof(reciprocal));
-      reciprocal *= 2.0f - denominator * reciprocal;
-      // Keep the rounded Newton result in a register before applying gain.
-      // Reassociation across this point can change the oscillator waveform.
-      __asm__ volatile("" : "+r"(reciprocal));
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      {
-#pragma clang fp reassociate(off)
-        return triangle * (reciprocal + reciprocal);
-      }
-#else
-      return (2.0f * triangle) * reciprocal;
-#endif
-    }
+    const float triangle = FiniteMin(phase, 1.0f - phase) * 4.0f - 1.3f;
     return 2.0f * triangle / (1.0f + __builtin_fabsf(triangle));
   }
-  
+
   void Render(
       bool sustain,
       bool trigger,
@@ -128,6 +94,182 @@ class SyntheticSnareDrum {
     if (sustain) RenderImpl<true, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state, in_blocks);
     else RenderImpl<false, true>(trigger, accent, f0, fm_amount, decay, snappy, out, size, local_random_state, in_blocks);
   }
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  static constexpr float kWordUnit = 4294967296.0f;
+
+  // Low-pass then high-pass noise. The oscillators draw no random number,
+  // so the filters run first and leave their result in the output, in units
+  // of the random words. The filters are linear and far from the subnormal
+  // range, so the power of two passes through every rounding.
+  __attribute__((noinline)) uint32_t RenderSnare(
+      uint32_t rng, float* out, size_t size, bool in_blocks) {
+#pragma clang fp reassociate(off)
+    float r = snare_lp_.r(), g = snare_lp_.g(), h = snare_lp_.h();
+    const stmlib::Svf::History history = snare_lp_.history();
+    float s1 = history.s1 * kWordUnit, s2 = history.s2 * kWordUnit;
+    float hp_g = snare_hp_.g, hp_gi = snare_hp_.gi;
+    float hp_state = snare_hp_.state * kWordUnit;
+    uint32_t multiplier = 1664525u, increment = 1013904223u;
+    float offset = 0.1f * kWordUnit;
+    KeepValue(multiplier, increment, offset);
+    const auto step = [&]() __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+      rng = rng * multiplier + increment;
+      const float noise = static_cast<float>(rng);
+      const float d = g * ((noise - r * s1 - g * s1 - s2) * h);
+      const float bp = d + s1;
+      s1 = d + bp;
+      const float lp = g * bp + s2;
+      s2 = g * bp + lp;
+      const float smooth = (hp_g * lp + hp_state) * hp_gi;
+      const float bright = lp - smooth;
+      hp_state = hp_g * bright + smooth;
+      // The offset of the snare VCA.
+      *out++ = bright + offset;
+    };
+    while (size) {
+      size_t frames = in_blocks ? kBlockSize : size;
+      size -= frames;
+      for (; frames >= 6; frames -= 6) {
+        step();
+        step();
+        step();
+        step();
+        step();
+        step();
+      }
+      while (__builtin_expect(frames != 0, 0)) {
+        step();
+        --frames;
+      }
+      // The other blocks are the analog snare's.
+      if (in_blocks) rng = SkipRandomBlock(rng);
+    }
+    const float scale = 1.0f / kWordUnit;
+    snare_lp_.set_history({s1 * scale, s2 * scale});
+    snare_hp_.state = hp_state * scale;
+    return rng;
+  }
+
+  // The two coupled oscillators, all envelopes and the final mix.
+  __attribute__((noinline)) void RenderDrum(
+      float f0, float fm_amount, float drum_decay, float snare_decay,
+      float fm_decay, float drum_level, float snare_level,
+      float reset_noise_amount, float* out, size_t size) {
+#pragma clang fp reassociate(off)
+    // The reset offset has only three values. Its minimum bounds
+    // both thresholds, including the uncoupled oscillator's wrap.
+    float reset_step = reset_noise_amount * 0.025f;
+    float first_reset = 1.0f - 2.0f * reset_step;
+    float fm_gain = 4.0f * fm_amount;
+    float ratio = 1.47f, one = 1.0f, offset = 0.1f;
+    // The snare arrives in units of the random words. Scale its level
+    // instead, unless a long tail could bring the product to a subnormal.
+    if (snare_amplitude_ + fm_ > 1.0e-25f) {
+      snare_level *= 1.0f / kWordUnit;
+    } else {
+#pragma clang loop unroll(disable)
+      for (size_t i = 0; i < size; ++i) out[i] *= 1.0f / kWordUnit;
+    }
+    // Each distorted sine is 2x / (1 + |x|) with x = 4m - 1.3. Dividing x
+    // and the denominator by four is exact, and so is doubling the gains.
+    float quarter = 0.25f, fold = 1.3f * 0.25f, threshold = 0.03f;
+    float gain_a = 0.60f * 2.0f, gain_b = 0.25f * 2.0f;
+    float lp_g = drum_lp_.g, lp_gi = drum_lp_.gi;
+    KeepValue(reset_step, first_reset, fm_gain, ratio, one, offset);
+    KeepValue(quarter, fold, threshold, gain_a, gain_b, lp_g, lp_gi);
+    KeepValue(f0, drum_decay, snare_decay, fm_decay);
+    KeepValue(drum_level, snare_level);
+    float phase_a = phase_[0], phase_b = phase_[1];
+    float drum_amplitude = drum_amplitude_;
+    float snare_amplitude = snare_amplitude_;
+    float fm = fm_;
+    float low = drum_lp_.state;
+    const auto step = [&](float decay, bool always) __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+      // The envelope for the drum has a very long tail.
+      // The envelope for the snare has a "hold" stage which lasts between
+      // 40 and 70 ms
+      if (always || drum_amplitude > threshold) drum_amplitude *= drum_decay;
+      snare_amplitude *= decay;
+      fm *= fm_decay;
+
+      // The 909 circuit has a funny kind of oscillator coupling - the signal
+      // leaving Q40's collector and resetting all oscillators allow some
+      // intermodulation.
+      const float previous_a = phase_a;
+      const float previous_b = phase_b;
+      const float f = f0 * (one + fm_gain * fm);
+      phase_a += f;
+      phase_b += f * ratio;
+      if (__builtin_expect(
+              phase_a >= first_reset || phase_b >= first_reset, 0)) {
+        ResetPhases(reset_noise_amount > 0.1f, reset_step, previous_a,
+            previous_b, &phase_a, &phase_b);
+      }
+      const float a = FiniteMin(phase_a, one - phase_a) - fold;
+      const float b = FiniteMin(phase_b, one - phase_b) - fold;
+      float drum = a / (quarter + __builtin_fabsf(a)) * gain_a - offset;
+      drum += b / (quarter + __builtin_fabsf(b)) * gain_b;
+      drum *= drum_amplitude * drum_level;
+      const float lp = (lp_g * drum + low) * lp_gi;
+      low = lp_g * (drum - lp) + lp;
+      // It's a snare, it's a drum, it's a snare drum.
+      *out = *out * (snare_amplitude + fm) * snare_level + lp;
+      ++out;
+    };
+    // Below the threshold the drum decays on every other sample, counted
+    // from the end of the call. While the snare is held it decays by one.
+    int hold = hold_counter_;
+    while (size) {
+      size_t n = size;
+      float decay = snare_decay;
+      if (hold) {
+        n = std::min(n, static_cast<size_t>(hold));
+        hold -= static_cast<int>(n);
+        decay = 1.0f;
+      }
+      const size_t end = size - n;
+      while (size != end) {
+        if (__builtin_expect(!(size & 1) && size - end > 1, 1)) {
+          // The pair keeps the same parity until this hold segment ends.
+          do {
+            step(decay, false);
+            step(decay, true);
+            size -= 2;
+          } while (size - end >= 2);
+        } else {
+          --size;
+          step(decay, !(size & 1));
+        }
+      }
+    }
+    hold_counter_ = hold;
+    fm_ = fm;
+    snare_amplitude_ = snare_amplitude;
+    drum_amplitude_ = drum_amplitude;
+    phase_[0] = phase_a;
+    phase_[1] = phase_b;
+    drum_lp_.state = low;
+  }
+
+  static __attribute__((always_inline)) inline void ResetPhases(
+      bool coupled, float reset_step, float previous_a, float previous_b,
+      float* a, float* b) {
+#pragma clang fp reassociate(off)
+    if (coupled) {
+      float reset = previous_a > 0.5f ? -1.0f : 1.0f;
+      reset += previous_b > 0.5f ? -1.0f : 1.0f;
+      reset *= reset_step;
+      if (*a >= 1.0f + reset) *a = 1.0f - *a;
+      if (*b >= 1.0f + reset) *b = 1.0f - *b;
+    } else {
+      if (*a >= 1.0f) *a -= 1.0f;
+      if (*b >= 1.0f) *b -= 1.0f;
+    }
+  }
+#endif
 
   template <bool sustain, bool local_random>
   void RenderImpl(
@@ -181,8 +323,8 @@ class SyntheticSnareDrum {
         !filter_frequency_cached_ || cached_filter_f0_ != f0;
     if (update_filter_frequency) {
       cached_filter_f0_ = f0;
-      snare_hp_.set_f<stmlib::FREQUENCY_FAST>(snare_f_min);
-      drum_lp_.set_f<stmlib::FREQUENCY_FAST>(3.0f * f0);
+      snare_hp_.set_f(snare_f_min);
+      drum_lp_.set_f(3.0f * f0);
       filter_frequency_cached_ = true;
     }
     // The private low-pass coefficients depend only on f0 and snappy.
@@ -212,45 +354,41 @@ class SyntheticSnareDrum {
     const float reset_step = reset_noise_amount * 0.025f;
     const float first_reset = 1.0f - 2.0f * reset_step;
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (local_random && !sustain) {
+      *local_random_state = RenderSnare(
+          *local_random_state, out, size, in_blocks);
+      RenderDrum(f0, fm_amount, drum_decay, snare_decay, fm_decay,
+          drum_level, snare_level, reset_noise_amount, out, size);
+      return;
+    }
+#endif
+
     // The noise filters are independent of the oscillators. Filter into
     // the output buffer first so their state stays out of the drum loop.
     // The oscillator consumes no random draws.
     uint32_t rng = local_random ? *local_random_state : 0;
     float* cursor = out;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Keep both low-pass histories local across the run.
-    stmlib::Svf::Gate low_pass(snare_lp_);
-#endif
     size_t remaining = size;
     while (remaining) {
       size_t frames = in_blocks ? kBlockSize : remaining;
       remaining -= frames;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(2)
-#endif
       while (frames--) {
         const float noise = KitRandomFloat<local_random>(&rng);
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        const float snare = low_pass.Next(noise);
-#else
         const float snare =
             snare_lp_.Process<stmlib::FILTER_MODE_LOW_PASS>(noise);
-#endif
-        *cursor++ = snare_hp_.Process<stmlib::FILTER_MODE_HIGH_PASS>(snare);
+        *cursor++ = snare - snare_hp_.LowPass(snare);
       }
       // The other blocks are the analog snare's.
       if (in_blocks) rng = SkipRandomBlock(rng);
     }
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    low_pass.Save(snare_lp_);
-#endif
     float phase_a = phase_[0];
     float phase_b = phase_[1];
     float drum_amplitude = drum_amplitude_;
     float snare_amplitude = snare_amplitude_;
     float fm_state = fm_;
     int hold_counter = hold_counter_;
-    const auto run = [&](bool held, bool bounded) __attribute__((always_inline)) {
+    const auto run = [&](bool held) __attribute__((always_inline)) {
       while (size--) {
         if (sustain) {
           snare_amplitude = sustain_gain.Next();
@@ -261,7 +399,7 @@ class SyntheticSnareDrum {
           // The envelope for the drum has a very long tail.
           // The envelope for the snare has a "hold" stage which lasts between
           // 40 and 70 ms
-          drum_amplitude *= (bounded || drum_amplitude > 0.03f || !(size & 1))
+          drum_amplitude *= (drum_amplitude > 0.03f || !(size & 1))
               ? drum_decay
               : 1.0f;
           if (!held) {
@@ -299,16 +437,11 @@ class SyntheticSnareDrum {
 
         float drum;
         {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang fp reassociate(off)
-#endif
           drum = -0.1f;
-          drum += (bounded ? DistortedSineImpl<true>(phase_a)
-                           : DistortedSine(phase_a)) * 0.60f;
-          drum += (bounded ? DistortedSineImpl<true>(phase_b)
-                           : DistortedSine(phase_b)) * 0.25f;
+          drum += DistortedSine(phase_a) * 0.60f;
+          drum += DistortedSine(phase_b) * 0.25f;
           drum *= drum_amplitude * drum_level;
-          drum = drum_lp_.Process<stmlib::FILTER_MODE_LOW_PASS>(drum);
+          drum = drum_lp_.LowPass(drum);
         }
 
         float snare = *out;
@@ -319,28 +452,11 @@ class SyntheticSnareDrum {
     };
     // A full block inside the hold stage has constant snare amplitude.
     // Leave the drum and FM envelopes running for every sample.
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // FM starts at one and only decays. The larger phase step is at
-    // most 0.05 * 5 * 1.47 = 0.3675. A reset threshold in [0.95, 1.05]
-    // keeps both phases in [-0.42, 1.05] after wrapping or reflection,
-    // so the distorted sine denominator remains below four. Also
-    // 0.04 * 0.99^24, 0.05 * 0.99^48 and 0.12 * 0.99^132 exceed the decay
-    // threshold of 0.03, including binary32 rounding.
-    if (!sustain && hold_counter >= static_cast<int>(size) &&
-        f0 > 0.0f && f0 <= 0.05f && fm_amount <= 1.0f &&
-        phase_a >= -0.42f && phase_b >= -0.42f &&
-        phase_a <= 1.05f && phase_b <= 1.05f &&
-        drum_amplitude >= (size <= 24 ? 0.04f : size <= 48 ? 0.05f : 0.12f) &&
-        size <= 132 && drum_decay >= 0.99f) {
-      hold_counter -= static_cast<int>(size);
-      run(true, true);
-#else
     if (!sustain && hold_counter >= static_cast<int>(size)) {
       hold_counter -= static_cast<int>(size);
-      run(true, false);
-#endif
+      run(true);
     } else {
-      run(false, false);
+      run(false);
     }
     hold_counter_ = hold_counter;
     fm_ = fm_state;
@@ -351,7 +467,67 @@ class SyntheticSnareDrum {
     if (local_random) *local_random_state = rng;
   }
 
+  // What a snare carries from one render to the next. The coefficients are
+  // recomputed by the next render, and the sustain gain is never used.
+  struct SavedState {
+    float phase[2];
+    float drum_amplitude;
+    float snare_amplitude;
+    float fm;
+    int32_t hold_counter;
+    float drum_lp;
+    float snare_hp;
+    stmlib::Svf::History snare_lp;
+  };
+
+  void SaveState(SavedState* dest) const {
+    dest->phase[0] = phase_[0];
+    dest->phase[1] = phase_[1];
+    dest->drum_amplitude = drum_amplitude_;
+    dest->snare_amplitude = snare_amplitude_;
+    dest->fm = fm_;
+    dest->hold_counter = hold_counter_;
+    dest->drum_lp = drum_lp_.state;
+    dest->snare_hp = snare_hp_.state;
+    dest->snare_lp = snare_lp_.history();
+  }
+
+  // Call after Init.
+  void RestoreState(const SavedState& src) {
+    phase_[0] = src.phase[0];
+    phase_[1] = src.phase[1];
+    drum_amplitude_ = src.drum_amplitude;
+    snare_amplitude_ = src.snare_amplitude;
+    fm_ = src.fm;
+    hold_counter_ = src.hold_counter;
+    drum_lp_.state = src.drum_lp;
+    snare_hp_.state = src.snare_hp;
+    snare_lp_.set_history(src.snare_lp);
+  }
+
  private:
+  // stmlib::OnePole with its coefficients and history within reach.
+  struct Pole {
+    float g;
+    float gi;
+    float state;
+
+    void Init() {
+      g = stmlib::OnePole::tan<stmlib::FREQUENCY_DIRTY>(0.01f);
+      gi = stmlib::PositiveReciprocal(1.0f + g);
+      state = 0.0f;
+    }
+    inline void set_f(float f) {
+      g = stmlib::OnePole::tan<stmlib::FREQUENCY_FAST>(f);
+      gi = stmlib::PositiveReciprocal(1.0f + g);
+    }
+    inline float LowPass(float in) {
+      const float lp = (g * in + state) * gi;
+      state = g * (in - lp) + lp;
+      return lp;
+    }
+  };
+
   float phase_[2];
   float drum_amplitude_;
   float snare_amplitude_;
@@ -359,8 +535,8 @@ class SyntheticSnareDrum {
   float sustain_gain_;
   int hold_counter_;
   
-  stmlib::OnePole drum_lp_;
-  stmlib::OnePole snare_hp_;
+  Pole drum_lp_;
+  Pole snare_hp_;
   stmlib::Svf snare_lp_;
   float cached_decay_;
   float cached_fm_amount_;

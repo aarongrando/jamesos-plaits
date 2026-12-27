@@ -73,10 +73,10 @@ class Overdrive {
 #pragma clang fp reassociate(off)
           while (frames--) {
             const float x = pre * *in_out;
-            const float sq = x * x;
+            // Keep the two denominator multiplies in SoftLimit order.
             const float sample = __builtin_expect(__builtin_fabsf(x) > 3.0f, 0)
                 ? __builtin_copysignf(1.0f, x)
-                : (x * (sq + 27.0f)) / (9.0f * sq + 27.0f);
+                : (x * (27.0f + x * x)) / (27.0f + 9.0f * x * x);
             *in_out++ = sample * post;
           }
         };
@@ -123,6 +123,22 @@ class Overdrive {
     }
   }
   
+  // The gains glide from their values at the end of the previous block.
+  struct SavedState {
+    float pre_gain;
+    float post_gain;
+  };
+
+  void SaveState(SavedState* dest) const {
+    dest->pre_gain = pre_gain_;
+    dest->post_gain = post_gain_;
+  }
+
+  void RestoreState(const SavedState& src) {
+    pre_gain_ = src.pre_gain;
+    post_gain_ = src.post_gain;
+  }
+
  private:
   float pre_gain_;
   float post_gain_;

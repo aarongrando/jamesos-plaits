@@ -101,8 +101,8 @@ int plaits_split_state_init(void *header, uint32_t header_bytes, void *arena, ui
                             uint32_t model, uint32_t seed);
 extern const uint32_t plaits_state_header_bytes;
 #endif
-/* Optionally allocate and initialize the selected engine before the first
- * note render. */
+/* Optionally initialize the selected engine before the first render.
+ * Once audio has started, only a render can change the active engine. */
 void plaits_prepare_model(void *state, uint32_t model);
 void plaits_note_on(void *state, uint32_t model, int32_t pitch_q7,
                     uint16_t timbre_q15, uint16_t morph_q15,

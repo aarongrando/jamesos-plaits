@@ -85,6 +85,28 @@ class Envelope {
     linear_release_ = false;
   }
 
+  // What outlives a patch change. Set() supplies everything else.
+  struct State {
+    float phase;
+    float start;
+    uint8_t stage;
+  };
+
+  PLAITS_COLD_INIT_ATTR inline void SaveState(State* dest) const {
+    dest->phase = phase_;
+    dest->start = start_;
+    dest->stage = stage_;
+  }
+
+  // Call Set() before the next Render().
+  PLAITS_COLD_INIT_ATTR inline void RestoreState(const State& src) {
+    phase_ = src.phase;
+    start_ = src.start;
+    stage_ = src.stage;
+    steady_gate_ = kMoving;
+    linear_release_ = false;
+  }
+
   // Directly copy the variables.
   void Set(const float increment[num_stages], const float level[num_stages]) {
     std::copy(&increment[0], &increment[num_stages], &increment_[0]);
@@ -123,6 +145,44 @@ class Envelope {
     return value(stage, t * increment_[stage], PREVIOUS_LEVEL);
   }
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Voice reads an envelope in its linear release directly, along with its
+  // other controls. The first word holds stage_, steady_gate_ and then
+  // linear_release_.
+  enum LinearRelease {
+    LINEAR_RELEASE_FLAG = 0x10000,
+    LINEAR_RELEASE_PHASE = 4,
+    LINEAR_RELEASE_START = 8,
+    LINEAR_RELEASE_SLOPE = 12
+  };
+
+  __attribute__((always_inline)) inline int32_t phase_bits() const {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+    static_assert(
+        __builtin_offsetof(Envelope, steady_gate_) == 1 &&
+        __builtin_offsetof(Envelope, linear_release_) == 2 &&
+        __builtin_offsetof(Envelope, phase_) == LINEAR_RELEASE_PHASE &&
+        __builtin_offsetof(Envelope, start_) == LINEAR_RELEASE_START &&
+        __builtin_offsetof(Envelope, cached_value_) == LINEAR_RELEASE_SLOPE &&
+        sizeof(bool) == 1, "layout used by Voice");
+#pragma clang diagnostic pop
+    int32_t bits;
+    __builtin_memcpy(&bits, &phase_, sizeof bits);
+    return bits;
+  }
+
+  inline float release_increment() const {
+    return increment_[num_stages - 1];
+  }
+
+  // Render<true>() after excluding a steady gate or continuing linear release.
+  __attribute__((always_inline)) inline float RenderMoving(
+      bool gate, float rate, float ad_scale, float release_scale) {
+    return Advance(gate, rate, ad_scale, release_scale);
+  }
+#endif
+
   inline float Render(bool gate) {
     return Render(gate, 1.0f, 1.0f, 1.0f);
   }
@@ -139,7 +199,7 @@ class Envelope {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     if (__builtin_expect(!gate && linear_release_, 1)) {
       const float p = phase_ + increment_[num_stages - 1] * rate * release_scale;
-      if (__builtin_expect(p < 1.0f, reshape_ascending_segments)) {
+      if (__builtin_expect(p < 1.0f, 1)) {
         phase_ = p;
         return p * cached_value_ + start_;
       }
@@ -159,6 +219,23 @@ class Envelope {
         return cached_value_;
       }
     }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Keep the registers of the moving stages out of the caller's loop.
+    if (forward) return Advance(gate, rate, ad_scale, release_scale);
+#endif
+    return AdvanceInline(gate, rate, ad_scale, release_scale);
+  }
+
+ private:
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((noinline)) float Advance(
+      bool gate, float rate, float ad_scale, float release_scale) {
+    return AdvanceInline(gate, rate, ad_scale, release_scale);
+  }
+#endif
+
+  __attribute__((always_inline)) inline float AdvanceInline(
+      bool gate, float rate, float ad_scale, float release_scale) {
     if (gate) {
       if (stage_ == num_stages - 1) {
         start_ = value();
@@ -197,7 +274,6 @@ class Envelope {
     return result;
   }
   
- private:
   inline float value() {
     return value(stage_, phase_, start_);
   }

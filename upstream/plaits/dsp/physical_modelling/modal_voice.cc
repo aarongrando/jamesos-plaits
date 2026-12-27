@@ -49,7 +49,7 @@ void ModalVoice::Init() {
   resonator_.Init(0.015f, kMaxNumModes);
 }
 
-void ModalVoice::Render(
+PLAITS_MODAL_SMALL void ModalVoice::Render(
     bool sustain,
     bool trigger,
     float accent,
@@ -63,7 +63,8 @@ void ModalVoice::Render(
     float* temp,
     float* out,
     float* aux,
-    size_t size) {
+    size_t size,
+    const StructureRamp* ramp) {
   // Out of line, so the engine's constant does not reach here; drop the
   // unreachable sustain (unpatched trigger) exciter (plaits_config.h).
   sustain = false;
@@ -97,28 +98,52 @@ void ModalVoice::Render(
 #endif
   
   // Synthesize excitation signal.
-  if (sustain) {
-    const float dust_f = 0.00005f + 0.99995f * density * density;
-    for (size_t i = 0; i < size; ++i) {
-      temp[i] = Dust(dust_f) * (4.0f - dust_f * 3.0f) * accent;
-    }
-  } else {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(8)
-#endif
-    for (size_t i = 0; i < size; ++i) temp[i] = 0.0f;
-    if (trigger) {
-      const float attenuation = 1.0f - damping * 0.5f;
-      const float amplitude = (0.12f + 0.08f * accent) * attenuation;
-      temp[0] = amplitude * SemitonesToRatio(cutoff * cutoff * 24.0f) / cutoff;
-    }
+  float impulse = 0.0f;
+  if (trigger && !sustain) {
+    const float attenuation = 1.0f - damping * 0.5f;
+    const float amplitude = (0.12f + 0.08f * accent) * attenuation;
+    impulse = amplitude * SemitonesToRatio(cutoff * cutoff * 24.0f) / cutoff;
   }
   // A click-free block into a filter at rest stays zero: skip the filter.
-  if (sustain || trigger || !excitation_filter_.IsZeroTptState()) {
-    const float one = 1.0f;
-    excitation_filter_.Process<FILTER_MODE_LOW_PASS, false>(
-        &cutoff, &q, &one, temp, temp, size);
+#if PLAITS_RESONATOR_BLOCK_KERNELS
+  const bool filter = true;
+#else
+  const bool filter = sustain || trigger || !excitation_filter_.IsZero();
+#endif
+  if (filter) {
+    excitation_filter_.Set(0, cutoff, q, 1.0f);
   }
+#if PLAITS_RESONATOR_BLOCK_KERNELS
+  // The resonator renders the click with whole control intervals.
+  ResonatorSvf<1>* exciter = &excitation_filter_;
+  if (aux || !size || size % kBlockSize) {
+#pragma clang loop unroll(disable)
+    for (size_t i = 0; i < size; ++i) {
+      temp[i] = 0.0f;
+      // The caller has cleared overlapping outputs.
+      if (!aux) out[i] = 0.0f;
+    }
+    if (trigger && size) temp[0] = impulse;
+    exciter->Process<FILTER_MODE_LOW_PASS, false, 1>(0, temp, temp, size);
+    exciter = nullptr;
+  }
+#else
+  {
+    if (sustain) {
+      const float dust_f = 0.00005f + 0.99995f * density * density;
+      for (size_t i = 0; i < size; ++i) {
+        temp[i] = Dust(dust_f) * (4.0f - dust_f * 3.0f) * accent;
+      }
+    } else {
+      for (size_t i = 0; i < size; ++i) temp[i] = 0.0f;
+      if (trigger) temp[0] = impulse;
+    }
+    if (filter) {
+      excitation_filter_.Process<FILTER_MODE_LOW_PASS, false, 1>(
+          0, temp, temp, size);
+    }
+  }
+#endif
 
 #if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
   if (profile) {
@@ -131,6 +156,7 @@ void ModalVoice::Render(
 #endif
   // A null aux means temp already points to the auxiliary output.
   if (aux) {
+#pragma clang loop unroll(disable)
     for (size_t i = 0; i < size; ++i) {
       aux[i] += temp[i];
     }
@@ -146,7 +172,13 @@ void ModalVoice::Render(
   }
 #endif
   
-  resonator_.Process(f0, structure, brightness, damping, temp, out, size);
+#if PLAITS_RESONATOR_BLOCK_KERNELS
+  resonator_.ProcessBlocks(
+      f0, structure, brightness, damping, exciter, impulse, temp, out, size,
+      ramp);
+#else
+  resonator_.Process(f0, structure, brightness, damping, temp, out, size, ramp);
+#endif
 
 #if BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
   if (profile) {

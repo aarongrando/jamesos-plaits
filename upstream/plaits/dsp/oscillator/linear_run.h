@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT
  *
- * Straight stretches of a piecewise linear oscillator. With its controls held
- * the output between two edges is a line, so a frame costs one addition. */
+ * Phase and control helpers for piecewise linear oscillators. */
 
 #ifndef PLAITS_DSP_OSCILLATOR_LINEAR_RUN_H_
 #define PLAITS_DSP_OSCILLATOR_LINEAR_RUN_H_
@@ -27,6 +26,14 @@ static inline __attribute__((always_inline)) uint32_t FloatBits(float x) {
   return bits;
 }
 
+// A stationary first step means every following addition stalls too.
+// A tolerance on the target can instead freeze a slowly moving phase.
+static inline __attribute__((always_inline)) bool RampHolds(
+    float current, float target, size_t size) {
+  const float first = current + (target - current) / static_cast<float>(size);
+  return FloatBits(first) == FloatBits(current);
+}
+
 // The value after n rounded additions of a positive increment. All of them
 // add the same amount while the phase stays inside one binade: a tie can
 // only change the parity, hence the amount, of the first one.
@@ -47,66 +54,6 @@ static inline __attribute__((always_inline)) float AdvancePhase(
 #pragma clang fp reassociate(off)
 #endif
     phase += increment;
-  }
-  return phase;
-}
-
-// Write, or add, (phase - base) * gain + offset for n frames from the given
-// phase on. Returns the phase after them. The line restarts from the phase
-// every twelve frames, which bounds the rounding of its additions.
-template<bool add>
-static __attribute__((always_inline)) float RenderLine(
-    float phase, float increment, float base, float gain, float offset,
-    float* out, size_t n) {
-  while (n) {
-    float next = RoundedSum(phase, increment);
-    const float step = RoundedSum(next, increment) - next;
-    float value = (phase - base) * gain + offset;
-    const float slope = step * gain;
-    if (n >= 12) {
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-      for (size_t i = 0; i < 12; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-        out[i] = add ? out[i] + value : value;
-        value += slope;
-      }
-      out += 12;
-      n -= 12;
-      const float end = next + step * 11.0f;
-      if (!((FloatBits(phase) ^ FloatBits(end)) >> 23)) {
-        phase = end;
-      } else {
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-        for (size_t i = 0; i < 11; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-          next += increment;
-        }
-        phase = next;
-      }
-    } else {
-      phase = next;
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-      while (true) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-        *out = add ? *out + value : value;
-        ++out;
-        value += slope;
-        if (!--n) break;
-        phase += increment;
-      }
-    }
   }
   return phase;
 }

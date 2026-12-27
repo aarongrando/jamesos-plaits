@@ -79,13 +79,18 @@ class Algorithms {
     FEEDBACK_SOURCE_FLAG = 0x40,
   };
   
+#if FM1_FM_R3_KERNELS
+  typedef fm::RenderCall RenderCall;
+#else
   struct RenderCall {
     RenderFn render_fn;
     // Each call covers at most six operators and indexes four buses.
     uint8_t n;
     uint8_t input_index;
     uint8_t output_index;
+    uint8_t stride;  // n * 8, the size of n operators.
   };
+#endif
   
   PLAITS_COLD_INIT_ATTR inline void Init() {
     for (int i = 0; i < NUM_ALGORITHMS; ++i) {
@@ -168,6 +173,9 @@ class Algorithms {
           RenderCall* call = &render_call_[algorithm][i];
           call->render_fn = fn;
           call->n = n;
+#if !FM1_FM_R3_KERNELS
+          call->stride = n * sizeof(Operator);
+#endif
           call->input_index = (opcode & SOURCE_MASK) >> 4;
           call->output_index = out_opcode & DESTINATION_MASK;
           // printf("  Algo %02d. Op %d uses renderer (%d, %d, %d)\n",

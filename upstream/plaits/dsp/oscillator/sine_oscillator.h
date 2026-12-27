@@ -99,7 +99,7 @@ template<bool native_fraction = false>
 inline __attribute__((always_inline)) float SinePhaseWord(uint32_t phase) {
   uint32_t integral = phase >> (32 - kSineLUTBits);
 #if defined(FM1_DEVICE) && FM1_SIX_OP_SINE_SLOPE_TABLE
-  // Keep the 9-bit index for R3 scaled loads from both tables.
+  // Keep the nine-bit index separate from the fractional phase.
   __asm__("" : "+r"(integral));
 #endif
   float fraction_bits;
@@ -114,6 +114,11 @@ inline __attribute__((always_inline)) float SinePhaseWord(uint32_t phase) {
   {
     fraction_bits = static_cast<float>(phase << kSineLUTBits);
   }
+#if FM1_PLAITS_SINE_PAIRS
+  const float* pair = fm1_sine_pairs + 2 * integral;
+  __asm__("" : "+r"(pair));
+  return pair[0] + pair[1] * fraction_bits;
+#else
   float a = lut_sine[integral];
 #if FM1_SIX_OP_SINE_SLOPE_TABLE
 #if FM1_SIX_OP_SINE_SLOPE_TEST
@@ -131,6 +136,7 @@ inline __attribute__((always_inline)) float SinePhaseWord(uint32_t phase) {
 #else
   float b = lut_sine[integral + 1];
   return a + (b - a) * (fraction_bits / 4294967296.0f);
+#endif
 #endif
 }
 

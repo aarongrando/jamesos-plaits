@@ -72,11 +72,19 @@ class StringMachineEngine : public Engine {
   };
   MixSvf svf_[2];
   
+  // Compute what depends only on the chord, the pitch and the timbre.
+  void SetChordPitchAndTimbre(const EngineParameters& parameters);
+  void FilterAndMix(float* out, float* aux, size_t size);
+
   bool settled_;
-  float settled_note_;
-  float settled_morph_;
-  int settled_chord_;
   float morph_lp_;
+  float harmonics_;
+  float note_;
+  float timbre_;
+  float f0_;
+  // The pitch, the level and the voice of each note stay until the next
+  // change. Each block fills in where they go. They lie beside the delay.
+  StringSynthOscillator::Note* notes_;
   
   DISALLOW_COPY_AND_ASSIGN(StringMachineEngine);
 };

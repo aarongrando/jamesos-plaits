@@ -65,9 +65,24 @@ extern const uint8_t syx_bank_1[];
 extern const uint8_t syx_bank_2[];
 #endif
 extern const float lut_sine[];
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_SIX_OP_SINE_SLOPE_TABLE && FM1_PLAITS_SCALE_SINE_SLOPES && \
+    !FM1_SIX_OP_SINE_SLOPE_TEST
+#define FM1_PLAITS_SINE_PAIRS 1
+#else
+#define FM1_PLAITS_SINE_PAIRS 0
+#endif
 #if FM1_SIX_OP_SINE_SLOPE_TABLE
-/* Read-only after fm1_plaits_waves_init completes before audio workers start. */
+// Read-only once fm1_plaits_waves_init has run, before audio workers start.
+#if FM1_PLAITS_SINE_PAIRS
+extern float fm1_sine_pairs[1024];
+struct FoldPair { float a, b_neg; };
+extern FoldPair fold_main[513];
+extern float fold_a[258];
+extern float fold_b[513];
+#else
 extern float fm1_sine_slopes[512];
+#endif
 #if FM1_SIX_OP_SINE_SLOPE_TEST
 extern uint32_t fm1_sine_slopes_test_enabled;
 #endif
@@ -80,7 +95,11 @@ extern const float lut_svf_shift[];
 extern const float lut_4x_downsampler_fir[];
 extern const int16_t lut_ws_inverse_tan[];
 extern const int16_t lut_ws_inverse_sin[];
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+extern int16_t lut_ws_linear[257];
+#else
 extern const int16_t lut_ws_linear[];
+#endif
 extern const int16_t lut_ws_bump[];
 extern const int16_t lut_ws_double_bump[];
 extern const int8_t lut_lpc_excitation_pulse[];

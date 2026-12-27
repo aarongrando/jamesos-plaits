@@ -30,6 +30,25 @@
 
 namespace stmlib {
 
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+float lut_pitch_ratio_high[257];
+
+__attribute__((minsize)) void InitPitchRatios() {
+  // All octaves use the same twelve significands. The final guard
+  // entry is zero in the original 257-element array.
+  static const float first_octave[12] = {
+   6.151958251e-04,  6.517772725e-04,  6.905339660e-04,  7.315952524e-04,
+   7.750981699e-04,  8.211879055e-04,  8.700182794e-04,  9.217522585e-04,
+   9.765625000e-04,  1.034631928e-03,  1.096154344e-03,  1.161335073e-03,
+  };
+#pragma clang loop unroll(disable)
+  for (size_t i = 0; i < 12; ++i) lut_pitch_ratio_high[i] = first_octave[i];
+#pragma clang loop unroll(disable)
+  for (size_t i = 12; i < 256; ++i) {
+    lut_pitch_ratio_high[i] = 2.0f * lut_pitch_ratio_high[i - 12];
+  }
+}
+#else
 /* extern */
 const float lut_pitch_ratio_high[] = {
    6.151958251e-04,  6.517772725e-04,  6.905339660e-04,  7.315952524e-04,
@@ -97,6 +116,7 @@ const float lut_pitch_ratio_high[] = {
    1.024000000e+03,  1.084890209e+03,  1.149401137e+03,  1.217748086e+03,
    1.290159155e+03,  1.366876011e+03,  1.448154688e+03,  1.534266447e+03,
 };
+#endif
 
 /* extern */
 const float lut_pitch_ratio_low[] = {

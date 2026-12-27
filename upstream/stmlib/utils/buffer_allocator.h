@@ -54,14 +54,31 @@ class BufferAllocator {
   
   template<typename T>
   inline T* Allocate(size_t size) {
+    return static_cast<T*>(AllocateBytes(size, sizeof(T), alignof(T)));
+  }
+
+  inline void Free() {
+    next_ = buffer_;
+    free_ = size_;
+  }
+
+  inline size_t free() const { return free_; }
+
+ private:
+  // One copy serves every type. Engines only allocate while they initialize.
+#if defined(__clang__)
+  __attribute__((minsize, noinline))
+#elif defined(__GNUC__)
+  __attribute__((noinline))
+#endif
+  void* AllocateBytes(size_t count, size_t item_size, size_t alignment) {
     if (!next_) return NULL;
-    const size_t alignment = alignof(T);
     const size_t padding = (alignment -
         reinterpret_cast<uintptr_t>(next_) % alignment) % alignment;
-    if (padding <= free_ && size <= (free_ - padding) / sizeof(T)) {
-      const size_t size_bytes = sizeof(T) * size;
+    if (padding <= free_ && count <= (free_ - padding) / item_size) {
+      const size_t size_bytes = item_size * count;
       next_ += padding;
-      T* start = static_cast<T*>(static_cast<void*>(next_));
+      void* start = next_;
       next_ += size_bytes;
       free_ -= padding + size_bytes;
       return start;
@@ -69,15 +86,7 @@ class BufferAllocator {
       return NULL;
     }
   }
-  
-  inline void Free() {
-    next_ = buffer_;
-    free_ = size_;
-  }
-  
-  inline size_t free() const { return free_; }
 
- private:
   uint8_t* next_;
   uint8_t* buffer_;
   size_t free_;

@@ -32,6 +32,9 @@
 
 #include "plaits/resources.h"
 #include "plaits_host.h"
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+#include "stmlib/dsp/units.h"
+#endif
 /* (the fast-constant and Braids wavetable hooks come from the port header) */
 #if FM1_PLAITS_PACK_SINE
 #include <string.h>
@@ -44,6 +47,23 @@
 #endif
 
 namespace plaits {
+
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+// Use the padding before the 4096-byte boundary of the sine table.
+#if defined(FM1_DEVICE)
+__attribute__((section(".pool.fm1_linear"), aligned(4)))
+#endif
+int16_t lut_ws_linear[257];
+#endif
+
+#if FM1_PLAITS_SINE_PAIRS
+// R3 selects a pair by replacing address bits 3 to 11. Allocate the
+// aligned array before the large wave bank to keep padding out of the pool.
+#if defined(FM1_DEVICE)
+__attribute__((section(".pool.fm1_sine_pairs")))
+#endif
+__attribute__((aligned(4096))) float fm1_sine_pairs[1024];
+#endif
 
 #if FM1_PLAITS_PACK_SYX
 #if defined(FM1_DEVICE) && FM1_PLAITS_SYX_DECODE_TO_BSS
@@ -3895,6 +3915,7 @@ const int16_t lut_ws_inverse_sin[] = {
    29060,  29561,  30153,  30921,
    32767,
 };
+#if !FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
 const int16_t lut_ws_linear[] = {
   -32767, -32511, -32255, -31999,
   -31743, -31487, -31231, -30975,
@@ -3962,6 +3983,7 @@ const int16_t lut_ws_linear[] = {
    31743,  31999,  32255,  32511,
    32767,
 };
+#endif
 const int16_t lut_ws_bump[] = {
        0,    -36,   -150,   -348,
     -636,  -1017,  -1496,  -2074,
@@ -10657,19 +10679,57 @@ static_assert(LUT_SINE_SIZE == 641, "sine pack payload is for 641 samples");
 #if FM1_SIX_OP_SINE_SLOPE_TEST
 uint32_t fm1_sine_slopes_test_enabled = 1u;
 #endif
-#if defined(FM1_DEVICE)
+#if FM1_PLAITS_SINE_PAIRS
+// The two boards have different amounts free in the general RAM and
+// buffer pool. Both calculate the exact same coefficients once at boot.
+#if defined(BR_PRODUCT_SMK37) && BR_PRODUCT_SMK37
+FoldPair fold_main[513];
+#else
+FoldPair fold_main[513] FM1_PLAITS_WAVE_POOL_ATTR;
+#endif
+float fold_b[513] FM1_PLAITS_WAVE_POOL_ATTR;
+float fold_a[258];
+// The doubled Hermite coefficients used by FoldHermite. Keep the
+// subtraction and addition order even under the device's FP settings.
+static FM1_PLAITS_RESOURCE_INIT_ATTR FoldPair FoldCoefficients(
+    const float* table) {
+#pragma clang fp reassociate(off)
+  const float x0 = table[1];
+  const float v = 2.0f * (x0 - table[2]);
+  const float c = table[2] - table[0];
+  const float w = c + v;
+  const float a = w + v + (table[3] - x0);
+  return {a, w + a};
+}
+#elif defined(FM1_DEVICE)
 float fm1_sine_slopes[512] __attribute__((section(".bss.fm1_sine_slopes"), aligned(4), used));
 #else
 float fm1_sine_slopes[512];
 #endif
-// The low 23 phase bits are shifted left by nine before conversion to
-// float. Move the exact power-of-two normalization to table setup. Both
-// the differences and the scaled differences are normal or zero.
+
 static FM1_PLAITS_RESOURCE_INIT_ATTR void fm1_lut_sine_slopes_init() {
+#if FM1_PLAITS_SINE_PAIRS
+  for (size_t i = 0; i < 513; ++i) {
+    fold_main[i] = FoldCoefficients(lut_fold + i);
+    const FoldPair p = FoldCoefficients(lut_fold_2 + i);
+    // On this table the rounded cubic term is the same at i and 509-i.
+    // Keep the upper half and the three stencils at the right edge.
+    if (i >= 255) fold_a[i - 255] = p.a;
+    fold_b[i] = p.b_neg;
+  }
+#endif
+  // The low 23 phase bits are shifted left by nine before conversion to
+  // float. The differences and their scaled values are normal or zero.
   for (uint32_t i = 0u; i < 512u; ++i) {
-    fm1_sine_slopes[i] = lut_sine[i + 1u] - lut_sine[i];
+    float step = lut_sine[i + 1u] - lut_sine[i];
 #if FM1_PLAITS_SCALE_SINE_SLOPES
-    fm1_sine_slopes[i] *= 1.0f / 4294967296.0f;
+    step *= 1.0f / 4294967296.0f;
+#endif
+#if FM1_PLAITS_SINE_PAIRS
+    fm1_sine_pairs[2 * i] = lut_sine[i];
+    fm1_sine_pairs[2 * i + 1] = step;
+#else
+    fm1_sine_slopes[i] = step;
 #endif
   }
 }
@@ -10857,6 +10917,15 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
   crc ^= 0xffffffffu;
   if (crc32_out) *crc32_out = crc;
   if (crc != FM1_PLAITS_WAVES_PACKED_CRC32) return 0;
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+  stmlib::InitPitchRatios();
+  // The linear waveshaper is a signed ramp scaled by 32767. Halfway
+  // values round away from zero, including both quarter points.
+#pragma clang loop unroll(disable)
+  for (int i = -128; i <= 128; ++i) {
+    plaits::lut_ws_linear[i + 128] = i * 256 + (i < -64) - (i > 64);
+  }
+#endif
 #if FM1_PLAITS_PACK_SYX
   if (!plaits::fm1_plaits_syx_init()) return 0;
 #endif

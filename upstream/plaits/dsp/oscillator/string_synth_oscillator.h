@@ -8,10 +8,10 @@
 // to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 // copies of the Software, and to permit persons to whom the Software is
 // furnished to do so, subject to the following conditions:
-// 
+//
 // The above copyright notice and this permission notice shall be included in
 // all copies or substantial portions of the Software.
-// 
+//
 // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -19,7 +19,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
-// 
+//
 // See http://creativecommons.org/licenses/MIT/ for more information.
 //
 // -----------------------------------------------------------------------------
@@ -38,13 +38,10 @@
 #ifndef PLAITS_DSP_OSCILLATOR_STRING_SYNTH_OSCILLATOR_H_
 #define PLAITS_DSP_OSCILLATOR_STRING_SYNTH_OSCILLATOR_H_
 
-#include <algorithm>
-
 #include "stmlib/dsp/dsp.h"
 #include "stmlib/dsp/polyblep.h"
 
 #include "plaits/dsp/dsp.h"
-#include "plaits/dsp/oscillator/linear_run.h"
 
 namespace plaits {
 
@@ -52,59 +49,49 @@ class StringSynthOscillator {
  public:
   StringSynthOscillator() { }
   ~StringSynthOscillator() { }
-  
+
   inline void Init() {
     phase_ = 0.0f;
-    carry_ = 0.0f;
-    
+    next_sample_ = 0.0f;
     frequency_ = 0.001f;
-    levels_ = Levels();
+    a_ = b_ = c_ = d_ = 0.0f;
   }
 
-  // The sum of the four saws is a line that rises by level per unit of phase,
-  // with a step down on each of the eight edges of a period. The steps only
-  // have four heights: one for the odd edges, one for the second and sixth,
-  // one for the fourth and one for the last. The eight add up to 8 * level,
-  // which gives the last height.
-  struct Levels {
-    float height[3];
-    float level;
-
-    inline float Height(int edge) const {
-      return edge == 8
-          ? 8.0f * level - 4.0f * height[0] - 2.0f * height[1] - height[2]
-          : height[__builtin_ctz(edge)];
-    }
-  };
-  
-  // The notes share a registration but have different gains. Shifting
-  // by octaves slides the lower three coefficients down the array. The
-  // last saw has no paired square above it, so save its three possible
-  // shifted coefficients separately.
   struct Drawbars {
-    Levels levels;
-    float saw[3];
+    float saw[4];
     float top[3];
-
-    // The saws have gains of 0.25, 0.5, 1 and 2 times these coefficients.
-    static inline void SetLevels(
-        float saw_8, float saw_4, float saw_2, float saw_1, Levels* levels) {
-      levels->height[0] = 2.0f * saw_1;
-      levels->height[1] = 2.0f * (saw_1 + saw_2);
-      levels->height[2] = 2.0f * (saw_1 + saw_2 + saw_4);
-      levels->level = 0.25f * saw_8 + 0.5f * saw_4 + saw_2 + 2.0f * saw_1;
-    }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Notes that start a block with the same gains share their ramps. The
+    // key holds the bits of the note gain, or kNoRamp. After the ramp come
+    // the four final gains. The steps are only kept for the lower saws, in
+    // case Replay needs them. The last four levels are those of a note that
+    // has moved down by some octaves.
+    static const uint32_t kNoRamp = ~0u;
+    mutable uint32_t key = kNoRamp;
+    mutable float start[4];
+    mutable uint32_t saws;
+    mutable float ramp[48 + 4], step[3], shifted[4];
+#endif
 
     __attribute__((always_inline)) inline void Interpolate(
         float index, const float table[][6]) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      key = kNoRamp;
+#endif
       MAKE_INTEGRAL_FRACTIONAL(index);
+      const float* row = table[index_integral];
       float registration[6];
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Both rows lie within reach of the short loads that share packets.
+      __asm__("" : "+w"(row));
 #pragma clang loop unroll(full)
 #endif
       for (int i = 0; i < 6; ++i) {
-        float a = table[index_integral][i];
-        float b = table[index_integral + 1][i];
+        float a = row[i];
+        float b = row[i + 6];
         registration[i] = a + (b - a) * index_fractional;
       }
       top[0] = registration[4] - registration[3];
@@ -113,323 +100,1570 @@ class StringSynthOscillator {
       saw[0] = registration[0] + 2.0f * registration[1];
       saw[1] = top[1] + 2.0f * registration[3];
       saw[2] = top[0] + 2.0f * registration[5];
-      SetLevels(saw[0], saw[1], saw[2], -registration[5], &levels);
-    }
-
-    // The levels one to three octaves down.
-    __attribute__((noinline)) void Shift(int octaves, Levels* shifted) const {
-      SetLevels(0.0f, octaves == 1 ? saw[0] : 0.0f,
-                octaves == 1 ? saw[1] : octaves == 2 ? saw[0] : 0.0f,
-                top[octaves - 1], shifted);
+      saw[3] = -registration[5];
     }
   };
 
-  // Adds a set of voices to two outputs, which must hold silence. Voice i
-  // sounds when bit i of voice_mask is set, on aux when bit i of aux_mask is.
-  // The caller gives each voice's pitch and gain. Without drawbars the voices
-  // continue with their stored pitch and gains.
-  //
-  // Returns true when all pitches and gains already hold their targets.
-  // Rendering without drawbars then gives the same result while they stay.
-  //
-  // Between two edges a voice is a line, or a parabola while its gains move,
-  // and an edge only adds a step. The voices of an output therefore share one
-  // running sum. Each voice adds its start and slope to the sum and leaves the
-  // differences its edges make in the output buffer. A last pass over the
-  // buffer sums them, whatever the number of voices.
-  static __attribute__((noinline)) bool RenderVoices(
-      StringSynthOscillator* voice, uint32_t voice_mask, uint32_t aux_mask,
-      const float* frequency, const float* gain, const Drawbars* drawbars,
-      float* __restrict out, float* __restrict aux, size_t size) {
-    Line lines[2] = {};
-    uint32_t changed = 0;
-    const float per_frame = 1.0f / static_cast<float>(
-        static_cast<int32_t>(size));
-    const uint32_t sides = (voice_mask & ~aux_mask ? 1 : 0) |
-        (voice_mask & aux_mask ? 2 : 0);
-    for (int i = 0; voice_mask; ++i, voice_mask >>= 1, aux_mask >>= 1) {
-      if (!(voice_mask & 1)) continue;
-      changed |= voice[i].Accumulate(
-          drawbars, drawbars ? frequency[i] : 0.0f, drawbars ? gain[i] : 0.0f,
-          per_frame, &lines[aux_mask & 1], aux_mask & 1 ? aux : out, size);
+  // One note of a chord. The frequency is that of its third octave.
+  struct Note {
+    float frequency;
+    float gain;
+    StringSynthOscillator* voice;
+    float* out;
+  };
+
+  // Mix these notes in order. Return whether all of them have come to rest.
+  static __attribute__((noinline)) bool RenderNotes(
+      const Note* note, const Note* last, const Drawbars& drawbars,
+      size_t size) {
+    bool settled = true;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (__builtin_expect(size == kRampSize, 1)) {
+      return RenderRamps(note, last, drawbars);
     }
-    for (int side = 0; side < 2; ++side) {
-      if (!(sides >> side & 1)) continue;
-      float* destination = side ? aux : out;
-      const Line& line = lines[side];
-      if (!drawbars) {
-        const float slope = line.slope;
-        float value = line.value - slope;
-#if defined(__clang__)
-#pragma clang loop unroll_count(4)
+    for (; note != last; ++note) {
+      settled &= note->voice->RenderPlain(
+          note->frequency, note->gain, drawbars, note->out, size);
+    }
+#else
+    for (; note != last; ++note) {
+      settled &= note->voice->Render(
+          note->frequency, note->gain, drawbars, note->out, size);
+    }
 #endif
-        for (size_t i = 0; i < size; ++i) {
+    return settled;
+  }
+
+#if !defined(FM1_TOOLCHAIN_PI32V2_LLVM) || !FM1_TOOLCHAIN_PI32V2_LLVM
+  __attribute__((noinline)) bool Render(
+      float frequency, float gain, const Drawbars& drawbars,
+      float* __restrict out, size_t size) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
 #endif
-          value += destination[i] + slope;
-          destination[i] = value;
-        }
+    float a = drawbars.saw[0], b = drawbars.saw[1];
+    float c = drawbars.saw[2], d = drawbars.saw[3];
+    if (__builtin_expect(frequency > 0.5f, 0)) {
+      int shift = 0;
+      do {
+        if (shift == 3) return false;
+        frequency *= 0.5f;
+        d = drawbars.top[shift++];
+        c = b;
+        b = a;
+        a = 0.0f;
+      } while (frequency > 0.5f);
+    }
+    if (!size) return true;
+    const float n = static_cast<float>(static_cast<int>(size));
+    const float df = (frequency - frequency_) / n;
+    const float da = (a * gain - a_) / n;
+    const float db = (b * gain - b_) / n;
+    const float dc = (c * gain - c_) / n;
+    const float dd = (d * gain - d_) / n;
+    if (__builtin_expect(Tiny(a_) | Tiny(b_) | Tiny(c_) | Tiny(d_) |
+                         Tiny(da) | Tiny(db) | Tiny(dc) | Tiny(dd), 0)) {
+      return RenderQuiet(df, da, db, dc, dd, out, size);
+    }
+    return RenderImpl<false, true>(df, da, db, dc, dd, out, size);
+  }
+#endif
+
+  __attribute__((noinline)) void RenderSettled(
+      float* out, size_t size, bool first = false) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    uint32_t saws = 0;
+    if (__builtin_expect(!(Tiny(a_) | Tiny(b_)) && size, 1)) {
+      if (Stuck(d_) && CanDrop()) saws = Stuck(c_) ? 2 : Tiny(c_) ? 0 : 3;
+      if (!saws && !(Tiny(c_) | Tiny(d_))) saws = 4;
+    }
+    if (first) {
+      // A channel starts at positive zero. The third and fourth saws
+      // have separate centres. With both gains active, at least one
+      // product is nonzero, so the sum cannot be negative zero. The
+      // saved sample already has the reference sign. An edge subtracts
+      // a correction, which also preserves positive zero at cancellation.
+      if (saws == 4 && !(size & 3) && c_ != 0.0f && d_ != 0.0f) {
+        saws = 5;
       } else {
-        // With gains ramping over N frames the sample at i is
-        // value + i * (slope + (next_value - value)/N) + i*i * bend.
-        // Integrate its second differences, starting one frame before i=0.
-        const float bend = (line.next_slope - line.slope) * per_frame;
-        const float curve = 2.0f * bend;
-        float slope = line.slope +
-            (line.next_value - line.value) * per_frame - bend;
-        float value = line.value - slope;
-        slope -= curve;
-#if defined(__clang__)
-#pragma clang loop unroll_count(4)
-#endif
-        for (size_t i = 0; i < size; ++i) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off)
-#endif
-          slope += destination[i] + curve;
-          value += slope;
-          destination[i] = value;
+        float* p = out;
+        size_t n = size;
+        for (; n >= kRampSize; n -= kRampSize) {
+#pragma clang loop unroll(full)
+          for (size_t i = 0; i < kRampSize; ++i) *p++ = 0.0f;
         }
+        for (; n; --n) *p++ = 0.0f;
       }
     }
-    return !changed;
+    if (__builtin_expect(saws != 0, 1)) {
+      RenderHeld(saws, out, size);
+      return;
+    }
+    RenderQuiet(0, 0, 0, 0, 0, out, size);
+#else
+    if (first) {
+      for (size_t i = 0; i < size; ++i) out[i] = 0.0f;
+    }
+    if (Tiny(a_) | Tiny(b_) | Tiny(c_) | Tiny(d_)) {
+      RenderQuiet(0, 0, 0, 0, 0, out, size);
+    } else {
+      RenderImpl<true, true>(0, 0, 0, 0, 0, out, size);
+    }
+#endif
   }
 
  private:
-  // The sum of the voices of an output at the first frame and its slope, with
-  // the gains the voices have there and with those they have a block later.
-  struct Line { float value, slope, next_value, next_slope; };
+  // Moving blocks of this size share a ramp. Other sizes take a slower loop.
+  static const size_t kRampSize = 12;
 
-  // Phase and samples until the end of the block, see Advance.
-  struct Clock {
-    float phase, end, frequency, inverse;
-    int32_t left;
-  };
-
-  // The height of the saws at a phase of the given segment.
-  static __attribute__((always_inline)) inline float Value(
-      const Levels& g, const float* c, float phase) {
-    return (phase - 4.0f) * g.level +
-        (c[0] * g.height[0] + c[1] * g.height[1] + c[2] * g.height[2]);
+  __attribute__((noinline)) bool RenderQuiet(
+      float df, float da, float db, float dc, float dd,
+      float* __restrict out, size_t size) {
+    return RenderImpl<false, false>(df, da, db, dc, dd, out, size);
   }
 
-  // Step until the frame that crosses the end of the segment. False if the
-  // block ends first.
-  //
-  // Each segment above 0.5 lies in one binade. Measure the rounded
-  // increment after the first addition, which resolves a possible tie.
-  // If the starting phase is below 0.5 even that first addition can cross
-  // a binade boundary, so use individual additions throughout. Leave
-  // room for rounding up to kMaxRunSize increments before the edge.
-  static __attribute__((always_inline)) inline bool Advance(Clock* clock) {
-    const float frequency = clock->frequency;
-    const float end = clock->end;
-    float phase = RoundedSum(clock->phase, frequency);
-    int32_t left = clock->left;
-    const float room = end - phase - 0.0002f;
-    if (__builtin_expect(clock->phase >= 0.5f && room > 0.0f, 1)) {
-      int32_t n = static_cast<int32_t>(room * clock->inverse);
-      if (n >= left) n = left - 1;
-      left -= n;
-      const float step = RoundedSum(phase, frequency) - phase;
-      phase += step * static_cast<float>(n);
-    }
-    while (phase < end && --left) {
-      phase = RoundedSum(phase, frequency);
-    }
-    clock->phase = phase;
-    clock->left = left;
-    return left != 0;
+  // A nonzero starting level or increment of at least 2^-46 is
+  // a multiple of 2^-69. Even after cancellation, multiplying by
+  // a nonzero phase difference (>= 2^-25) and an octave factor
+  // (>= 2^-3) is normal, so we can rescale before adding the ramp.
+  static inline bool Tiny(float x) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    // Strip the sign and exclude both zeros. The exponent bias is 127.
+    uint32_t minus_one = ~0u;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Keep this in a register to shift and subtract in one instruction.
+    __asm__("" : "+r"(minus_one));
+#endif
+    return minus_one + (bits << 1) < ((127u - 46u) << 24) - 1u;
   }
 
-  // Fixed pitches share a running sum. A pitch ramp contributes its
-  // sample differences to the same buffer via Glide.
-  __attribute__((always_inline)) inline uint32_t Accumulate(
-      const Drawbars* drawbars, float frequency, float gain, float per_frame,
-      Line* line, float* out, size_t size) {
-    const Levels from = levels_;
-    Levels to;
-    uint32_t changed = 0;
-    if (drawbars) {
-      frequency *= 8.0f;
-
-      // Shift high notes down an octave at a time, moving the
-      // registration up by the same amount.
-      const Levels* source = &drawbars->levels;
-      Levels shifted;
-      if (__builtin_expect(frequency > 0.5f, 0)) {
-        int octaves = 0;
-        do {
-          ++octaves;
-          frequency *= 0.5f;
-        } while (frequency > 0.5f);
-        // Frequency is just too high.
-        if (octaves >= 4) return 1;
-        drawbars->Shift(octaves, &shifted);
-        source = &shifted;
-      }
-
-      to.height[0] = source->height[0] * gain;
-      to.height[1] = source->height[1] * gain;
-      to.height[2] = source->height[2] * gain;
-      to.level = source->level * gain;
-      levels_ = to;
-      changed =
-          (FloatBits(to.height[0]) ^ FloatBits(from.height[0])) |
-          (FloatBits(to.height[1]) ^ FloatBits(from.height[1])) |
-          (FloatBits(to.height[2]) ^ FloatBits(from.height[2])) |
-          (FloatBits(to.level) ^ FloatBits(from.level));
-
-      if (__builtin_expect(frequency != frequency_, 0)) {
-        const float step = (frequency - frequency_) /
-            static_cast<float>(static_cast<int32_t>(size));
-        if (RoundedSum(frequency_, step) != frequency_) {
-          Glide(from, per_frame, step, out, size);
-          return 1;
-        }
-      }
-    }
-
-    int segment = static_cast<int>(phase_);
-    const float* c = Offsets(segment);
-    line->value += Value(from, c, phase_);
-    int wraps = 0;
-    if (drawbars) {
-      line->next_value += Value(to, c, phase_);
-
-    }
-
-    // An edge on the last frame of the previous block corrects frame 0.
-    const float carry = carry_;
-    if (__builtin_expect(carry != 0.0f, 0)) {
-      out[0] += carry;
-      if (size > 1) out[1] -= drawbars ? 2.0f * carry : carry;
-      if (drawbars && size > 2) out[2] += carry;
-      carry_ = 0.0f;
-    }
-
-    Clock clock = { phase_, static_cast<float>(segment + 1), frequency_,
-        1.0f / frequency_, static_cast<int32_t>(size) };
-    float* const stop = out + size;
-    while (Advance(&clock)) {
-      ++segment;
-      const float t = (clock.phase - clock.end) * clock.inverse;
-      clock.end += 1.0f;
-      float height = from.Height(segment);
-      float change = 0.0f;
-      if (drawbars) {
-        change = (to.Height(segment) - height) * per_frame;
-        height += change * static_cast<float>(
-            static_cast<int32_t>(size) - clock.left + 1);
-      }
-      if (segment == 8) {
-        segment = 0;
-        clock.phase -= 8.0f;
-        ++wraps;
-        clock.end = 1.0f;
-      }
-      const float first = stmlib::ThisBlepSample(t) * height;
-      const float next = stmlib::NextBlepSample(t) * height;
-      // The corrections are -first, -next - height, -height - change,
-      // -height - 2 * change... Store first or second differences.
-      float* at = stop - clock.left;
-      const float second = first - next - height;
-      at[0] -= first;
-      if (drawbars) {
-        if (clock.left > 1) at[1] += second + first;
-        if (clock.left > 2) at[2] += next - second - change;
-        if (clock.left > 3) at[3] -= next;
-      } else {
-        if (clock.left > 1) at[1] += second;
-        if (clock.left > 2) at[2] += next;
-      }
-      if (!--clock.left) {
-        carry_ = -next;
-        break;
-      }
-    }
-    // Follow the mean of the rounded phase steps over this run. The
-    // exact edge positions still come from the phase clock above.
-    const float step = (clock.phase - phase_ + static_cast<float>(wraps * 8)) * per_frame;
-    line->slope += step * from.level;
-    if (drawbars) line->next_slope += step * to.level;
-    phase_ = clock.phase;
-    return changed;
-  }
-
-  // A new pitch lasts one block. Render it one frame at a time.
-  __attribute__((noinline)) void Glide(
-      const Levels& from, float per_frame, float step,
-      float* out, size_t size) {
-    float frequency = frequency_;
-    float phase = phase_;
-    int segment = static_cast<int>(phase);
-    const float* c = Offsets(segment);
-    const float level_step = (levels_.level - from.level) * per_frame;
-    float level = from.level;
-    float offset = Value(from, c, 0.0f);
-    float offset_step = (Value(levels_, c, 0.0f) - offset) * per_frame;
-    float next = phase * level + offset + carry_;
-    float last = 0.0f, slope = 0.0f;
-    for (size_t i = 0; i < size; ++i) {
-      frequency = RoundedSum(frequency, step);
-      phase = RoundedSum(phase, frequency);
-      level += level_step;
-      offset += offset_step;
-      float value = next;
-      float carry = 0.0f;
-      const float end = static_cast<float>(segment + 1);
-      if (phase >= end) {
-        ++segment;
-        const float t = (phase - end) / frequency;
-        float height = from.Height(segment);
-        const float change = (levels_.Height(segment) - height) * per_frame;
-        height += change * static_cast<float>(static_cast<int32_t>(i + 1));
-        value -= stmlib::ThisBlepSample(t) * height;
-        carry = -stmlib::NextBlepSample(t) * height;
-        offset -= height;
-        offset_step -= change;
-        if (segment == 8) {
-          segment = 0;
-          phase -= 8.0f;
-          offset += 8.0f * level;
-          offset_step += 8.0f * level_step;
-        }
-      }
-      next = phase * level + offset + carry;
-      carry_ = carry;
-      const float difference = value - last;
-      out[i] += difference - slope;
-      last = value;
-      slope = difference;
-    }
-    frequency_ = frequency;
-    phase_ = phase;
-  }
-
-  static inline const float* Offsets(int segment) {
-    // How much of each height the line has yet to drop, or has dropped, at
-    // the middle of the period.
-    static constexpr float offsets[8][3] = {
-      { 2, 1, 0.5f }, { 1, 1, 0.5f }, { 1, 0, 0.5f }, { 0, 0, 0.5f },
-      { 0, 0, -0.5f }, { -1, 0, -0.5f }, { -1, -1, -0.5f }, { -2, -1, -0.5f }
+  static inline const float* Centres(int segment) {
+    // Within a segment each saw has a fixed centre. The phase minus
+    // its centre gives exactly the original two subtractions, since
+    // removing the integer part of each saw is exact.
+    static constexpr float centres[8][4] = {
+      { 2, 1, 0.5f, 1 }, { 2, 1, 1.5f, 2 },
+      { 2, 3, 2.5f, 3 }, { 2, 3, 3.5f, 4 },
+      { 6, 5, 4.5f, 5 }, { 6, 5, 5.5f, 6 },
+      { 6, 7, 6.5f, 7 }, { 6, 7, 7.5f, 8 }
     };
-    return offsets[segment];
+    return centres[segment];
   }
 
-  // Oscillator state.
-  float phase_;
-  // What the last edge leaves for the first frame of the next block.
-  float carry_;
+  __attribute__((always_inline)) inline void SaveSample(float next) {
+    // The reference starts each sum at +0. The output is accumulated
+    // into a cleared channel. Keep the same sign on the saved sample
+    // when the last product of a fading oscillator rounds to -0.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    __asm__("%0 = %0 + %1 (f)" : "+r"(next) : "r"(0.0f));
+    next_sample_ = next;
+#else
+    next_sample_ = 0.0f + next;
+#endif
+  }
 
-  // For interpolation of parameters.
-  float frequency_;
-  Levels levels_;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#define PLAITS_STRING_HELD_NEXT \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_HELD_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_HELD_edge%=\n"
+#define PLAITS_STRING_HELD_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[a] (f)\n"
+// On the first note, write the existing sample directly. On the second
+// one, read the first note and add to it before storing.
+#define PLAITS_STRING_HELD_SUM \
+  "%[x] = %[phase] - %[x] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[z] = %[phase] - %[z] (f)\n" \
+  "%[now] = %[now] + %[w] (f) #\n%[w] = [%[k]+8]\n"
+#define PLAITS_STRING_WRITE_SUM \
+  "%[x] = %[phase] - %[x] (f) #\n%[w] = [%[k]+8]\n" \
+  "%[z] = %[phase] - %[z] (f)\n"
+#define PLAITS_STRING_STORE(sum, advance) \
+  sum \
+  "%[x] = %[x] * %[b] (f)\n" \
+  "%[w] = %[phase] - %[w] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[z] = %[z] * %[c] (f)\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[w] = %[w] * %[d] (f)\n" \
+  advance \
+  "%[y] = %[y] + %[z] (f)\n" \
+  "%[now] = %[y] + %[w] (f)\n"
+#define PLAITS_STRING_HELD_MIX \
+  PLAITS_STRING_STORE(PLAITS_STRING_HELD_SUM, PLAITS_STRING_HELD_NEXT)
+#define PLAITS_STRING_HELD_LAST \
+  PLAITS_STRING_STORE(PLAITS_STRING_HELD_SUM, "")
+#define PLAITS_STRING_WRITE_NEXT PLAITS_STRING_HELD_NEXT
+#define PLAITS_STRING_WRITE_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_WRITE_edge%=\n"
+#define PLAITS_STRING_WRITE_MOVE PLAITS_STRING_HELD_MOVE
+#define PLAITS_STRING_WRITE_MIX \
+  PLAITS_STRING_STORE(PLAITS_STRING_WRITE_SUM, PLAITS_STRING_HELD_NEXT)
+#define PLAITS_STRING_WRITE_LAST \
+  PLAITS_STRING_STORE(PLAITS_STRING_WRITE_SUM, "")
+#define PLAITS_STRING_HELD_EDGE \
+  "%[y] = %[phase] - %[edge] (f)\n" \
+  "%[x] = ftoi(%[edge]) (trunc)\n" \
+  "%[y] = %[y] / %[f] (f)\n" \
+  "%[k] = %[k] + 16\n" \
+  "if (%[x] == 8) %{\n" \
+  "%[phase] = %[phase] - %[edge] (f)\n" \
+  "%[z] = %[a] * %[four] (f)\n" \
+  "%[k] = %[k] + -128\n" \
+  "%} else %{\n" \
+  "%[z] = 0\n" \
+  "%}\n" \
+  "if ((%[x] & 3) == 0) %{\n" \
+  "%[w] = %[b] + %[b] (f)\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "if ((%[x] & 1) == 0) %{\n" \
+  "%[z] = %[z] + %[c] (f)\n" \
+  "%}\n" \
+  "%[edge] = [%[k]+12]\n" \
+  "%[w] = 0x3F000000\n" \
+  "%[w] = %[w] * %[d] (f)\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%[w] = 0x3F800000\n" \
+  "%[x] = %[y] * %[y] (f)\n" \
+  "%[w] = %[w] - %[y] (f)\n" \
+  "%[x] = %[x] * %[z] (f)\n" \
+  "%[y] = %[w] * %[w] (f)\n" \
+  "%[now] = %[now] - %[x] (f)\n" \
+  "%[x] = %[y] * %[z] (f)\n" \
+  "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[a] (f)\n" \
+  "%[y] = %[y] + %[x] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_QUIET_MOVE \
+  "%[f] = %[f] + %[x] (f) #\n%[z] = [%[ramp]+8]\n" \
+  "%[a] = %[a] + %[y] (f) #\n%[w] = [%[k]+12]\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[y] = [%[ramp]+12]\n" \
+  "%[b] = %[b] + %[z] (f) #\n%[x] = [%[ramp]+20]\n" \
+  "iff (%[phase] >= %[w]) goto .Lstring_QUIET_edge%=\n" \
+  "%[c] = %[c] + %[y] (f) #\n%[z] = [%[ramp]+16]\n" \
+  "%[sum] = %[phase] - %[x] (f) #\n%[x] = [%[k]+0]\n" \
+  "%[d] = %[d] + %[z] (f) #\n%[y] = [%[k]+4]\n" \
+  "%[sum] = %[sum] * %[a] (f) #\n%[w] = [%[ramp]+24]\n" \
+  "%[x] = %[phase] - %[x] (f) #\n%[z] = [%[k]+8]\n" \
+  "%[sum] = %[sum] * %[w] (f)\n"
+#define PLAITS_STRING_QUIET_MIX \
+  "%[y] = %[phase] - %[y] (f) #\n%[w] = [%[ramp]+28]\n" \
+  "%[x] = %[x] * %[b] (f)\n" \
+  "%[now] = %[now] + %[now] (f)\n" \
+  "%[x] = %[x] * %[w] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[y] = %[y] * %[c] (f)\n" \
+  "%[z] = %[phase] - %[z] (f)\n" \
+  "%[now] = %[now] + %[w] (f) #\n%[w] = [%[ramp]+32]\n" \
+  "%[sum] = %[sum] + %[x] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[y] = %[y] * %[w] (f) #\n%[x] = [%[ramp]+0]\n" \
+  "%[z] = %[z] * %[d] (f)\n" \
+  "%[sum] = %[sum] + %[y] (f) #\n%[y] = [%[ramp]+4]\n" \
+  "%[now] = %[sum] + %[z] (f)\n"
+#define PLAITS_STRING_QUIET_EDGE \
+  "%[c] = %[c] + %[y] (f) #\n%[z] = [%[ramp]+16]\n" \
+  "%[sum] = %[phase] - %[w] (f)\n" \
+  "%[y] = ftoi(%[w]) (trunc)\n" \
+  "%[d] = %[d] + %[z] (f)\n" \
+  "%[sum] = %[sum] / %[f] (f)\n" \
+  "%[k] = %[k] + 16\n" \
+  "if (%[y] == 8) %{\n" \
+  "%[phase] = %[phase] - %[w] (f)\n" \
+  "%[w] = %[a]\n" \
+  "%[k] = %[k] + -128\n" \
+  "%} else %{\n" \
+  "%[w] = 0\n" \
+  "%}\n" \
+  "if ((%[y] & 3) == 0) %{\n" \
+  "%[w] = %[w] + %[b] (f)\n" \
+  "%}\n" \
+  "if ((%[y] & 1) == 0) %{\n" \
+  "%[w] = %[w] + %[c] (f)\n" \
+  "%}\n" \
+  "%[z] = 0x3F000000\n" \
+  "%[x] = 0x3F800000\n" \
+  "%[w] = %[w] + %[d] (f)\n" \
+  "%[y] = %[sum] * %[z] (f)\n" \
+  "%[x] = %[x] - %[sum] (f)\n" \
+  "%[y] = %[y] * %[sum] (f)\n" \
+  "%[z] = %[z] * %[x] (f)\n" \
+  "%[y] = %[y] * %[w] (f)\n" \
+  "%[z] = %[z] * %[x] (f)\n" \
+  "%[now] = %[now] - %[y] (f)\n" \
+  "%[z] = %[z] * %[w] (f)\n" \
+  "%[y] = 0x40800000\n" \
+  "%[sum] = %[phase] - %[y] (f) #\n%[x] = [%[k]+0]\n" \
+  "%[sum] = %[sum] * %[a] (f) #\n%[w] = [%[ramp]+24]\n" \
+  "%[x] = %[phase] - %[x] (f) #\n%[y] = [%[k]+4]\n" \
+  "%[sum] = %[sum] * %[w] (f)\n" \
+  "%[sum] = %[sum] + %[z] (f) #\n%[z] = [%[k]+8]\n"
+#define PLAITS_STRING_THREE_NEXT \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_THREE_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_THREE_edge%=\n" \
+  "if (%[now] == 0) goto .Lstring_done%=\n"
+#define PLAITS_STRING_THREE_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[a] (f)\n"
+#define PLAITS_STRING_THREE_MIX \
+  "%[x] = %[phase] - %[x] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[z] = %[phase] - %[z] (f)\n" \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[b] (f)\n" \
+  "%[z] = %[z] * %[c] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[phase] = %[phase] + %[f] (f)\n" \
+  "%[y] = %[y] + %[x] (f) #\n%[x] = [%[k]+0]\n" \
+  "%[now] = %[y] + %[z] (f)\n"
+#define PLAITS_STRING_THREE_LAST \
+  "%[x] = %[phase] - %[x] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[z] = %[phase] - %[z] (f)\n" \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[b] (f)\n" \
+  "%[z] = %[z] * %[c] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[now] = %[y] + %[z] (f)\n"
+#define PLAITS_STRING_THREE_EDGE \
+  "if (%[now] == 0) goto .Lstring_done%=\n" \
+  "%[y] = %[phase] - %[edge] (f)\n" \
+  "%[x] = ftoi(%[edge]) (trunc)\n" \
+  "%[y] = %[y] / %[f] (f)\n" \
+  "%[k] = %[k] + 16\n" \
+  "if (%[x] == 8) %{\n" \
+  "%[phase] = %[phase] - %[edge] (f)\n" \
+  "%[z] = %[a] * %[four] (f)\n" \
+  "%[k] = %[k] + -128\n" \
+  "%} else %{\n" \
+  "%[z] = 0\n" \
+  "%}\n" \
+  "if ((%[x] & 3) == 0) %{\n" \
+  "%[w] = %[b] + %[b] (f)\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "if ((%[x] & 1) == 0) %{\n" \
+  "%[z] = %[z] + %[c] (f)\n" \
+  "%}\n" \
+  "%[edge] = [%[k]+12]\n" \
+  "%[w] = 0x3F800000\n" \
+  "%[x] = %[y] * %[y] (f)\n" \
+  "%[w] = %[w] - %[y] (f)\n" \
+  "%[x] = %[x] * %[z] (f)\n" \
+  "%[y] = %[w] * %[w] (f)\n" \
+  "%[now] = %[now] - %[x] (f)\n" \
+  "%[x] = %[y] * %[z] (f)\n" \
+  "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[a] (f)\n" \
+  "%[y] = %[y] + %[x] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_LOW_NEXT \
+  "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n"
+#define PLAITS_STRING_LOW_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_LOW_edge%=\n" \
+  "if (%[now] == 0) goto .Lstring_done%=\n"
+#define PLAITS_STRING_LOW_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[x] = %[phase] - %[z] (f)\n" \
+  "%[y] = %[y] * %[a] (f)\n"
+#define PLAITS_STRING_LOW_MIX \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n" \
+  "%[x] = %[x] * %[b] (f)\n" \
+  "%[now] = %[y] + %[x] (f) #\n[%[out]++=4] = %[now]\n"
+#define PLAITS_STRING_LOW_LAST \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[b] (f)\n" \
+  "%[now] = %[y] + %[x] (f) #\n[%[out]++=4] = %[now]\n"
+#define PLAITS_STRING_LOW_EDGE \
+  "if (%[now] == 0) goto .Lstring_done%=\n" \
+  "%[x] = ftoi(%[edge]) (trunc)\n" \
+  "%[k] = %[k] + 16\n" \
+  "if ((%[x] & 3) == 0) goto .Lstring_LOW_blep%=\n" \
+  "%[x] = 0\n" \
+  ".Lstring_LOW_join%=:\n" \
+  "%[edge] = [%[k]+12]\n" \
+  "%[y] = %[phase] - %[four] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[y] = %[y] * %[a] (f)\n" \
+  "%[z] = [%[k]+0]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[x] = %[phase] - %[z] (f)\n"
+#define PLAITS_STRING_LOW_BLEP \
+  ".Lstring_LOW_blep%=:\n" \
+  "%[y] = %[phase] - %[edge] (f)\n" \
+  "%[z] = %[b] + %[b] (f)\n" \
+  "%[y] = %[y] / %[f] (f)\n" \
+  "if (%[x] == 8) %{\n" \
+  "%[phase] = %[phase] - %[edge] (f)\n" \
+  "%[w] = %[a] * %[four] (f)\n" \
+  "%[k] = %[k] + -128\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "%[w] = 0x3F800000\n" \
+  "%[x] = %[y] * %[y] (f)\n" \
+  "%[w] = %[w] - %[y] (f)\n" \
+  "%[x] = %[x] * %[z] (f)\n" \
+  "%[y] = %[w] * %[w] (f)\n" \
+  "%[now] = %[now] - %[x] (f)\n" \
+  "%[x] = %[y] * %[z] (f)\n" \
+  "goto .Lstring_LOW_join%=\n"
+#define PLAITS_STRING_GAIN_NEXT \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_GAIN_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_GAIN_edge%=\n"
+#define PLAITS_STRING_GAIN_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[x] = %[phase] - %[x] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n"
+#define PLAITS_STRING_GAIN_MIX \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f) #\n%[w] = [%[k]+8]\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[w] = %[phase] - %[w] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[z] = %[z] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[w] = %[w] * %[u] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n" \
+  "%[y] = %[y] + %[z] (f)\n" \
+  "%[now] = %[y] + %[w] (f)\n"
+#define PLAITS_STRING_GAIN_LAST \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f) #\n%[w] = [%[k]+8]\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[w] = %[phase] - %[w] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[z] = %[z] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[w] = %[w] * %[u] (f)\n" \
+  "%[y] = %[y] + %[z] (f)\n" \
+  "%[now] = %[y] + %[w] (f)\n"
+#define PLAITS_STRING_GAIN_EDGE \
+  "%[y] = %[phase] - %[edge] (f) #\n%[u] = [%[g]+0]\n" \
+  "%[x] = ftoi(%[edge]) (trunc)\n" \
+  "%[y] = %[y] / %[f] (f) #\n%[w] = [%[g]+4]\n" \
+  "%[k] = %[k] + 16\n" \
+  "if (%[x] == 8) %{\n" \
+  "%[phase] = %[phase] - %[edge] (f)\n" \
+  "%[z] = %[u] * %[four] (f)\n" \
+  "%[k] = %[k] + -128\n" \
+  "%} else %{\n" \
+  "%[z] = 0\n" \
+  "%}\n" \
+  "if ((%[x] & 3) == 0) %{\n" \
+  "%[w] = %[w] + %[w] (f)\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "%[w] = [%[g]+8]\n" \
+  "if ((%[x] & 1) == 0) %{\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "%[u] = 0x3F000000 #\n%[w] = [%[g]+12]\n" \
+  "%[edge] = [%[k]+12]\n" \
+  "%[w] = %[w] * %[u] (f)\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%[w] = 0x3F800000\n" \
+  "%[x] = %[y] * %[y] (f)\n" \
+  "%[w] = %[w] - %[y] (f)\n" \
+  "%[x] = %[x] * %[z] (f)\n" \
+  "%[y] = %[w] * %[w] (f)\n" \
+  "%[now] = %[now] - %[x] (f)\n" \
+  "%[x] = %[y] * %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+0]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[x] = %[phase] - %[z] (f) #\n%[z] = [%[k]+4]\n"
+#define PLAITS_STRING_PAIR_NEXT \
+  "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n"
+#define PLAITS_STRING_PAIR_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_PAIR_edge%=\n" \
+  "if (%[now] == 0) goto .Lstring_PAIR_zero%=\n"
+#define PLAITS_STRING_PAIR_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[x] = %[phase] - %[z] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[u] = [%[g]++=4]\n"
+#define PLAITS_STRING_PAIR_MIX \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n" \
+  "%[x] = %[x] * %[u] (f)\n" \
+  "%[now] = %[y] + %[x] (f) #\n[%[out]++=4] = %[now]\n"
+#define PLAITS_STRING_PAIR_LAST \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[u] (f)\n" \
+  "%[now] = %[y] + %[x] (f) #\n[%[out]++=4] = %[now]\n"
+#define PLAITS_STRING_PAIR_EDGE \
+  "if (%[now] == 0) goto .Lstring_PAIR_zero%=\n" \
+  "%[x] = ftoi(%[edge]) (trunc)\n" \
+  "%[k] = %[k] + 16\n" \
+  "if ((%[x] & 3) == 0) goto .Lstring_PAIR_blep%=\n" \
+  "%[x] = 0\n" \
+  ".Lstring_PAIR_join%=:\n" \
+  "%[u] = [%[g]++=4]\n" \
+  "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+0]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[edge] = [%[k]+12]\n" \
+  "%[y] = %[y] + %[x] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[x] = %[phase] - %[z] (f)\n"
+#define PLAITS_STRING_PAIR_BLEP \
+  ".Lstring_PAIR_blep%=:\n" \
+  "%[y] = %[phase] - %[edge] (f) #\n%[u] = [%[g]+0]\n" \
+  "%[y] = %[y] / %[f] (f) #\n%[z] = [%[g]+4]\n" \
+  "%[z] = %[z] + %[z] (f)\n" \
+  "if (%[x] == 8) %{\n" \
+  "%[phase] = %[phase] - %[edge] (f)\n" \
+  "%[w] = %[u] * %[four] (f)\n" \
+  "%[k] = %[k] + -128\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "%[w] = 0x3F800000\n" \
+  "%[x] = %[y] * %[y] (f)\n" \
+  "%[w] = %[w] - %[y] (f)\n" \
+  "%[x] = %[x] * %[z] (f)\n" \
+  "%[y] = %[w] * %[w] (f)\n" \
+  "%[now] = %[now] - %[x] (f)\n" \
+  "%[x] = %[y] * %[z] (f)\n" \
+  "goto .Lstring_PAIR_join%=\n"
+#define PLAITS_STRING_TRIO_NEXT \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_TRIO_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_TRIO_edge%=\n" \
+  "if (%[now] == 0) goto .Lstring_TRIO_zero%=\n"
+#define PLAITS_STRING_TRIO_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[x] = %[phase] - %[x] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n"
+#define PLAITS_STRING_TRIO_MIX \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[phase] = %[phase] + %[f] (f)\n" \
+  "%[z] = %[z] * %[u] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[y] = %[y] + %[x] (f) #\n%[x] = [%[k]+0]\n" \
+  "%[now] = %[y] + %[z] (f)\n"
+#define PLAITS_STRING_TRIO_LAST \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[z] = %[z] * %[u] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[now] = %[y] + %[z] (f)\n"
+#define PLAITS_STRING_TRIO_EDGE \
+  "if (%[now] == 0) goto .Lstring_TRIO_zero%=\n" \
+  "%[y] = %[phase] - %[edge] (f) #\n%[u] = [%[g]+0]\n" \
+  "%[x] = ftoi(%[edge]) (trunc)\n" \
+  "%[y] = %[y] / %[f] (f) #\n%[w] = [%[g]+4]\n" \
+  "%[k] = %[k] + 16\n" \
+  "if (%[x] == 8) %{\n" \
+  "%[phase] = %[phase] - %[edge] (f)\n" \
+  "%[z] = %[u] * %[four] (f)\n" \
+  "%[k] = %[k] + -128\n" \
+  "%} else %{\n" \
+  "%[z] = 0\n" \
+  "%}\n" \
+  "if ((%[x] & 3) == 0) %{\n" \
+  "%[w] = %[w] + %[w] (f)\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "%[w] = [%[g]+8]\n" \
+  "if ((%[x] & 1) == 0) %{\n" \
+  "%[z] = %[z] + %[w] (f)\n" \
+  "%}\n" \
+  "%[edge] = [%[k]+12]\n" \
+  "%[w] = 0x3F800000\n" \
+  "%[x] = %[y] * %[y] (f)\n" \
+  "%[w] = %[w] - %[y] (f)\n" \
+  "%[x] = %[x] * %[z] (f)\n" \
+  "%[y] = %[w] * %[w] (f)\n" \
+  "%[now] = %[now] - %[x] (f)\n" \
+  "%[x] = %[y] * %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+0]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[x] = %[phase] - %[z] (f) #\n%[z] = [%[k]+4]\n"
+#define PLAITS_STRING_GLIDE_NEXT \
+  "%[f] = %[f] + %[df] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_GLIDE_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_GAIN_edge%=\n"
+#define PLAITS_STRING_GLIDE_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[x] = %[phase] - %[x] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n"
+#define PLAITS_STRING_GLIDE_MIX \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f) #\n%[w] = [%[k]+8]\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[w] = %[phase] - %[w] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[z] = %[z] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[f] = %[f] + %[df] (f)\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[w] = %[w] * %[u] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n" \
+  "%[y] = %[y] + %[z] (f)\n" \
+  "%[now] = %[y] + %[w] (f)\n"
+#define PLAITS_STRING_GLIDE_LAST \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f) #\n%[w] = [%[k]+8]\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[w] = %[phase] - %[w] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[z] = %[z] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[w] = %[w] * %[u] (f)\n" \
+  "%[y] = %[y] + %[z] (f)\n" \
+  "%[now] = %[y] + %[w] (f)\n"
+#define PLAITS_STRING_GLIDE2_NEXT \
+  "%[f] = %[f] + %[df] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n"
+#define PLAITS_STRING_GLIDE2_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_PAIR_edge%=\n" \
+  "if (%[now] == 0) goto .Lstring_PAIR_zero%=\n"
+#define PLAITS_STRING_GLIDE2_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[x] = %[phase] - %[z] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[u] = [%[g]++=4]\n"
+#define PLAITS_STRING_GLIDE2_MIX \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[f] = %[f] + %[df] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n" \
+  "%[x] = %[x] * %[u] (f)\n" \
+  "%[now] = %[y] + %[x] (f) #\n[%[out]++=4] = %[now]\n"
+#define PLAITS_STRING_GLIDE2_LAST \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[u] (f)\n" \
+  "%[now] = %[y] + %[x] (f) #\n[%[out]++=4] = %[now]\n"
+#define PLAITS_STRING_GLIDE3_NEXT \
+  "%[f] = %[f] + %[df] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f) #\n%[x] = [%[k]+0]\n"
+#define PLAITS_STRING_GLIDE3_TEST \
+  "iff (%[phase] >= %[edge]) goto .Lstring_TRIO_edge%=\n" \
+  "if (%[now] == 0) goto .Lstring_TRIO_zero%=\n"
+#define PLAITS_STRING_GLIDE3_MOVE \
+  "%[y] = %[phase] - %[four] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[x] = %[phase] - %[x] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n"
+#define PLAITS_STRING_GLIDE3_MIX \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[f] = %[f] + %[df] (f)\n" \
+  "%[phase] = %[phase] + %[f] (f)\n" \
+  "%[z] = %[z] * %[u] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[y] = %[y] + %[x] (f) #\n%[x] = [%[k]+0]\n" \
+  "%[now] = %[y] + %[z] (f)\n"
+#define PLAITS_STRING_GLIDE3_LAST \
+  "%[z] = %[phase] - %[z] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[now] = %[now] + %[w] (f)\n" \
+  "%[x] = %[x] * %[u] (f) #\n%[u] = [%[g]++=4]\n" \
+  "%[z] = %[z] * %[u] (f) #\n[%[out]++=4] = %[now]\n" \
+  "%[y] = %[y] + %[x] (f)\n" \
+  "%[now] = %[y] + %[z] (f)\n"
+#define PLAITS_STRING_GLIDE_STOP
+#define PLAITS_STRING_PAIR_STOP \
+  "if (%[now] == 0) goto .Lstring_PAIR_zero%=\n"
+#define PLAITS_STRING_GLIDE2_STOP \
+  "if (%[now] == 0) goto .Lstring_PAIR_zero%=\n"
+#define PLAITS_STRING_TRIO_STOP \
+  "if (%[now] == 0) goto .Lstring_TRIO_zero%=\n"
+#define PLAITS_STRING_GLIDE3_STOP \
+  "if (%[now] == 0) goto .Lstring_TRIO_zero%=\n"
+#define PLAITS_STRING_STEP(MODE, LEFT) \
+  PLAITS_STRING_##MODE##_TEST \
+  PLAITS_STRING_##MODE##_MOVE \
+  ".Lstring_" #MODE "_mix" #LEFT "_%=:\n" \
+  PLAITS_STRING_##MODE##_MIX
+// The last sample before a jump leaves the phase where it is.
+#define PLAITS_STRING_FINISH(MODE) \
+  PLAITS_STRING_##MODE##_TEST \
+  PLAITS_STRING_##MODE##_MOVE \
+  ".Lstring_" #MODE "_mix1_%=:\n" \
+  PLAITS_STRING_##MODE##_LAST
+#define PLAITS_STRING_LOOP4(MODE) \
+  ".Lstring_" #MODE "_top%=:\n" \
+  PLAITS_STRING_##MODE##_NEXT \
+  PLAITS_STRING_STEP(MODE, 4) \
+  PLAITS_STRING_STEP(MODE, 3) \
+  PLAITS_STRING_STEP(MODE, 2) \
+  PLAITS_STRING_FINISH(MODE) \
+  "if (%[out] != %[end]) goto .Lstring_" #MODE "_top%=\n" \
+  PLAITS_STRING_##MODE##_STOP \
+  "goto .Lstring_done%=\n"
+#define PLAITS_STRING_LOOP2(MODE) \
+  ".Lstring_" #MODE "_top%=:\n" \
+  PLAITS_STRING_##MODE##_NEXT \
+  PLAITS_STRING_STEP(MODE, 2) \
+  PLAITS_STRING_FINISH(MODE) \
+  "if (%[out] != %[end]) goto .Lstring_" #MODE "_top%=\n" \
+  PLAITS_STRING_##MODE##_STOP \
+  "goto .Lstring_done%=\n"
+#define PLAITS_STRING_REJOIN2(MODE, LEFT) \
+  ".Lstring_" #MODE "_rejoin%=:\n" \
+  "%[" LEFT "] = %[end] - %[out]\n" \
+  "if ((%[" LEFT "] & 4) != 0) goto .Lstring_" #MODE "_mix1_%=\n" \
+  "goto .Lstring_" #MODE "_mix2_%=\n"
+#define PLAITS_STRING_REJOIN4(MODE, LEFT) \
+  "%[" LEFT "] = %[end] - %[out]\n" \
+  "%[" LEFT "] = %[" LEFT "] & 12\n" \
+  "if (%[" LEFT "] == 12) goto .Lstring_" #MODE "_mix3_%=\n" \
+  "if (%[" LEFT "] == 8) goto .Lstring_" #MODE "_mix2_%=\n" \
+  "if (%[" LEFT "] == 4) goto .Lstring_" #MODE "_mix1_%=\n" \
+  "goto .Lstring_" #MODE "_mix4_%=\n"
+// Return to the mix of the current sample. The first entry is never used.
+// The bare semicolon prints the jump the way r3_schedule.py checks it.
+#define PLAITS_STRING_REJOIN12(MODE, LEFT, TABLE) \
+  "%[" LEFT "] = %[end] - %[out]\n" \
+  "%[" LEFT "] = %[" LEFT "] >> 1\n" \
+  "tbh [%[" LEFT "]] ;\n" \
+  ".Ljts" #TABLE "%=:\n" \
+  ".short (.Lstring_" #MODE "_mix12_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix1_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix2_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix3_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix4_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix5_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix6_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix7_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix8_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix9_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix10_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix11_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix12_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".p2align 1, 0x0\n"
+#define PLAITS_STRING_REJOIN8(MODE, LEFT, TABLE) \
+  "%[" LEFT "] = %[end] - %[out]\n" \
+  "%[" LEFT "] = %[" LEFT "] & 28\n" \
+  "%[" LEFT "] = %[" LEFT "] >> 1\n" \
+  "tbh [%[" LEFT "]] ;\n" \
+  ".Ljts" #TABLE "%=:\n" \
+  ".short (.Lstring_" #MODE "_mix8_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix1_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix2_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix3_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix4_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix5_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix6_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_mix7_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".p2align 1, 0x0\n"
+#define PLAITS_STRING_ENTER8(MODE, LEFT, TABLE) \
+  "%[" LEFT "] = %[z] & 7\n" \
+  "%[" LEFT "] = %[" LEFT "] << 1\n" \
+  PLAITS_STRING_##MODE##_NEXT \
+  "tbh [%[" LEFT "]] ;\n" \
+  ".Ljts" #TABLE "%=:\n" \
+  ".short (.Lstring_" #MODE "_run8_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_run1_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_run2_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_run3_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_run4_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_run5_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_run6_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".short (.Lstring_" #MODE "_run7_%=-.Ljts" #TABLE "%=)/2\n" \
+  ".p2align 1, 0x0\n"
+#define PLAITS_STRING_LOOP8(MODE) \
+  ".Lstring_" #MODE "_top%=:\n" \
+  PLAITS_STRING_##MODE##_NEXT \
+  ".Lstring_" #MODE "_run8_%=:\n" PLAITS_STRING_STEP(MODE, 8) \
+  ".Lstring_" #MODE "_run7_%=:\n" PLAITS_STRING_STEP(MODE, 7) \
+  ".Lstring_" #MODE "_run6_%=:\n" PLAITS_STRING_STEP(MODE, 6) \
+  ".Lstring_" #MODE "_run5_%=:\n" PLAITS_STRING_STEP(MODE, 5) \
+  ".Lstring_" #MODE "_run4_%=:\n" PLAITS_STRING_STEP(MODE, 4) \
+  ".Lstring_" #MODE "_run3_%=:\n" PLAITS_STRING_STEP(MODE, 3) \
+  ".Lstring_" #MODE "_run2_%=:\n" PLAITS_STRING_STEP(MODE, 2) \
+  ".Lstring_" #MODE "_run1_%=:\n" PLAITS_STRING_FINISH(MODE) \
+  "if (%[out] != %[end]) goto .Lstring_" #MODE "_top%=\n"
+#define PLAITS_STRING_LOOP12(MODE) \
+  ".Lstring_" #MODE "_top%=:\n" \
+  PLAITS_STRING_##MODE##_NEXT \
+  PLAITS_STRING_STEP(MODE, 12) \
+  PLAITS_STRING_STEP(MODE, 11) \
+  PLAITS_STRING_STEP(MODE, 10) \
+  PLAITS_STRING_STEP(MODE, 9) \
+  PLAITS_STRING_STEP(MODE, 8) \
+  PLAITS_STRING_STEP(MODE, 7) \
+  PLAITS_STRING_STEP(MODE, 6) \
+  PLAITS_STRING_STEP(MODE, 5) \
+  PLAITS_STRING_STEP(MODE, 4) \
+  PLAITS_STRING_STEP(MODE, 3) \
+  PLAITS_STRING_STEP(MODE, 2) \
+  PLAITS_STRING_FINISH(MODE)
+#define PLAITS_STRING_RUN4(MODE, LEFT) \
+  "if ((%[z] & 3) != 0) goto .Lstring_" #MODE "_part%=\n" \
+  ".Lstring_" #MODE "_top%=:\n" \
+  PLAITS_STRING_##MODE##_MOVE \
+  ".Lstring_" #MODE "_mix4%=:\n" \
+  PLAITS_STRING_##MODE##_MIX \
+  ".Lstring_" #MODE "_run3%=:\n" \
+  PLAITS_STRING_##MODE##_MOVE \
+  ".Lstring_" #MODE "_mix3%=:\n" \
+  PLAITS_STRING_##MODE##_MIX \
+  ".Lstring_" #MODE "_run2%=:\n" \
+  PLAITS_STRING_##MODE##_MOVE \
+  ".Lstring_" #MODE "_mix2%=:\n" \
+  PLAITS_STRING_##MODE##_MIX \
+  ".Lstring_" #MODE "_run1%=:\n" \
+  PLAITS_STRING_##MODE##_MOVE \
+  ".Lstring_" #MODE "_mix1%=:\n" \
+  PLAITS_STRING_##MODE##_MIX \
+  "if (%[out] != %[end]) goto .Lstring_" #MODE "_top%=\n" \
+  "goto .Lstring_done%=\n" \
+  ".Lstring_" #MODE "_part%=:\n" \
+  "%[z] = %[z] & 3\n" \
+  "if (%[z] == 3) goto .Lstring_" #MODE "_run3%=\n" \
+  "if (%[z] == 2) goto .Lstring_" #MODE "_run2%=\n" \
+  "goto .Lstring_" #MODE "_run1%=\n" \
+  ".Lstring_" #MODE "_edge%=:\n" \
+  PLAITS_STRING_##MODE##_EDGE \
+  "%[" LEFT "] = %[end] - %[out]\n" \
+  "%[" LEFT "] = %[" LEFT "] & 12\n" \
+  "if (%[" LEFT "] == 12) goto .Lstring_" #MODE "_mix3%=\n" \
+  "if (%[" LEFT "] == 8) goto .Lstring_" #MODE "_mix2%=\n" \
+  "if (%[" LEFT "] == 4) goto .Lstring_" #MODE "_mix1%=\n" \
+  "goto .Lstring_" #MODE "_mix4%=\n"
+#endif
+
+  static inline uint32_t Bits(float x) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    return bits;
+  }
+
+  // After a fade a gain can stay subnormal for good. The other saws add up
+  // to zero or at least 2^-97 of the original level, so a gain below 2^-125
+  // only counts when that sum is zero. The loops stop at a zero sum. A
+  // positive first gain keeps that zero positive. The saved sample must
+  // also be too large for a small step to change.
+  static inline bool Stuck(float x) {
+    // A zero step can still turn -0 into +0 on the first sample.
+    // Keep that addition in the ramp so the stored gain matches too.
+    const uint32_t bits = Bits(x);
+    return (bits << 1) < (2u << 24) && bits != 0x80000000u;
+  }
+
+  inline bool CanDrop() const {
+    return a_ > 0.0f && Bits(next_sample_) << 1 >= (127u - 90u) << 24;
+  }
+
+  // Repeat the finished samples with all four saws for the exact state,
+  // then mix the rest.
+  __attribute__((noinline)) bool Repeat(
+      float df, float da, float db, float dc,
+      float* __restrict out, size_t done, size_t size) {
+    size -= done;
+    out += done;
+    bool fixed = true;
+    do {
+      float skip = 0.0f;
+      fixed &= RenderQuiet(df, da, db, dc, 0, &skip, 1);
+    } while (--done);
+    return RenderQuiet(df, da, db, dc, 0, out, size) && fixed;
+  }
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Mix two, three or four saws at a steady pitch and level. The loops need
+  // every register, so the loads and the scaling stay in the same piece.
+  __attribute__((always_inline)) inline void RenderHeld(
+      uint32_t saws, float* __restrict out, size_t size) {
+    float phase, current, edge, w, f, a, b, c, d, four;
+    float* end;
+    float* to = out;
+    const float* centre = Centres(0);
+    uint32_t x = saws, z = size;
+    uintptr_t y = reinterpret_cast<uintptr_t>(this);
+    __asm__ volatile(
+        "%[w] = [%[y]+12]\n"
+        "%[phase] = [%[y]+0]\n"
+        "%[four] = 0x3E800000 #\n%[now] = [%[y]+4]\n"
+        "%[a] = %[w] * %[four] (f) #\n%[w] = [%[y]+16]\n"
+        "%[edge] = ftoi(%[phase]) (trunc)\n"
+        "%[four] = 0x3F000000\n"
+        "%[now] = %[now] + %[now] (f)\n"
+        "%[b] = %[w] * %[four] (f) #\n%[w] = [%[y]+20]\n"
+        "%[edge] = %[edge] << 4\n"
+        "%[end] = %[z] << 2\n"
+        "%[c] = %[w] #\n%[w] = [%[y]+24]\n"
+        "%[k] = %[k] + %[edge]\n"
+        "%[end] = %[end] + %[out]\n"
+        "%[f] = [%[y]+8]\n"
+        "%[d] = %[w] + %[w] (f)\n"
+        "%[edge] = [%[k]+12]\n"
+        "%[four] = 0x40800000\n"
+        "if (%[x] == 5) goto .Lstring_WRITE_enter%=\n"
+        "if (%[x] == 3) goto .Lstring_THREE%=\n"
+        "if (%[x] != 4) goto .Lstring_LOW%=\n"
+        "if ((%[z] & 7) == 0) goto .Lstring_HELD_top%=\n"
+        PLAITS_STRING_ENTER8(HELD, "z", 9003)
+        ".Lstring_HELD_edge%=:\n"
+        PLAITS_STRING_HELD_EDGE
+        PLAITS_STRING_REJOIN8(HELD, "w", 9001)
+        PLAITS_STRING_LOOP8(HELD)
+        // Only the shorter loops stop at a zero sum.
+        "%[x] = 1\n"
+        "goto .Lstring_quit%=\n"
+        ".Lstring_WRITE_enter%=:\n"
+        "if ((%[z] & 4) == 0) goto .Lstring_WRITE_top%=\n"
+        PLAITS_STRING_WRITE_NEXT
+        "goto .Lstring_WRITE_run4_%=\n"
+        ".Lstring_WRITE_edge%=:\n"
+        PLAITS_STRING_HELD_EDGE
+        PLAITS_STRING_REJOIN8(WRITE, "w", 9012)
+        PLAITS_STRING_LOOP8(WRITE)
+        "%[x] = 1\n"
+        "goto .Lstring_quit%=\n"
+        ".Lstring_THREE%=:\n"
+        "if ((%[z] & 1) == 0) goto .Lstring_THREE_top%=\n"
+        PLAITS_STRING_THREE_NEXT
+        "goto .Lstring_THREE_run1%=\n"
+        ".Lstring_THREE_edge%=:\n"
+        PLAITS_STRING_THREE_EDGE
+        PLAITS_STRING_REJOIN2(THREE, "w")
+        ".Lstring_THREE_top%=:\n"
+        PLAITS_STRING_THREE_NEXT
+        PLAITS_STRING_STEP(THREE, 2)
+        ".Lstring_THREE_run1%=:\n"
+        PLAITS_STRING_FINISH(THREE)
+        "if (%[out] != %[end]) goto .Lstring_THREE_top%=\n"
+        "goto .Lstring_done%=\n"
+        ".Lstring_LOW%=:\n"
+        "if ((%[z] & 7) == 0) goto .Lstring_LOW_top%=\n"
+        PLAITS_STRING_ENTER8(LOW, "x", 9004)
+        PLAITS_STRING_LOW_BLEP
+        ".Lstring_LOW_edge%=:\n"
+        PLAITS_STRING_LOW_EDGE
+        PLAITS_STRING_REJOIN8(LOW, "z", 9005)
+        PLAITS_STRING_LOOP8(LOW)
+        ".Lstring_done%=:\n"
+        "%[x] = %[now]\n"
+        ".Lstring_quit%=:\n"
+        : [phase] "=&r"(phase), [now] "=&w"(current), [out] "+&w"(to),
+          [k] "+&w"(centre), [edge] "=&r"(edge), [z] "+&w"(z),
+          [x] "+&w"(x), [y] "+&w"(y), [w] "=&w"(w), [f] "=&r"(f),
+          [a] "=&r"(a), [b] "=&r"(b), [c] "=&r"(c), [d] "=&r"(d),
+          [four] "=&r"(four), [end] "=&r"(end)
+        :
+        : "cc", "memory");
+    if (__builtin_expect(!x, 0)) {
+      Repeat(0, 0, 0, 0, out, to - out, size);
+      return;
+    }
+    phase_ = phase;
+    SaveSample(current * 0.5f);
+  }
+
+  // Any size, pitch and gains, one ramp for each voice and no rescaling.
+  __attribute__((noinline)) bool RenderPlain(
+      float frequency, float gain, const Drawbars& drawbars,
+      float* __restrict out, size_t size) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+    float a = drawbars.saw[0], b = drawbars.saw[1];
+    float c = drawbars.saw[2], d = drawbars.saw[3];
+    int shift = 0;
+    while (frequency > 0.5f) {
+      if (shift == 3) return false;
+      frequency *= 0.5f;
+      d = drawbars.top[shift++];
+      c = b;
+      b = a;
+      a = 0.0f;
+    }
+    if (!size) return true;
+    const float n = static_cast<float>(static_cast<int>(size));
+    return RenderQuiet(
+        (frequency - frequency_) / n, (a * gain - a_) / n,
+        (b * gain - b_) / n, (c * gain - c_) / n, (d * gain - d_) / n,
+        out, size);
+  }
+
+
+#define PLAITS_STRING_ADD(TO, STEP, FROM) \
+  "%[" TO "] = %[" TO "] + %[" STEP "] (f) #\n[%[z]++=4] = %[" FROM "]\n"
+#define PLAITS_STRING_TIMES11(X) X X X X X X X X X X X
+// Skip saws that rest: the target is zero, and the level is zero or so small
+// that a twelfth of it rounds to zero. Rotating the sign into the last bit
+// leaves negative zero out.
+#define PLAITS_STRING_REST(X, MOVES) \
+  "%[y] = %[" X "] <> 31\n" \
+  "%[y] = %[y] ^ 1\n" \
+  "%[y] = %[y] + -1\n" \
+  "if (%[y] > 12) goto " MOVES "\n"
+#define PLAITS_STRING_LOW(X) \
+  "%[y] = %[" X "] << 1\n" \
+  "%[y] = %[y] + -1\n" \
+  "%[rest] = umin(%[rest], %[y])\n"
+// With bits 28 and 29 of the exponent set in all of them, every level and
+// step is between 2^-31 and 2, or negative. Only these can scale by a sum.
+#define PLAITS_STRING_CHECK(MODE) \
+  "%[df] = %[df] ^ -1\n" \
+  "%[x] = " #MODE "\n" \
+  "if ((%[df] & 0x30000000) != 0) goto .Lramp_check" #MODE "%=\n" \
+  "%[now] = %[now] + 0xFF000000\n" \
+  "%[out] = %[out] - 0x00800000\n"
+  // Any size but this one takes RenderPlain. Each note in turn takes the last
+  // ramp when its gain and the gains it starts from match, or lays out its
+  // own. That puts the gains of each sample in the order the loops read them,
+  // at twice their level. Saws that have finished a fade are left out.
+  // Dividing by 48, 24 and 6 scales the steps along with the gains. Notes
+  // with a level or step too small to scale stop here for RenderPlain. The
+  // code needs every register, so it stays in one piece.
+  static __attribute__((always_inline)) inline bool RenderRamps(
+      const Note* note, const Note* last, const Drawbars& drawbars) {
+    static_assert(__builtin_offsetof(StringSynthOscillator, phase_) == 0 &&
+                  __builtin_offsetof(StringSynthOscillator, frequency_) == 8 &&
+                  __builtin_offsetof(StringSynthOscillator, a_) == 12 &&
+                  __builtin_offsetof(StringSynthOscillator, d_) == 24 &&
+                  __builtin_offsetof(Note, voice) == 8 &&
+                  sizeof(Note) == 16 &&
+                  __builtin_offsetof(Drawbars, top) == 16 &&
+                  __builtin_offsetof(Drawbars, key) == 28 &&
+                  __builtin_offsetof(Drawbars, start) == 32 &&
+                  __builtin_offsetof(Drawbars, saws) == 48 &&
+                  __builtin_offsetof(Drawbars, ramp) == 52 &&
+                  __builtin_offsetof(Drawbars, step) == 260 &&
+                  __builtin_offsetof(Drawbars, shifted) == 272 &&
+                  kRampSize == 12, "the code below uses this layout");
+    bool settled = true;
+    do {
+      float phase, current, f, df, z, w, edge, four;
+      const float* gains = drawbars.saw;
+      const float* centre = Centres(0);
+      float* to;
+      uint32_t left, moved;
+      StringSynthOscillator* voice;
+      const Note* end = last;
+      __asm__ volatile(
+        // The voice, the end of the list, the centres, whether anything
+        // moves, and the drawbars.
+        "%[y] = 0\n"
+        "[--sp] = {%[g]}\n"
+        "[--sp] = {%[y]}\n"
+        "[--sp] = {%[k]}\n"
+        "[--sp] = {%[end]}\n"
+        "[--sp] = {%[g]}\n"
+        "%[four] = 0x3F000000\n"
+        "%[k] = %[rest]\n"
+        ".Lstring_note%=:\n"
+        "%[rest] = %[k] #\n%[z] = [%[k]+0]\n"
+        "%[x] = [%[g]+28]\n"
+        "%[f] = %[z] #\n%[w] = [%[k]+4]\n"
+        "iff (%[z] > %[four]) goto .Lstring_shift%=\n"
+        "%[df] = %[w] ^ %[x] #\n%[u] = [%[k]+8]\n"
+        "if (%[df] != 0) goto .Lstring_miss%=\n"
+        "%[now] = [%[u]+12]\n"
+        "%[z] = [%[g]+32]\n"
+        "%[x] = [%[u]+16]\n"
+        "%[df] = %[now] ^ %[z] #\n%[w] = [%[g]+36]\n"
+        "%[now] = [%[u]+20]\n"
+        "%[y] = %[x] ^ %[w] #\n%[z] = [%[g]+40]\n"
+        "%[df] = %[df] | %[y] #\n%[x] = [%[u]+24]\n"
+        "%[y] = %[now] ^ %[z] #\n%[w] = [%[g]+44]\n"
+        "%[df] = %[df] | %[y]\n"
+        "%[y] = %[x] ^ %[w]\n"
+        "%[df] = %[df] | %[y]\n"
+        "if (%[df] != 0) goto .Lstring_other%=\n"
+        ".Lstring_ready%=:\n"
+        "%[y] = %[f] #\n%[w] = [%[u]+8]\n"
+        "%[df] = 0 #\n%[x] = [%[g]+48]\n"
+        "%[f] = %[w] #\n%[z] = [%[u]+0]\n"
+        "if (%[y] != %[w]) %{\n"
+        "%[y] = %[y] - %[w] (f)\n"
+        "%[four] = 0x41400000\n"
+        "%[df] = %[y] / %[four] (f)\n"
+        "%[y] = %[f] + %[df] (f)\n"
+        "%}\n"
+        "if (%[y] == %[f]) %{\n%[df] = 0\n%}\n"
+        "%[phase] = %[z] #\n%[k] = [sp+8]\n"
+        "%[z] = ftoi(%[z]) (trunc) #\n%[now] = [%[u]+4]\n"
+        "%[out] = %[rest] #\n[sp+0] = %[u]\n"
+        "%[four] = 0x40800000\n"
+        "%[z] = %[z] << 4 #\n%[out] = [%[out]+12]\n"
+        "%[k] = %[k] + %[z]\n"
+        "%[now] = %[now] + %[now] (f)\n"
+        "%[g] = %[g] + 52 #\n%[w] = [%[k]+12]\n"
+        "%[end] = %[out] + 48\n"
+        "%[edge] = %[w]\n"
+        "if (%[x] != 4) goto .Lstring_faded%=\n"
+        "if (%[df] == 0) goto .Lstring_GAIN_top%=\n"
+        PLAITS_STRING_LOOP4(GLIDE)
+        // Every gain left out must stay too small to matter.
+        ".Lstring_faded%=:\n"
+        "if (%[x] == 0) goto .Lstring_plain%=\n"
+        "%[y] = 0x25000000 #\n%[z] = [sp+0]\n"
+        "%[w] = [%[z]+12]\n"
+        "%[z] = [%[z]+4]\n"
+        "ifs (%[w] <= 0) goto .Lstring_plain%=\n"
+        "%[z] = %[z] << 1\n"
+        "if (%[z] < %[y]) goto .Lstring_plain%=\n"
+        "if (%[x] == 3) goto .Lstring_three%=\n"
+        "if (%[df] != 0) goto .Lstring_GLIDE2_top%=\n"
+        PLAITS_STRING_LOOP4(PAIR)
+        ".Lstring_PAIR_edge%=:\n"
+        PLAITS_STRING_PAIR_EDGE
+        "if (%[df] != 0) goto .Lstring_GLIDE2_rejoin%=\n"
+        PLAITS_STRING_REJOIN4(PAIR, "z")
+        PLAITS_STRING_PAIR_BLEP
+        PLAITS_STRING_LOOP2(GLIDE2)
+        PLAITS_STRING_REJOIN2(GLIDE2, "z")
+        ".Lstring_three%=:\n"
+        "if (%[df] != 0) goto .Lstring_GLIDE3_top%=\n"
+        PLAITS_STRING_LOOP4(TRIO)
+        ".Lstring_TRIO_edge%=:\n"
+        PLAITS_STRING_TRIO_EDGE
+        "if (%[df] != 0) goto .Lstring_GLIDE3_rejoin%=\n"
+        PLAITS_STRING_REJOIN4(TRIO, "u")
+        PLAITS_STRING_LOOP2(GLIDE3)
+        PLAITS_STRING_REJOIN2(GLIDE3, "u")
+        ".Lstring_GAIN_edge%=:\n"
+        PLAITS_STRING_GAIN_EDGE
+        "if (%[df] != 0) goto .Lstring_GLIDE_rejoin%=\n"
+        PLAITS_STRING_REJOIN12(GAIN, "u", 9002)
+        ".Lstring_GLIDE_rejoin%=:\n"
+        PLAITS_STRING_REJOIN4(GLIDE, "u")
+        PLAITS_STRING_LOOP12(GAIN)
+        // The four gains to save follow the ramp, or the part of it in use.
+        ".Lstring_done%=:\n"
+        "%[four] = 0x3F000000 #\n%[u] = [%[g]+0]\n"
+        "%[now] = %[now] * %[four] (f) #\n%[z] = [%[g]+4]\n"
+        "%[y] = 0 #\n%[x] = [sp+0]\n"
+        "%[now] = %[now] + %[y] (f) #\n%[w] = [%[g]+8]\n"
+        "%[k] = %[rest] #\n[%[x]+12] = %[u]\n"
+        "%[k] = %[k] + 16 #\n%[u] = [%[g]+12]\n"
+        "%[z] = %[phase] #\n[%[x]+16] = %[z]\n"
+        "%[w] = %[f] #\n[%[x]+20] = %[w]\n"
+        "[%[x]+0] = %[z]\n"
+        "[%[x]+4] = %[now]\n"
+        "%[y] = %[df] #\n%[z] = [sp+12]\n"
+        "[%[x]+8] = %[w]\n"
+        "%[z] = %[z] | %[y] #\n%[g] = [sp+16]\n"
+        "[%[x]+24] = %[u]\n"
+        "%[y] = %[k] #\n%[w] = [sp+4]\n"
+        "[sp+12] = %[z]\n"
+        "if (%[y] != %[w]) goto .Lstring_note%=\n"
+        "%[u] = 0\n"
+        "goto .Lstring_quit%=\n"
+        // The same gain from another start, or another gain.
+        ".Lstring_other%=:\n"
+        "%[k] = %[rest]\n"
+        "%[w] = [%[k]+4]\n"
+        ".Lstring_miss%=:\n"
+        "[--sp] = {%[rest]}\n"
+        "[--sp] = {%[u]}\n"
+        "%[rest] = %[w] #\n[%[g]+28] = %[w]\n"
+        "%[z] = %[g] #\n%[now] = [%[u]+12]\n"
+        "%[x] = [%[z]+0]\n"
+        ".Lramp_start%=:\n"
+        "%[y] = 0x42400000\n"
+        "%[phase] = %[x] * %[rest] (f) #\n%[out] = [%[u]+16]\n"
+        "%[phase] = %[phase] - %[now] (f) #\n%[x] = [%[z]+4]\n"
+        "%[phase] = %[phase] / %[y] (f) #\n%[k] = [%[u]+20]\n"
+        "%[y] = 0x41C00000\n"
+        "%[edge] = %[x] * %[rest] (f) #\n%[x] = [%[z]+8]\n"
+        "%[edge] = %[edge] - %[out] (f) #\n%[w] = [%[u]+24]\n"
+        "%[df] = %[now] & %[out] #\n%[u] = [%[z]+12]\n"
+        "%[edge] = %[edge] / %[y] (f) #\n[%[g]+32] = %[now]\n"
+        "%[df] = %[df] & %[phase] #\n[%[g]+36] = %[out]\n"
+        "%[end] = %[u] << 1 #\n[%[g]+40] = %[k]\n"
+        "%[df] = %[df] & %[edge] #\n[%[g]+44] = %[w]\n"
+        "%[z] = %[g] + 52\n"
+        "if (%[end] == 0) goto .Lramp_drop%=\n"
+        ".Lramp_four%=:\n"
+        "%[y] = 0x41400000\n"
+        "%[four] = %[x] * %[rest] (f)\n"
+        "%[end] = %[u] * %[rest] (f)\n"
+        "%[four] = %[four] - %[k] (f)\n"
+        "%[end] = %[end] - %[w] (f)\n"
+        "%[four] = %[four] / %[y] (f)\n"
+        "%[y] = 0x40C00000\n"
+        "%[df] = %[df] & %[k]\n"
+        "%[end] = %[end] / %[y] (f)\n"
+        "%[df] = %[df] & %[w]\n"
+        "%[df] = %[df] & %[four]\n"
+        "%[df] = %[df] & %[end]\n"
+        PLAITS_STRING_CHECK(4)
+        "%[w] = %[w] + 0x00800000\n"
+        ".Lramp_ready4%=:\n"
+        "%[now] = %[now] + %[phase] (f)\n"
+        PLAITS_STRING_TIMES11(
+            PLAITS_STRING_ADD("out", "edge", "now") PLAITS_STRING_ADD("k", "four", "out")
+            PLAITS_STRING_ADD("w", "end", "k") PLAITS_STRING_ADD("now", "phase", "w"))
+        PLAITS_STRING_ADD("out", "edge", "now") PLAITS_STRING_ADD("k", "four", "out")
+        PLAITS_STRING_ADD("w", "end", "k")
+        "%[y] = 0x3F000000 #\n[%[z]++=4] = %[w]\n"
+        "%[w] = %[w] * %[y] (f)\n"
+        "%[df] = 4\n"
+        // The last gains follow the ramp, and then whether they all rested.
+        ".Lramp_last%=:\n"
+        "%[y] = 0x40800000\n"
+        "%[now] = %[now] * %[y] (f) #\n%[x] = [%[g]+32]\n"
+        "%[out] = %[out] + %[out] (f) #\n%[u] = [%[g]+36]\n"
+        "%[x] = %[x] ^ %[now] #\n[%[z]+0] = %[now]\n"
+        "%[y] = %[u] ^ %[out] #\n%[u] = [%[g]+40]\n"
+        "%[y] = %[y] | %[x] #\n%[x] = [%[g]+44]\n"
+        "%[u] = %[u] ^ %[k] #\n[%[z]+4] = %[out]\n"
+        "%[y] = %[y] | %[u] #\n[%[z]+8] = %[k]\n"
+        "%[x] = %[x] ^ %[w] #\n[%[z]+12] = %[w]\n"
+        "%[y] = %[y] | %[x] #\n%[x] = [sp+20]\n"
+        // A first gain that ends at zero could change the sign of a zero sum.
+        "if (%[df] == 4) goto .Lramp_moved%=\n"
+        "ifs (%[now] <= 0) goto .Lramp_small%=\n"
+        ".Lramp_moved%=:\n"
+        "%[x] = %[x] | %[y]\n"
+        "[sp+20] = %[x]\n"
+        "goto .Lramp_end%=\n"
+        ".Lramp_small%=:\n"
+        "%[df] = 0\n"
+        "goto .Lramp_end%=\n"
+        ".Lramp_drop%=:\n"
+        PLAITS_STRING_REST("w", ".Lramp_four%=")
+        "ifs (%[now] <= 0) goto .Lramp_four%=\n"
+        "[%[g]+260] = %[phase]\n"
+        "[%[g]+264] = %[edge]\n"
+        "%[y] = %[x] << 1\n"
+        "if (%[y] != 0) goto .Lramp_three%=\n"
+        // Replay reads all three steps at an exact zero crossing. The third
+        // saw in a two-saw ramp has a zero step, even after a three-saw note.
+        "[%[g]+268] = %[y]\n"
+        PLAITS_STRING_REST("k", ".Lramp_three%=")
+        PLAITS_STRING_CHECK(2)
+        ".Lramp_ready2%=:\n"
+        "%[now] = %[now] + %[phase] (f)\n"
+        PLAITS_STRING_TIMES11(
+            PLAITS_STRING_ADD("out", "edge", "now") PLAITS_STRING_ADD("now", "phase", "out"))
+        PLAITS_STRING_ADD("out", "edge", "now")
+        "%[df] = 2 #\n[%[z]++=4] = %[out]\n"
+        "goto .Lramp_last%=\n"
+        ".Lramp_three%=:\n"
+        "%[y] = 0x41400000\n"
+        "%[four] = %[x] * %[rest] (f)\n"
+        "%[four] = %[four] - %[k] (f)\n"
+        "%[df] = %[df] & %[k]\n"
+        "%[four] = %[four] / %[y] (f)\n"
+        "%[df] = %[df] & %[four]\n"
+        "[%[g]+268] = %[four]\n"
+        PLAITS_STRING_CHECK(3)
+        ".Lramp_ready3%=:\n"
+        "%[now] = %[now] + %[phase] (f)\n"
+        PLAITS_STRING_TIMES11(
+            PLAITS_STRING_ADD("out", "edge", "now") PLAITS_STRING_ADD("k", "four", "out")
+            PLAITS_STRING_ADD("now", "phase", "k"))
+        PLAITS_STRING_ADD("out", "edge", "now") PLAITS_STRING_ADD("k", "four", "out")
+        "%[df] = 3 #\n[%[z]++=4] = %[k]\n"
+        "goto .Lramp_last%=\n"
+        // Zeros can scale too, but only by a product. Look at each value.
+        ".Lramp_check4%=:\n"
+        "%[rest] = -1\n"
+        PLAITS_STRING_LOW("w") PLAITS_STRING_LOW("end")
+        "%[w] = %[w] + %[w] (f)\n"
+        "goto .Lramp_low3%=\n"
+        ".Lramp_check3%=:\n"
+        "%[rest] = -1\n"
+        ".Lramp_low3%=:\n"
+        PLAITS_STRING_LOW("k") PLAITS_STRING_LOW("four")
+        "goto .Lramp_low2%=\n"
+        ".Lramp_check2%=:\n"
+        "%[rest] = -1\n"
+        ".Lramp_low2%=:\n"
+        PLAITS_STRING_LOW("now") PLAITS_STRING_LOW("out")
+        PLAITS_STRING_LOW("phase") PLAITS_STRING_LOW("edge")
+        "%[y] = 0x51FFFFFF\n"
+        "if (%[rest] < %[y]) goto .Lramp_small%=\n"
+        "%[y] = 0x3E800000\n"
+        "%[now] = %[now] * %[y] (f)\n"
+        "%[y] = 0x3F000000\n"
+        "%[out] = %[out] * %[y] (f)\n"
+        "if (%[x] == 4) goto .Lramp_ready4%=\n"
+        "if (%[x] == 3) goto .Lramp_ready3%=\n"
+        "goto .Lramp_ready2%=\n"
+        ".Lramp_end%=:\n"
+        "%[x] = %[df]\n"
+        "{%[u]} = [sp++]\n"
+        "{%[rest]} = [sp++]\n"
+        "[%[g]+48] = %[x]\n"
+        "goto .Lstring_ready%=\n"
+        // Move down by octaves. These levels are for this note alone.
+        ".Lstring_shift%=:\n"
+        "%[z] = %[g] + 16 #\n%[x] = [%[g]+0]\n"
+        "%[out] = [%[g]+4]\n"
+        ".Lstring_octave%=:\n"
+        "%[f] = %[f] * %[four] (f) #\n%[w] = [%[z]++=4]\n"
+        "%[now] = %[out]\n"
+        "%[out] = %[x]\n"
+        "%[x] = 0\n"
+        "iff (%[f] <= %[four]) goto .Lstring_lower%=\n"
+        "%[y] = %[z] - %[g]\n"
+        "if (%[y] != 28) goto .Lstring_octave%=\n"
+        "goto .Lstring_plain%=\n"
+        ".Lstring_lower%=:\n"
+        "%[z] = %[g] + 272\n"
+        "[%[z]+0] = %[x]\n"
+        "[%[z]+4] = %[out]\n"
+        "[%[z]+8] = %[now]\n"
+        "[%[z]+12] = %[w]\n"
+        "%[y] = %[x] ^ -1 #\n%[w] = [%[k]+4]\n"
+        "%[u] = [%[k]+8]\n"
+        "%[k] = %[y]\n"
+        "[--sp] = {%[rest]}\n"
+        "[--sp] = {%[u]}\n"
+        "%[rest] = %[w] #\n[%[g]+28] = %[k]\n"
+        "%[now] = [%[u]+12]\n"
+        "goto .Lramp_start%=\n"
+        ".Lstring_PAIR_zero%=:\n"
+        "%[u] = 2\n"
+        "goto .Lstring_quit%=\n"
+        ".Lstring_TRIO_zero%=:\n"
+        "%[u] = 3\n"
+        "goto .Lstring_quit%=\n"
+        ".Lstring_plain%=:\n"
+        "%[u] = 1\n"
+        ".Lstring_quit%=:\n"
+        "{%[x]} = [sp++]\n"
+        "{%[z]} = [sp++]\n"
+        "{%[z]} = [sp++]\n"
+        "{%[y]} = [sp++]\n"
+        "{%[z]} = [sp++]\n"
+        : [phase] "=&r"(phase), [now] "=&w"(current), [out] "=&w"(to),
+          [k] "+&w"(centre), [g] "+&w"(gains), [edge] "=&r"(edge),
+          [f] "=&r"(f), [x] "=&w"(voice), [y] "=&r"(moved), [z] "=&w"(z),
+          [w] "=&w"(w), [u] "=&w"(left), [end] "+&r"(end),
+          [four] "=&r"(four), [df] "=&r"(df), [rest] "+&r"(note)
+        :
+        : "cc", "memory");
+      settled &= !moved;
+      if (__builtin_expect(!left, 1)) break;
+      if (left == 1) {
+        settled &= note->voice->RenderPlain(
+            note->frequency, note->gain, drawbars, note->out, kRampSize);
+      } else {
+        settled &= Replay(voice, gains, left, to,
+                          reinterpret_cast<float*>(
+                              reinterpret_cast<uintptr_t>(end)), df);
+      }
+    } while (++note != last);
+    return settled;
+  }
+
+#undef PLAITS_STRING_ADD
+#undef PLAITS_STRING_TIMES11
+#undef PLAITS_STRING_CHECK
+#undef PLAITS_STRING_LOW
+#undef PLAITS_STRING_REST
+
+  // The ramp holds one gain per saw and sample, so its start follows
+  // from the number of samples that were mixed.
+  static __attribute__((noinline)) bool Replay(
+      StringSynthOscillator* voice, const float* gains, uint32_t saws,
+      float* out, float* end, float df) {
+    float* const start = end - kRampSize;
+    const size_t done = out - start;
+    gains -= done * saws;
+    const Drawbars* drawbars = reinterpret_cast<const Drawbars*>(
+        reinterpret_cast<uintptr_t>(gains) - __builtin_offsetof(Drawbars, ramp));
+    // The steps are scaled like the gains in the ramp.
+    return voice->Repeat(df, drawbars->step[0] * 4.0f,
+                         drawbars->step[1] * 2.0f, drawbars->step[2],
+                         start, done, kRampSize);
+  }
+#endif
+
+  // With scaled set, mix the four saws at twice their level, with each
+  // octave factor folded into its gain. Tiny() rules out subnormal
+  // products, so every sum is exactly twice the reference and needs no
+  // doubling on the way out.
+  template<bool settled, bool scaled>
+  __attribute__((always_inline)) inline bool RenderImpl(
+      float df, float da, float db, float dc, float dd,
+      float* __restrict out, size_t size) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+    if (!size) return true;
+    float phase = phase_, frequency = frequency_;
+    float current = scaled ? next_sample_ * 2.0f : next_sample_;
+    float a = a_, b = b_, c = c_, d = d_;
+    if (scaled) {
+      a *= 0.25f;
+      b *= 0.5f;
+      d *= 2.0f;
+      da *= 0.25f;
+      db *= 0.5f;
+      dd *= 2.0f;
+    }
+    float ramp[9];
+    ramp[0] = df;
+    ramp[1] = da;
+    ramp[2] = db;
+    ramp[3] = dc;
+    ramp[4] = dd;
+    ramp[5] = 4.0f;
+    if (!scaled) {
+      ramp[6] = 0.125f;
+      ramp[7] = 0.25f;
+      ramp[8] = 0.5f;
+    }
+    const float* centre = Centres(static_cast<int>(phase));
+    float* const end = out + size;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Each pass moves the phase, then mixes one sample. An edge corrects
+    // both neighbouring samples and rejoins the unrolled loop at its mix, so
+    // that the loop always finishes on its last step. The phase moves by less
+    // than one and can only enter the next segment. Each load shares a packet
+    // with independent arithmetic. Keep the three additions in order.
+    static_assert(!settled && !scaled, "the scaled loops are written out");
+    uint32_t z = size;
+    float w, x = df, y = da, sum;
+    __asm__ volatile(
+        PLAITS_STRING_RUN4(QUIET, "w")
+        ".Lstring_done%=:\n"
+        : [phase] "+&r"(phase), [now] "+&w"(current), [out] "+&w"(out),
+          [k] "+&w"(centre), [f] "+&r"(frequency), [a] "+&r"(a),
+          [b] "+&r"(b), [c] "+&r"(c), [d] "+&r"(d), [x] "+&w"(x),
+          [y] "+&w"(y), [z] "+&w"(z), [w] "=&w"(w), [sum] "=&r"(sum)
+        : [ramp] "w"(ramp), [end] "r"(end)
+        : "cc", "memory");
+#else
+    do {
+      if (!settled) {
+        frequency += ramp[0];
+        a += ramp[1];
+        b += ramp[2];
+      }
+      phase += frequency;
+      if (!settled) {
+        c += ramp[3];
+        d += ramp[4];
+      }
+      float blep = 0.0f;
+      if (phase >= centre[3]) {
+        // The phase moves by less than one, so it enters the next segment.
+        // A zero step needs no test. It can only change the sign of a zero,
+        // which neither the output nor the saved sample keeps.
+        const float edge = centre[3];
+        const int segment = static_cast<int>(edge);
+        const float t = (phase - edge) / frequency;
+        float height = 0.0f;
+        centre += 4;
+        if (segment == 8) {
+          phase -= 8.0f;
+          height = scaled ? 8.0f * a : a;
+          centre -= 32;
+        }
+        if (!(segment & 3)) height += scaled ? 4.0f * b : b;
+        if (!(segment & 1)) height += scaled ? 2.0f * c : c;
+        height += d;
+        current -= stmlib::ThisBlepSample(t) * height;
+        blep = stmlib::NextBlepSample(t) * height;
+      }
+      *out++ += scaled ? current : current * 2.0f;
+      current = scaled ? (phase - 4.0f) * a : (phase - 4.0f) * a * 0.125f;
+      current -= blep;
+      current += scaled ? (phase - centre[0]) * b
+                        : (phase - centre[0]) * b * 0.25f;
+      current += scaled ? (phase - centre[1]) * c
+                        : (phase - centre[1]) * c * 0.5f;
+      current += (phase - centre[2]) * d;
+    } while (out != end);
+#endif
+    SaveSample(scaled ? current * 0.5f : current);
+    phase_ = phase;
+    if (settled) return true;
+    if (scaled) {
+      a *= 4.0f;
+      b *= 2.0f;
+      d *= 0.5f;
+    }
+    const bool fixed = frequency == frequency_ &&
+        a == a_ && b == b_ && c == c_ && d == d_;
+    frequency_ = frequency;
+    a_ = a;
+    b_ = b;
+    c_ = c;
+    d_ = d;
+    return fixed;
+  }
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+#undef PLAITS_STRING_ENTER8
+#undef PLAITS_STRING_GAIN_LAST
+#undef PLAITS_STRING_GAIN_NEXT
+#undef PLAITS_STRING_GAIN_TEST
+#undef PLAITS_STRING_GLIDE_LAST
+#undef PLAITS_STRING_GLIDE_NEXT
+#undef PLAITS_STRING_GLIDE_TEST
+#undef PLAITS_STRING_GLIDE2_LAST
+#undef PLAITS_STRING_GLIDE2_NEXT
+#undef PLAITS_STRING_GLIDE2_TEST
+#undef PLAITS_STRING_GLIDE3_LAST
+#undef PLAITS_STRING_GLIDE3_NEXT
+#undef PLAITS_STRING_GLIDE3_TEST
+#undef PLAITS_STRING_HELD_LAST
+#undef PLAITS_STRING_HELD_NEXT
+#undef PLAITS_STRING_HELD_TEST
+#undef PLAITS_STRING_LOW_LAST
+#undef PLAITS_STRING_LOW_NEXT
+#undef PLAITS_STRING_LOW_TEST
+#undef PLAITS_STRING_PAIR_LAST
+#undef PLAITS_STRING_PAIR_NEXT
+#undef PLAITS_STRING_PAIR_TEST
+#undef PLAITS_STRING_THREE_LAST
+#undef PLAITS_STRING_THREE_NEXT
+#undef PLAITS_STRING_THREE_TEST
+#undef PLAITS_STRING_TRIO_LAST
+#undef PLAITS_STRING_TRIO_NEXT
+#undef PLAITS_STRING_TRIO_TEST
+#undef PLAITS_STRING_GLIDE_STOP
+#undef PLAITS_STRING_GLIDE2_STOP
+#undef PLAITS_STRING_GLIDE3_STOP
+#undef PLAITS_STRING_PAIR_STOP
+#undef PLAITS_STRING_TRIO_STOP
+#undef PLAITS_STRING_FINISH
+#undef PLAITS_STRING_GAIN_EDGE
+#undef PLAITS_STRING_GAIN_MIX
+#undef PLAITS_STRING_GAIN_MOVE
+#undef PLAITS_STRING_GLIDE2_MIX
+#undef PLAITS_STRING_GLIDE2_MOVE
+#undef PLAITS_STRING_GLIDE3_MIX
+#undef PLAITS_STRING_GLIDE3_MOVE
+#undef PLAITS_STRING_GLIDE_MIX
+#undef PLAITS_STRING_GLIDE_MOVE
+#undef PLAITS_STRING_HELD_EDGE
+#undef PLAITS_STRING_HELD_SUM
+#undef PLAITS_STRING_WRITE_SUM
+#undef PLAITS_STRING_STORE
+#undef PLAITS_STRING_WRITE_NEXT
+#undef PLAITS_STRING_WRITE_MOVE
+#undef PLAITS_STRING_WRITE_TEST
+#undef PLAITS_STRING_WRITE_MIX
+#undef PLAITS_STRING_WRITE_LAST
+#undef PLAITS_STRING_HELD_MIX
+#undef PLAITS_STRING_HELD_MOVE
+#undef PLAITS_STRING_LOOP12
+#undef PLAITS_STRING_LOOP2
+#undef PLAITS_STRING_LOOP4
+#undef PLAITS_STRING_LOOP8
+#undef PLAITS_STRING_LOW_BLEP
+#undef PLAITS_STRING_LOW_EDGE
+#undef PLAITS_STRING_LOW_MIX
+#undef PLAITS_STRING_LOW_MOVE
+#undef PLAITS_STRING_PAIR_BLEP
+#undef PLAITS_STRING_PAIR_EDGE
+#undef PLAITS_STRING_PAIR_MIX
+#undef PLAITS_STRING_PAIR_MOVE
+#undef PLAITS_STRING_QUIET_EDGE
+#undef PLAITS_STRING_QUIET_MIX
+#undef PLAITS_STRING_QUIET_MOVE
+#undef PLAITS_STRING_REJOIN12
+#undef PLAITS_STRING_REJOIN2
+#undef PLAITS_STRING_REJOIN4
+#undef PLAITS_STRING_REJOIN8
+#undef PLAITS_STRING_RUN4
+#undef PLAITS_STRING_STEP
+#undef PLAITS_STRING_THREE_EDGE
+#undef PLAITS_STRING_THREE_MIX
+#undef PLAITS_STRING_THREE_MOVE
+#undef PLAITS_STRING_TRIO_EDGE
+#undef PLAITS_STRING_TRIO_MIX
+#undef PLAITS_STRING_TRIO_MOVE
+#endif
+
+  float phase_, next_sample_, frequency_;
+  float a_, b_, c_, d_;
 
   DISALLOW_COPY_AND_ASSIGN(StringSynthOscillator);
 };
-  
+
 }  // namespace plaits
 
 #endif  // PLAITS_DSP_OSCILLATOR_STRING_SYNTH_OSCILLATOR_H_

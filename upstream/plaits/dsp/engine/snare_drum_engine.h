@@ -49,6 +49,16 @@ class SnareDrumEngine : public Engine {
       size_t size,
       bool* already_enveloped);
 
+  /* State that outlives the engine object while another model is selected.
+   * Plaits keeps every engine, so a drum selected again resumes its tail.
+   * Restore into an engine that has just been through Init. */
+  struct SavedState {
+    AnalogSnareDrum::SavedState analog_snare_drum;
+    SyntheticSnareDrum::SavedState synthetic_snare_drum;
+  };
+  void SaveState(SavedState* dest) const;
+  void RestoreState(const SavedState& src);
+
  private:
   AnalogSnareDrum analog_snare_drum_;
   SyntheticSnareDrum synthetic_snare_drum_;

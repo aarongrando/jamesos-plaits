@@ -48,7 +48,6 @@ PLAITS_COLD_INIT_ATTR void NoiseEngine::Init(BufferAllocator* allocator) {
   previous_q_ = 0.0f;
   previous_mode_ = 0.0f;
 
-  temp_buffer_ = allocator->Allocate<float>(kMaxRunSize);
   steady = true;
 }
 
@@ -73,14 +72,6 @@ void NoiseEngine::Render(
       parameters.timbre * (128.0f - clock_lowest_note) + clock_lowest_note);
   const float q = 0.5f * SemitonesToRatio(parameters.morph * 120.0f);
   const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
-  // The two clocks take turns drawing from the random sequence.
-  const float clock_f1 = clock_f * f1 / f0;
-  for (size_t i = 0; i < size; i += kBlockSize) {
-    const size_t n = min(size - i, kBlockSize);
-    clocked_noise_[0].Render(sync, clock_f, aux + i, n);
-    clocked_noise_[1].Render(sync, clock_f1, temp_buffer_ + i, n);
-  }
-  
   ParameterInterpolator f0_modulation(&previous_f0_, f0, size);
   ParameterInterpolator f1_modulation(&previous_f1_, f1, size);
   ParameterInterpolator q_modulation(&previous_q_, q, size);
@@ -101,17 +92,18 @@ void NoiseEngine::Render(
   struct Step {
     float hp, bp, lp;
   };
-  auto svf_step = [](float in, float g, float rg, float h, float* s1,
-                     float* s2) {
-    Step r;
-    r.hp = (in - rg * *s1 - *s2) * h;
-    const float g_hp = g * r.hp;
-    r.bp = g_hp + *s1;
-    *s1 = g_hp + r.bp;
-    const float g_bp = g * r.bp;
-    r.lp = g_bp + *s2;
-    *s2 = g_bp + r.lp;
-    return r;
+  auto svf_step = [](float in, float g, float r, float h, float& s1,
+                     float& s2) {
+    Step result;
+    // At high Q, rounding r + g before multiplication changes the decay.
+    result.hp = (in - r * s1 - g * s1 - s2) * h;
+    const float g_hp = g * result.hp;
+    result.bp = g_hp + s1;
+    s1 = g_hp + result.bp;
+    const float g_bp = g * result.bp;
+    result.lp = g_bp + s2;
+    s2 = g_bp + result.lp;
+    return result;
   };
 
   // The low-pass and high-pass gains have opposite sign tests on the
@@ -133,8 +125,11 @@ void NoiseEngine::Render(
   const float first_f0 = f0_modulation.subsample(1.0f);
   const float first_f1 = f1_modulation.subsample(1.0f);
   const float first_q = q_modulation.subsample(1.0f);
-  if (size && first_f0 == previous_f0_ && first_f1 == previous_f1_ &&
-      first_q == previous_q_) {
+  const bool held = size && !(size & 3) && first_f0 == previous_f0_ &&
+      first_f1 == previous_f1_ && first_q == previous_q_ &&
+      mode_value + mode_increment == mode_value;
+  float gain = 1.0f;
+  if (held) {
     // A held block keeps the previous f0, f1 and q. The first one
     // computes the coefficients and gain, and a ramp invalidates them.
     // The gain is positive, so zero marks an empty cache.
@@ -143,60 +138,154 @@ void NoiseEngine::Render(
       const float r = PositiveReciprocal(first_q);
       cached_g0_ = OnePole::tan<FREQUENCY_ACCURATE>(first_f0);
       cached_g1_ = OnePole::tan<FREQUENCY_ACCURATE>(first_f1);
-      cached_rg0_ = r + cached_g0_;
-      cached_rg1_ = r + cached_g1_;
+      cached_r_ = r;
       cached_h0_ = PositiveReciprocal(
           1.0f + r * cached_g0_ + cached_g0_ * cached_g0_);
       cached_h1_ = PositiveReciprocal(
           1.0f + r * cached_g1_ + cached_g1_ * cached_g1_);
     }
-    const float gain = cached_gain_;
-    const float g0 = cached_g0_;
-    const float rg0 = cached_rg0_;
-    const float h0 = cached_h0_;
-    const float g1 = cached_g1_;
-    const float rg1 = cached_rg1_;
-    const float h1 = cached_h1_;
-    // Two passes keep each loop's live values within the register file:
-    // pass 1 runs the shared-coefficient filter (output and its band-pass),
-    // pass 2 adds the second band-pass. Same per-sample values as one loop.
-    float* a = aux;
-    float* o = out;
-    size_t n = size;
-    if (mode_increment == 0.0f) {
-      // Constant gains let the filter and the mix share products.
-      mode_value += mode_increment;
-      const float balance = 1.0f - 2.0f * mode_value;
-      const float hp_gain = std::min(balance, 0.0f);
-      const float bp_gain = 1.0f - __builtin_fabsf(balance);
-      const float lp_gain = std::max(balance, 0.0f);
-      while (n--) {
-        const Step s = svf_step(*a * gain, g0, rg0, h0, &lp_hp_1, &lp_hp_2);
-        *o++ = hp_gain * s.hp + bp_gain * s.bp + lp_gain * s.lp;
-        *a++ = s.bp;
-      }
-    } else {
-      while (n--) {
-        mode_value += mode_increment;
-        const Step s = svf_step(*a * gain, g0, rg0, h0, &lp_hp_1, &lp_hp_2);
-        *o++ = mix(s, mode_value);
-        *a++ = s.bp;
-      }
-    }
-    a = aux;
-    const float* in_2 = temp_buffer_;
-    n = size;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-#pragma clang loop unroll_count(2)
-#endif
-    while (n--) {
-      const Step s = svf_step(*in_2++ * gain, g1, rg1, h1, &bp_1, &bp_2);
-      *a = *a + s.bp;
-      ++a;
-    }
+    gain = cached_gain_;
   } else {
     cached_gain_ = 0.0f;
-    const float* in_2 = temp_buffer_;
+  }
+
+  // The two clocks take turns drawing from the random sequence. OUT carries
+  // the second one until the filters replace it.
+  const float clock_f0 = FiniteClamp(clock_f, 0.0f, 1.0f);
+  const float clock_f1 = FiniteClamp(clock_f * f1 / f0, 0.0f, 1.0f);
+  uint32_t random_state = Random::state();
+  for (size_t i = 0; i < size; i += kBlockSize) {
+    const size_t n = min(size - i, kBlockSize);
+    clocked_noise_[0].Render(sync, clock_f0, gain, aux + i, n, &random_state);
+    clocked_noise_[1].Render(sync, clock_f1, gain, out + i, n, &random_state);
+  }
+  Random::Seed(random_state);
+
+  if (held) {
+    const float balance = 1.0f - 2.0f * mode_value;
+    const float bp_gain = 1.0f - __builtin_fabsf(balance);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Both filters in one loop of four frames. Each # pairs two independent
+    // operations. The multimode output has either a high-pass or a low-pass
+    // component, so there are two versions of the loop.
+    const float constants[5] = {
+      cached_r_, cached_h0_, cached_h1_, bp_gain, balance
+    };
+    register const float* data __asm__("r0") = constants;
+    register float* a __asm__("r1") = aux;
+    register float* o __asm__("r2") = out;
+    register float s1 __asm__("r8") = lp_hp_1;
+    register float s2 __asm__("r9") = lp_hp_2;
+    register float t1 __asm__("r10") = bp_1;
+    register float t2 __asm__("r11") = bp_2;
+    register float g0 __asm__("r12") = cached_g0_;
+    register float g1 __asm__("r13") = cached_g1_;
+    register size_t loops __asm__("r14") = size >> 2;
+#define FM1_NOISE_FILTERS(FRAME) \
+    __asm__ volatile( \
+        ".Lnext%=:\n" FRAME FRAME FRAME FRAME \
+        "if (--r14 != 0) goto .Lnext%=\n" \
+        : "+r"(a), "+r"(o), "+r"(s1), "+r"(s2), "+r"(t1), "+r"(t2), \
+          "+r"(loops) \
+        : "r"(data), "r"(g0), "r"(g1) \
+        : "r3", "r4", "r5", "r6", "r7", "r15", "memory", "cc")
+    if (balance < 0.0f) {
+      FM1_NOISE_FILTERS(
+      "r15 = r12 * r8 (f) #\n"
+      "r3 = [r0+0]\n"
+      "r4 = r13 * r10 (f)\n"
+      "r6 = r3 * r10 (f) #\n"
+      "r5 = [r1+0]\n"
+      "r7 = r3 * r8 (f) #\n"
+      "r3 = [r2+0]\n"
+      "r5 = r5 - r7 (f)\n"
+      "r3 = r3 - r6 (f)\n"
+      "r15 = r5 - r15 (f) #\n"
+      "r5 = [r0+8]\n"
+      "r6 = r15 - r9 (f)\n"
+      "r15 = r3 - r4 (f) #\n"
+      "r3 = [r0+4]\n"
+      "r4 = r15 - r11 (f)\n"
+      "r3 = r6 * r3 (f)\n"
+      "r15 = r4 * r5 (f)\n"
+      "r5 = r12 * r3 (f) #\n"
+      "r4 = [r0+16]\n"
+      "r6 = r5 + r8 (f)\n"
+      "r8 = r4 * r3 (f) #\n"
+      "r3 = [r0+12]\n"
+      "r15 = r13 * r15 (f)\n"
+      "r3 = r3 * r6 (f)\n"
+      "r4 = r15 + r10 (f)\n"
+      "r3 = r3 + r8 (f)\n"
+      "r8 = r5 + r6 (f)\n"
+      "r3 = r6 + r4 (f) #\n"
+      "[r2++=4] = r3\n"
+      "r10 = r12 * r6 (f)\n"
+      "r3 = r13 * r4 (f) #\n"
+      "[r1++=4] = r3\n"
+      "r5 = r10 + r9 (f)\n"
+      "r6 = r3 + r11 (f)\n"
+      "r9 = r10 + r5 (f)\n"
+      "r10 = r15 + r4 (f)\n"
+      "r11 = r3 + r6 (f)\n");
+    } else {
+      FM1_NOISE_FILTERS(
+      "r15 = r13 * r10 (f) #\n"
+      "r3 = [r0+0]\n"
+      "r5 = r12 * r8 (f) #\n"
+      "r4 = [r2+0]\n"
+      "r7 = r3 * r10 (f) #\n"
+      "r6 = [r1+0]\n"
+      "r4 = r4 - r7 (f)\n"
+      "r3 = r3 * r8 (f)\n"
+      "r4 = r4 - r15 (f)\n"
+      "r15 = r6 - r3 (f) #\n"
+      "r3 = [r0+8]\n"
+      "r15 = r15 - r5 (f) #\n"
+      "r5 = [r0+4]\n"
+      "r6 = r15 - r9 (f)\n"
+      "r15 = r4 - r11 (f)\n"
+      "r5 = r6 * r5 (f) #\n"
+      "r4 = [r0+12]\n"
+      "r15 = r15 * r3 (f)\n"
+      "r3 = r12 * r5 (f)\n"
+      "r15 = r13 * r15 (f)\n"
+      "r5 = r3 + r8 (f)\n"
+      "r6 = r15 + r10 (f)\n"
+      "r8 = r3 + r5 (f)\n"
+      "r3 = r5 + r6 (f)\n"
+      "r10 = r15 + r6 (f)\n"
+      "r3 = r12 * r5 (f) #\n"
+      "[r1++=4] = r3\n"
+      "r4 = r4 * r5 (f)\n"
+      "r15 = r3 + r9 (f) #\n"
+      "r5 = [r0+16]\n"
+      "r6 = r13 * r6 (f)\n"
+      "r9 = r5 * r15 (f)\n"
+      "r5 = r6 + r11 (f)\n"
+      "r4 = r4 + r9 (f)\n"
+      "r9 = r3 + r15 (f)\n"
+      "r11 = r6 + r5 (f) #\n"
+      "[r2++=4] = r4\n");
+    }
+#undef FM1_NOISE_FILTERS
+    lp_hp_1 = s1;
+    lp_hp_2 = s2;
+    bp_1 = t1;
+    bp_2 = t2;
+#else
+    const float hp_gain = std::min(balance, 0.0f);
+    const float lp_gain = std::max(balance, 0.0f);
+    for (size_t i = 0; i < size; ++i) {
+      const Step s = svf_step(aux[i], cached_g0_, cached_r_, cached_h0_,
+                              lp_hp_1, lp_hp_2);
+      const Step t = svf_step(out[i], cached_g1_, cached_r_, cached_h1_,
+                              bp_1, bp_2);
+      out[i] = hp_gain * s.hp + bp_gain * s.bp + lp_gain * s.lp;
+      aux[i] = s.bp + t.bp;
+    }
+#endif
+  } else {
     while (size--) {
       const float f0 = f0_modulation.Next();
       const float f1 = f1_modulation.Next();
@@ -213,12 +302,12 @@ void NoiseEngine::Render(
       // Preserve the rounded reciprocals before applying the two filters.
       __asm__("" : "+r"(h0), "+r"(h1));
 #endif
-      const Step s = svf_step(*aux * gain, g0, r + g0, h0,
-                              &lp_hp_1, &lp_hp_2);
+      const Step s = svf_step(*aux * gain, g0, r, h0,
+                              lp_hp_1, lp_hp_2);
       mode_value += mode_increment;
+      const Step t = svf_step(*out * gain, g1, r, h1,
+                              bp_1, bp_2);
       *out++ = mix(s, mode_value);
-      const Step t = svf_step(*in_2++ * gain, g1, r + g1, h1,
-                              &bp_1, &bp_2);
       *aux++ = s.bp + t.bp;
     }
   }

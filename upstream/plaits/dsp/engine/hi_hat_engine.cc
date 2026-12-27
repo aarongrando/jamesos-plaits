@@ -55,6 +55,16 @@ PLAITS_COLD_INIT_ATTR void HiHatEngine::Reset() {
   
 }
 
+PLAITS_COLD_INIT_ATTR void HiHatEngine::SaveState(SavedState* dest) const {
+  hi_hat_1_.SaveState(&dest->hi_hat_1);
+  hi_hat_2_.SaveState(&dest->hi_hat_2);
+}
+
+PLAITS_COLD_INIT_ATTR void HiHatEngine::RestoreState(const SavedState& src) {
+  hi_hat_1_.RestoreState(src.hi_hat_1);
+  hi_hat_2_.RestoreState(src.hi_hat_2);
+}
+
 void HiHatEngine::Render(
     const EngineParameters& parameters,
     float* out,
@@ -80,8 +90,7 @@ void HiHatEngine::Render(
         SemitonesToRatio(-decay * 84.0f);
     coefficients.cut_decay = 1.0f - 0.0025f *
         SemitonesToRatio(-decay * 36.0f);
-#if 1 && \
-    1
+#if !PLAITS_ORIGINAL_CLOCK
     /* These are per-sample VCA coefficients. Preserve the 44.1 kHz time
      * constant at any non-reference source rate by scaling coefficient loss
      * in proportion to the rate change. The loss is at most 0.003, so this
@@ -110,47 +119,25 @@ void HiHatEngine::Render(
   const fm1_drum_profile_scope_t main_scope =
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_MAIN, static_cast<uint32_t>(size));
 #endif
-  // OUT and AUX are two separate hi-hats. The one the caller does not read
-  // only keeps its noise clock running (see HiHat::SkipRender); read again,
-  // it starts from rest instead of resuming a held tail.
-  if (parameters.resume & ENGINE_SKIP_OUT) hi_hat_1_.Init();
-  if (parameters.resume & ENGINE_SKIP_AUX) hi_hat_2_.Init();
-  const bool read[2] = {
-      !(parameters.skip & ENGINE_SKIP_OUT), !(parameters.skip & ENGINE_SKIP_AUX)
-  };
   const bool trigger = parameters.trigger & TRIGGER_RISING_EDGE;
-  if (read[0]) {
-    hi_hat_1_.RenderMetal(
-        sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
-        temp_buffer_, temp_buffer_ + size, out, size);
-  }
-  if (read[1]) {
-    hi_hat_2_.RenderMetal(
-        sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
-        temp_buffer_, temp_buffer_ + size, aux, size);
-  }
+  hi_hat_1_.RenderMetal(
+      sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
+      temp_buffer_, temp_buffer_ + size, out, size);
+  hi_hat_2_.RenderMetal(
+      sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
+      temp_buffer_, temp_buffer_ + size, aux, size, parameters.in_blocks);
   // The hats take turns drawing from the random sequence.
   HatNoise noise(f0, parameters.harmonics);
   const size_t block = parameters.in_blocks ? kBlockSize : size;
   for (size_t i = 0; i < size; i += block) {
-    const float before = hi_hat_1_.noise_clock();
-    if (read[0]) {
-      hi_hat_1_.RenderNoise(
-          sustain, parameters.accent, decay, coefficients, noise, out + i, block);
-    } else {
-      hi_hat_1_.SkipRender(noise, block);
-    }
-    if (read[1]) {
-      hi_hat_2_.RenderNoise(
-          sustain, parameters.accent, decay, coefficients, noise, aux + i, block);
-    } else {
-      hi_hat_2_.SkipRender(
-          noise, block, before, hi_hat_1_.noise_clock());
-    }
+    hi_hat_1_.RenderNoise(
+        sustain, parameters.accent, decay, coefficients, noise, out + i, block);
+    hi_hat_2_.RenderNoise(
+        sustain, parameters.accent, decay, coefficients, noise, aux + i, block);
   }
   Random::Seed(noise.rng);
-  if (read[0]) hi_hat_1_.RenderHighPass(out, size);
-  if (read[1]) hi_hat_2_.RenderHighPass(aux, size);
+  hi_hat_1_.RenderHighPass(out, size);
+  hi_hat_2_.RenderHighPass(aux, size);
 #if FM1_DRUM_PROFILE
   fm1_drum_profile_end(main_scope);
   const fm1_drum_profile_scope_t aux_scope =

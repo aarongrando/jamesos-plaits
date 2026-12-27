@@ -44,6 +44,8 @@ class ModalVoice {
   ~ModalVoice() { }
   
   void Init();
+
+  using StructureRamp = Resonator::StructureRamp;
   void Render(
       bool sustain,
       bool trigger,
@@ -58,7 +60,8 @@ class ModalVoice {
       float* temp,
       float* out,
       float* aux,
-      size_t size);
+      size_t size,
+      const StructureRamp* ramp = nullptr);
   
  private:
   ResonatorSvf<1> excitation_filter_;

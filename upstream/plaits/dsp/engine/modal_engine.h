@@ -38,6 +38,12 @@ class ModalEngine : public Engine {
  public:
   ModalEngine() { }
   ~ModalEngine() { }
+
+  // Reset clears the resonator and excitation filter, retaining the
+  // smoothed structure control.
+  using SavedState = float;
+  void SaveState(SavedState* dest) const { *dest = harmonics_lp_; }
+  void RestoreState(const SavedState& src) { harmonics_lp_ = src; }
   
   virtual void Init(stmlib::BufferAllocator* allocator);
   virtual void Reset();
