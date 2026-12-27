@@ -51,6 +51,8 @@ class GrainEnvelope {
   void Init() {
     from_ = 0.0f;
     interval_ = 1.0f;
+    step_ = 0.0f;
+    size_ratio_ = 0.0f;
     phase_ = 1.0f;
     fm_ = 0.0f;
     amplitude_ = 0.5f;
@@ -68,7 +70,7 @@ class GrainEnvelope {
       fm_ = 16.0f;
       randomize = true;
     } else {
-      phase_ += rate * fm_;
+      phase_ += step_;
       if (__builtin_expect(phase_ >= 1.0f, 0)) {
         phase_ -= static_cast<float>(static_cast<int>(phase_));
         randomize = true;
@@ -84,8 +86,15 @@ class GrainEnvelope {
       } else {
         fm_ = 0.5f + 1.5f * stmlib::Random::GetFloat();
       }
+      step_ = rate * fm_;
     }
     return randomize;
+  }
+
+  // The grain rate and size of the next blocks.
+  inline void set_shape(float rate, float size_ratio) {
+    step_ = rate * fm_;
+    size_ratio_ = size_ratio;
   }
 
   // Whether the last evaluation gave the pitch that the grain keeps.
@@ -96,8 +105,8 @@ class GrainEnvelope {
   inline float amplitude() const { return amplitude_; }
 
   // Advance the phase, unless a new grain begins or the voice may move.
-  inline __attribute__((always_inline)) bool Hold(float rate) {
-    const float phase = phase_ + rate * fm_;
+  inline __attribute__((always_inline)) bool Hold() {
+    const float phase = phase_ + step_;
     if (__builtin_expect(phase >= hold_, 0)) return false;
     phase_ = phase;
     return true;
@@ -124,8 +133,8 @@ class GrainEnvelope {
   }
 
   // Evaluate() for a grain which was and remains spaced.
-  inline __attribute__((always_inline)) void EvaluateSpaced(float size_ratio) {
-    const float target = SpacedAmplitude(phase_, size_ratio);
+  inline __attribute__((always_inline)) void EvaluateSpaced() {
+    const float target = SpacedAmplitude(phase_, size_ratio_);
     filter_coefficient_ *= 0.95f;
     const float change =
         (target - amplitude_) * (0.5f - filter_coefficient_);
@@ -134,11 +143,12 @@ class GrainEnvelope {
   
   // The grain spacing selects both the pitch trajectory and the
   // amplitude curve. Only a change of mode resets the smoothing.
-  inline __attribute__((always_inline)) float Evaluate(
-      float size_ratio, float* expo_amount) {
+  inline __attribute__((always_inline)) float Evaluate(float* expo_amount) {
+    const float size_ratio = size_ratio_;
     const bool spaced = size_ratio >= kRatioUnit;
     float target_amplitude = 1.0f;
-    if (__builtin_expect(spaced, 1)) {
+    // Most blocks with spaced grains do not come here, see RenderSettled().
+    if (__builtin_expect(spaced, 0)) {
       *expo_amount = from_;
       target_amplitude = SpacedAmplitude(phase_, size_ratio);
     } else {
@@ -157,45 +167,44 @@ class GrainEnvelope {
   }
   
  private:
-  // The R3 loop over settled voices addresses these by byte offset.
-  float phase_;
   float fm_;
-  float hold_;  // The phase at which RenderSettled() must hand over.
-  float filter_coefficient_;
-  float amplitude_;
   float from_;
   float interval_;
   bool was_spaced_;
+  // The R3 loop over settled voices addresses these by byte offset.
+  float phase_;
+  float step_;  // Of the phase, in a block.
+  float hold_;  // The phase at which RenderSettled() must hand over.
+  float filter_coefficient_;
+  float amplitude_;
+  float size_ratio_;
   
   DISALLOW_COPY_AND_ASSIGN(GrainEnvelope);
 };
 
-// Shared controls and the two accumulated outputs of this block.
+// Shared controls and the two accumulated outputs of the current block.
 struct SwarmBlock {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   // The settled loop addresses these by byte offset. The constants let it
   // load each one alongside an arithmetic operation.
-  float density;
-  float size_ratio;  // Of the next voice.
   float* saw;
   float* sine;
   float to;
-  const char* end;
+  const char* first;
   float limit;
   float minus_half;
   float filter_step;
   float half;
   float frames;
-  uint32_t low_norm;
-  uint32_t norm_range;
   float sine_offset;
   float one;
-  float ratio_step;
+  float scale;
 #else
-  float density;
   float* saw;
   float* sine;
 #endif
+  const float* end;  // Of all blocks of the saw.
+  float density;
   float f0;
   float spread;
   bool start_burst;
@@ -207,6 +216,16 @@ class SwarmVoice {
   SwarmVoice() { }
   ~SwarmVoice() { }
   
+  inline void set_shape(float rate, float size_ratio) {
+    envelope_.set_shape(rate, size_ratio);
+  }
+  // The voice may move from now on.
+  inline void Unsettle(float spread) {
+    envelope_.set_settled(false);
+    const float linear_amount = rank_ * (rank_ + 0.01f) * spread * 0.25f;
+    linear_ = 1.0f + linear_amount;
+  }
+
   void Init(float rank) {
     rank_ = rank;
     envelope_.Init();
@@ -219,6 +238,8 @@ class SwarmVoice {
     epsilon_ = 0.0f;
     sine_scale_ = 0.0f;
     sine_gain_ = 0.0f;
+    saw_limit_ = 0.0f;
+    linear_ = 1.0f;
   }
 
   // A spaced grain keeps its pitch. Once both oscillators have reached it only
@@ -226,74 +247,56 @@ class SwarmVoice {
   // spread. Returns false, with nothing changed, if anything else may move.
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   // On R3 this renders consecutive settled voices, at best up to the end of
-  // the block. It returns the first one that it has not finished. If only the
-  // saw of that voice is missing, wrapped is set and block->to holds its gain.
-  static inline __attribute__((always_inline)) SwarmVoice* RenderSettled(
-      SwarmVoice* first, SwarmBlock* block, bool* wrapped) {
-    static_assert(sizeof(SwarmVoice) == 72 &&
-        __builtin_offsetof(SwarmVoice, x_) == 32 &&
-        __builtin_offsetof(SwarmVoice, next_sample_) == 64,
+  // the last block. Returns false, with the voice that may move, if it stops
+  // before that.
+  static inline __attribute__((always_inline)) bool RenderSettled(
+      SwarmVoice** current, SwarmBlock* block) {
+    static_assert(__builtin_offsetof(SwarmVoice, x_) == 40 &&
+        __builtin_offsetof(SwarmVoice, silence_) == 84,
         "R3 swarm voice layout");
-    static_assert(__builtin_offsetof(SwarmBlock, to) == 16 &&
-        __builtin_offsetof(SwarmBlock, ratio_step) == 60,
+    static_assert(__builtin_offsetof(SwarmBlock, to) == 8 &&
+        __builtin_offsetof(SwarmBlock, end) == 48,
         "R3 swarm block layout");
     register SwarmBlock* data __asm__("r0") = block;
-    // Biased so that short offsets reach every field, and those of the voice
-    // before it.
-    register char* voice __asm__("r1") = reinterpret_cast<char*>(first) + kBias;
-    register uint32_t saw_left __asm__("r2");
+    // Biased so that short offsets reach every field.
+    register char* voice __asm__("r1") =
+        reinterpret_cast<char*>(*current) + kBias;
+    register uint32_t progress __asm__("r2");
     // Each # pairs two independent operations. The start of the next envelope
     // fills the free slots of the saw. In order, for each voice:
-    //   phase' = phase + density * fm, which must stay below hold
+    //   phase' = phase + step, which must stay below hold
     //   grain = |(phase' - 0.5) * ratio|, silent from 2^27
     //   filter' = filter * 0.95, and the gain takes 0.5 - filter' of a step
-    //   0.5 < x * x + y * y < 2, tested on the bits of the sum
-    //   phase + 12 * frequency < 1.9998, or RenderSaw() takes over.
-    // Then twelve frames of the sine, and twelve frames of the saw.
+    // Then twelve frames of the sine, and twelve frames of the saw, or the
+    // equivalent of RenderSaw() if the phase has reached the limit.
     __asm__ volatile(
-      "r2 = [r1+40]\n"
-      "r3 = [r0+40]\n"
-      "r4 = [r1+20]\n"
-      "r13 = r2 * r3 (f) #\n"
-      "r2 = [r1+44]\n"
-      "r3 = [r1+16]\n"
-      "r9 = r2 + r13 (f) #\n"
-      "r2 = [r1+-16]\n"
-      "r13 = r4 * r4 (f) #\n"
-      "r4 = [r0+0]\n"
-      "r14 = r3 * r3 (f) #\n"
-      "r3 = [r1+-12]\n"
-      "r13 = r14 + r13 (f) #\n"
-      "r5 = [r0+28]\n"
-      "r14 = r4 * r3 (f) #\n"
-      "r3 = [r0+44]\n"
-      "r2 = r2 + r14 (f) #\n"
-      "r7 = [r0+48]\n"
-      "r12 = r13 - r3 #\n"
-      "r3 = [r0+4]\n"
-      "r13 = r2 + r5 (f) #\n"
-      "r5 = [r0+24]\n"
-      "r11 = r13 * r3 (f) #\n"
-      "r3 = [r0+32]\n"
-      "r4 = [r1+-4]\n"
+      "r7 = [r1+-28]\n"
+      "r2 = [r1+-32]\n"
+      "r3 = [r1+-20]\n"
+      "r2 = r2 + r7 (f) #\n"
+      "r7 = [r0+20]\n"
+      "r4 = [r0+24]\n"
+      "r9 = r2 + r7 (f) #\n"
+      "r7 = [r1+-12]\n"
+      "r3 = r3 * r4 (f) #\n"
+      "r6 = [r0+12]\n"
+      "r11 = r9 * r7 (f) #\n"
+      "r7 = [r0+28]\n"
       "r10 = r11 & 0x7FFFFFFF #\n"
-      "r6 = [r0+36]\n"
-      "r3 = r4 * r3 (f) #\n"
-      "r4 = [r1+-8]\n"
-      "r8 = r6 - r3 (f) #\n"
-      "r6 = [r0+20]\n"
+      "r4 = [r1+-24]\n"
+      "r8 = r7 - r3 (f) #\n"
+      "r5 = [r0+16]\n"
       ".Lvoice%=:\n"
       "iff (r2 >= r4) goto .Lslow%=\n"
-      "if (r12 >= r7) goto .Lslow%=\n"
       "r12 = 0\n"
       "iff (r10 >= r5) goto .Lsilent%=\n"
-      "r4 = [r0+52]\n"
 #if FM1_PLAITS_SINE_PAIRS
       "r7 = %[pairs]\n"
-      "r13 = r11 + r4 (f) #\n"
       "r4 = [r0+36]\n"
+      "r13 = r11 + r4 (f) #\n"
+      "r4 = [r0+28]\n"
       "r13 = ftoi(r13) (trunc) #\n"
-      "r5 = [r0+56]\n"
+      "r5 = [r0+40]\n"
       "r14 = r13 >> 19\n"
       "r7 <= insert(r14, p:3, l:9)\n"
       "r10 = r13 << 13 #\n"
@@ -302,10 +305,11 @@ class SwarmVoice {
       "r7 = [r7+0]\n"
 #else
       "r10 = %[slopes]\n"
-      "r13 = r11 + r4 (f) #\n"
       "r4 = [r0+36]\n"
+      "r13 = r11 + r4 (f) #\n"
+      "r4 = [r0+28]\n"
       "r13 = ftoi(r13) (trunc) #\n"
-      "r5 = [r0+56]\n"
+      "r5 = [r0+40]\n"
       "r14 = uextra(r13, p:19, l:9)\n"
       "r15 = %[sine]\n"
       "r14 = r14 << 2\n"
@@ -321,280 +325,403 @@ class SwarmVoice {
       "r5 = r10 + r5 (f)\n"
       "r12 = r5 * r4 (f)\n"
       ".Lsilent%=:\n"
-      "r11 = 0x3E000000 #\n"
-      "r4 = [r1+0]\n"
-      "r12 = r12 - r4 (f) #\n"
-      "r5 = [r1+16]\n"
-      "r12 = r8 * r12 (f) #\n"
-      "r6 = [r1+24]\n"
-      "r7 = r4 + r12 (f) #\n"
-      "r4 = [r1+20]\n"
-      "r7 = r7 * r11 (f) #\n"
-      "[r1+0] = r7\n"
-      "r3 = r6 * r4 (f) #\n"
-      "[r1+-4] = r3\n"
-      "r11 = r5 + r3 (f) #\n"
-      "r3 = [r0+60]\n"
-      "r12 = r6 * r11 (f) #\n"
-      "r5 = [r0+4]\n"
-      "r2 = r4 - r12 (f) #\n"
-      "[r1+-16] = r2\n"
-      "r3 = r5 * r3 (f)\n"
-      "r12 = r6 * r2 (f) #\n"
-      "r4 = [r1+28]\n"
-      "r5 = r11 + r12 (f) #\n"
-      "[r0+16] = r7\n"
-      "r3 = r7 * r4 (f) #\n"
-      "[r0+4] = r3\n"
-      "r12 = r6 * r5 (f) #\n"
-      "r4 = [r1+32]\n"
-      "r12 = r2 - r12 (f) #\n"
-      "r2 = [r0+40]\n"
-      "r13 = r6 * r12 (f)\n"
-      "r14 = r3 - r4 (f)\n"
-      "r13 = r5 + r13 (f)\n"
-      "r14 = r14 / r2 (f)\n"
-      "r2 = r6 * r13 (f)\n"
-      "r3 = r4 + r14 (f)\n"
-      "r12 = r12 - r2 (f)\n"
-      "r2 = r3 * r11 (f)\n"
-      "r3 = r3 + r14 (f)\n"
-      "r4 = r6 * r12 (f)\n"
-      "r5 = r3 * r5 (f)\n"
-      "r4 = r13 + r4 (f)\n"
-      "r11 = r3 + r14 (f)\n"
-      "r15 = r6 * r4 (f)\n"
-      "r13 = r11 * r13 (f)\n"
-      "r12 = r12 - r15 (f) #\n"
-      "r3 = [r0+12]\n"
-      "r11 = r11 + r14 (f)\n"
-      "r15 = r6 * r12 (f)\n"
-      "r8 = r11 * r4 (f)\n"
-      "r15 = r4 + r15 (f) #\n"
-      "r4 = [r3+4]\n"
-      "r11 = r11 + r14 (f)\n"
-      "r5 = r5 + r4 (f) #\n"
-      "r4 = [r3+0]\n"
-      "r10 = r6 * r15 (f) #\n"
-      "[r3+4] = r5\n"
-      "r4 = r2 + r4 (f) #\n"
-      "r2 = [r3+12]\n"
-      "r5 = r12 - r10 (f)\n"
-      "r7 = r8 + r2 (f) #\n"
-      "r2 = [r3+8]\n"
-      "r4 = r6 * r5 (f) #\n"
-      "[r3+0] = r4\n"
-      "r2 = r13 + r2 (f) #\n"
-      "[r3+12] = r7\n"
-      "r12 = r15 + r4 (f) #\n"
-      "r4 = [r3+16]\n"
-      "r13 = r6 * r12 (f) #\n"
-      "[r3+8] = r2\n"
-      "r15 = r11 * r15 (f)\n"
-      "r13 = r5 - r13 (f)\n"
-      "r2 = r15 + r4 (f)\n"
-      "r4 = r6 * r13 (f)\n"
-      "r11 = r11 + r14 (f) #\n"
-      "[r3+16] = r2\n"
-      "r2 = r12 + r4 (f)\n"
-      "r12 = r11 * r12 (f)\n"
-      "r15 = r6 * r2 (f) #\n"
-      "r4 = [r3+20]\n"
-      "r13 = r13 - r15 (f)\n"
-      "r4 = r12 + r4 (f)\n"
-      "r12 = r6 * r13 (f)\n"
-      "r11 = r11 + r14 (f) #\n"
-      "[r3+20] = r4\n"
-      "r12 = r2 + r12 (f) #\n"
-      "r4 = [r3+24]\n"
-      "r15 = r11 * r2 (f)\n"
-      "r8 = r6 * r12 (f)\n"
-      "r2 = r15 + r4 (f)\n"
-      "r4 = r13 - r8 (f)\n"
-      "r2 = r11 + r14 (f) #\n"
-      "[r3+24] = r2\n"
-      "r11 = r6 * r4 (f) #\n"
-      "r5 = [r3+28]\n"
-      "r11 = r12 + r11 (f)\n"
-      "r12 = r2 * r12 (f)\n"
-      "r13 = r6 * r11 (f)\n"
-      "r5 = r12 + r5 (f)\n"
-      "r4 = r4 - r13 (f)\n"
-      "r2 = r2 + r14 (f)\n"
-      "r7 = r6 * r4 (f)\n"
-      "r5 = r2 + r14 (f) #\n"
-      "[r3+28] = r5\n"
-      "r12 = r11 + r7 (f)\n"
-      "r11 = r2 * r11 (f)\n"
-      "r13 = r6 * r12 (f) #\n"
-      "r2 = [r3+32]\n"
-      "r13 = r4 - r13 (f)\n"
-      "r2 = r11 + r2 (f)\n"
-      "r11 = r6 * r13 (f)\n"
-      "r15 = r5 * r12 (f) #\n"
-      "[r3+32] = r2\n"
-      "r11 = r12 + r11 (f) #\n"
-      "r2 = [r3+36]\n"
-      "r12 = r5 + r14 (f) #\n"
-      "r4 = [r0+16]\n"
-      "r5 = r15 + r2 (f) #\n"
-      "r2 = [r1+36]\n"
-      "r5 = r12 + r14 (f) #\n"
-      "[r3+36] = r5\n"
-      "r12 = r12 * r11 (f) #\n"
-      "r7 = [r3+40]\n"
-      "r14 = r6 * r11 (f) #\n"
-      "[r1+32] = r5\n"
-      "r7 = r12 + r7 (f)\n"
-      "r12 = r4 - r2 (f) #\n"
-      "[r3+40] = r7\n"
-      "r13 = r13 - r14 (f) #\n"
-      "r4 = [r0+40]\n"
-      "r7 = r6 * r13 (f)\n"
-      "r8 = r12 / r4 (f)\n"
-      "r7 = r11 + r7 (f) #\n"
-      "r4 = [r3+44]\n"
-      "r11 = r5 * r7 (f) #\n"
-      "r5 = [r1+40]\n"
-      "[r1+16] = r7\n"
-      "r12 = r6 * r7 (f) #\n"
-      "r6 = [r0+56]\n"
-      "r7 = r11 + r4 (f) #\n"
-      "r4 = [r1+44]\n"
-      "[r3+44] = r7\n"
-      "r10 = 0x3FFFF972\n"
-      "r3 = r13 - r12 (f) #\n"
-      "r7 = [r0+8]\n"
-      "[r1+20] = r3\n"
-      "r3 = [r1+48]\n"
-      "iff (r9 >= r10) goto .Lwrap%=\n"
-      "r2 = r2 + r8 (f)\n"
-      "r13 = r3 - r6 (f) #\n"
-      "r3 = [r7+0]\n"
-      "r13 = r13 * r2 (f)\n"
-      "r14 = r4 + r5 (f)\n"
-      "r3 = r13 + r3 (f)\n"
-      "r13 = r14 + r5 (f)\n"
-      "r3 = r14 - r6 (f) #\n"
-      "[r7+0] = r3\n"
-      "r14 = r2 + r8 (f) #\n"
-      "r2 = [r7+4]\n"
-      "r3 = r3 * r14 (f)\n"
-      "r14 = r14 + r8 (f)\n"
-      "r2 = r3 + r2 (f)\n"
-      "r15 = r13 - r6 (f)\n"
-      "r2 = r14 + r8 (f) #\n"
-      "[r7+4] = r2\n"
-      "r14 = r15 * r14 (f) #\n"
-      "r3 = [r7+8]\n"
-      "r13 = r13 + r5 (f)\n"
-      "r3 = r14 + r3 (f)\n"
-      "r14 = r13 - r6 (f)\n"
-      "r3 = r2 + r8 (f) #\n"
-      "[r7+8] = r3\n"
-      "r14 = r14 * r2 (f) #\n"
-      "r2 = [r7+12]\n"
-      "r13 = r13 + r5 (f)\n"
-      "r2 = r14 + r2 (f)\n"
-      "r14 = r13 - r6 (f)\n"
-      "r2 = r13 + r5 (f) #\n"
-      "[r7+12] = r2\n"
-      "r13 = r14 * r3 (f) #\n"
-      "r4 = [r7+16]\n"
-      "r14 = r3 + r8 (f)\n"
-      "r3 = r13 + r4 (f)\n"
-      "r4 = r2 - r6 (f)\n"
-      "r2 = r2 + r5 (f) #\n"
-      "[r7+16] = r3\n"
-      "r13 = r4 * r14 (f) #\n"
-      "r3 = [r7+20]\n"
-      "r14 = r14 + r8 (f)\n"
-      "r3 = r13 + r3 (f)\n"
-      "r13 = r2 - r6 (f)\n"
-      "r2 = r2 + r5 (f) #\n"
-      "[r7+20] = r3\n"
-      "r13 = r13 * r14 (f) #\n"
-      "r3 = [r7+24]\n"
-      "r14 = r14 + r8 (f)\n"
-      "r3 = r13 + r3 (f)\n"
-      "r13 = r2 - r6 (f)\n"
-      "r1 = r1 + 72 #\n"
-      "[r7+24] = r3\n"
-      "r13 = r13 * r14 (f) #\n"
-      "r3 = [r7+28]\n"
-      "r2 = r2 + r5 (f)\n"
-      "r3 = r13 + r3 (f)\n"
-      "r4 = r2 - r6 (f)\n"
-      "r13 = r14 + r8 (f) #\n"
-      "[r7+28] = r3\n"
-      "r14 = r2 + r5 (f)\n"
-      "r15 = r4 * r13 (f) #\n"
-      "r2 = [r7+32]\n"
-      "r13 = r13 + r8 (f)\n"
-      "r3 = r15 + r2 (f) #\n"
-      "r2 = [r1+-12]\n"
-      "r15 = r14 - r6 (f) #\n"
-      "[r7+32] = r3\n"
-      "r14 = r14 + r5 (f) #\n"
-      "r3 = [r0+0]\n"
-      "r15 = r15 * r13 (f) #\n"
-      "r4 = [r7+36]\n"
-      "r9 = r3 * r2 (f) #\n"
-      "r2 = [r1+-4]\n"
-      "r4 = r15 + r4 (f) #\n"
-      "r3 = [r0+32]\n"
-      "r15 = r14 + r5 (f) #\n"
-      "[r7+36] = r4\n"
-      "r3 = r2 * r3 (f) #\n"
-      "r2 = [r1+-16]\n"
-      "r5 = r15 + r5 (f) #\n"
-      "r4 = [r0+28]\n"
-      "r14 = r14 - r6 (f) #\n"
-      "[r1+-28] = r5\n"
-      "r15 = r15 - r6 (f) #\n"
-      "r6 = [r1+16]\n"
-      "r2 = r2 + r9 (f) #\n"
-      "[r1+-24] = r5\n"
-      "r9 = r6 * r6 (f) #\n"
-      "r5 = [r0+4]\n"
-      "r13 = r13 + r8 (f) #\n"
-      "r6 = [r7+40]\n"
-      "r10 = r2 + r4 (f) #\n"
-      "r4 = [r0+40]\n"
-      "r11 = r10 * r5 (f) #\n"
-      "r5 = [r1+40]\n"
-      "r14 = r14 * r13 (f)\n"
-      "r10 = r5 * r4 (f) #\n"
-      "r4 = [r1+20]\n"
-      "r6 = r14 + r6 (f) #\n"
-      "r5 = [r0+36]\n"
-      "r6 = r13 + r8 (f) #\n"
-      "[r7+40] = r6\n"
-      "r13 = r4 * r4 (f) #\n"
-      "r4 = [r7+44]\n"
-      "r6 = r15 * r6 (f) #\n"
-      "[r1+-36] = r6\n"
-      "r8 = r5 - r3 (f) #\n"
-      "r5 = [r1+44]\n"
-      "r6 = r6 + r4 (f) #\n"
+      "r5 = [r1+-16]\n"
+      "r9 = r12 - r5 (f) #\n"
+      "r7 = [r1+4]\n"
+      "r9 = r8 * r9 (f) #\n"
       "r4 = [r0+44]\n"
+      "r5 = r5 + r9 (f) #\n"
+      "[r1+-32] = r2\n"
+      "r4 = r5 * r4 (f) #\n"
+      "r2 = [r1+8]\n"
+      "r9 = r4 * r7 (f) #\n"
+      "r7 = [r0+32]\n"
+      "r9 = r9 - r2 (f) #\n"
+      "r6 = [r1+-4]\n"
+      "r9 = r9 / r7 (f) #\n"
+      "r7 = [r1+0]\n"
+      "r3 = r2 + r9 (f) #\n"
+      "[r1+-20] = r3\n"
+      "r10 = r7 * r6 (f) #\n"
+      "r2 = [r1+-8]\n"
+      "r11 = r3 + r9 (f) #\n"
+      "[r1+-16] = r5\n"
+      "r10 = r2 + r10 (f) #\n"
+      "r5 = [r1+36]\n"
+      "r12 = r7 * r10 (f) #\n"
+      "r2 = [r0+4]\n"
+      "r12 = r6 - r12 (f)\n"
+      "r5 = umax(r2, r5) #\n"
+      "[r0+8] = r4\n"
+      "r4 = r7 * r12 (f)\n"
+      "r3 = r3 * r10 (f)\n"
+      "r4 = r10 + r4 (f)\n"
+      "r10 = r11 + r9 (f)\n"
+      "r13 = r7 * r4 (f)\n"
+      "r11 = r11 * r4 (f)\n"
+      "r12 = r12 - r13 (f) #\n"
+      "r6 = [r5+4]\n"
+      "r13 = r7 * r12 (f)\n"
+      "r6 = r11 + r6 (f)\n"
+      "r11 = r4 + r13 (f) #\n"
+      "r4 = [r5+0]\n"
+      "r13 = r7 * r11 (f) #\n"
+      "[r2+4] = r6\n"
+      "r3 = r3 + r4 (f)\n"
+      "r12 = r12 - r13 (f)\n"
+      "r13 = r10 * r11 (f) #\n"
+      "[r2+0] = r3\n"
+      "r14 = r7 * r12 (f) #\n"
+      "r3 = [r5+8]\n"
+      "r11 = r11 + r14 (f)\n"
+      "r3 = r13 + r3 (f)\n"
+      "r4 = r7 * r11 (f)\n"
+      "r10 = r10 + r9 (f)\n"
+      "r12 = r12 - r4 (f)\n"
+      "r13 = r10 * r11 (f)\n"
+      "r14 = r7 * r12 (f) #\n"
+      "[r2+8] = r3\n"
+      "r3 = r10 + r9 (f)\n"
+      "r10 = r11 + r14 (f) #\n"
+      "r4 = [r5+12]\n"
+      "r6 = r7 * r10 (f)\n"
+      "r4 = r13 + r4 (f)\n"
+      "r11 = r12 - r6 (f)\n"
+      "r4 = r3 * r10 (f) #\n"
+      "[r2+12] = r4\n"
+      "r6 = r7 * r11 (f)\n"
+      "r12 = r3 + r9 (f)\n"
+      "r10 = r10 + r6 (f) #\n"
+      "r3 = [r5+16]\n"
+      "r13 = r7 * r10 (f)\n"
+      "r3 = r4 + r3 (f)\n"
+      "r4 = r11 - r13 (f)\n"
+      "r3 = r12 * r10 (f) #\n"
+      "[r2+16] = r3\n"
+      "r11 = r7 * r4 (f) #\n"
+      "r6 = [r5+20]\n"
+      "r10 = r10 + r11 (f)\n"
+      "r3 = r3 + r6 (f)\n"
+      "r11 = r7 * r10 (f)\n"
+      "r6 = r12 + r9 (f)\n"
+      "r11 = r4 - r11 (f)\n"
+      "r4 = r6 * r10 (f)\n"
+      "r3 = r7 * r11 (f) #\n"
+      "[r2+20] = r3\n"
+      "r6 = r6 + r9 (f)\n"
+      "r10 = r10 + r3 (f) #\n"
+      "r3 = [r5+24]\n"
+      "r12 = r7 * r10 (f)\n"
+      "r3 = r4 + r3 (f)\n"
+      "r11 = r11 - r12 (f)\n"
+      "r3 = r6 + r9 (f) #\n"
+      "[r2+24] = r3\n"
+      "r12 = r7 * r11 (f)\n"
+      "r13 = r6 * r10 (f)\n"
+      "r10 = r10 + r12 (f) #\n"
+      "r4 = [r5+28]\n"
+      "r6 = r7 * r10 (f)\n"
+      "r4 = r13 + r4 (f)\n"
+      "r11 = r11 - r6 (f)\n"
+      "r6 = r3 * r10 (f)\n"
+      "r12 = r7 * r11 (f) #\n"
+      "[r2+28] = r4\n"
+      "r3 = r3 + r9 (f)\n"
+      "r10 = r10 + r12 (f) #\n"
+      "r4 = [r5+32]\n"
+      "r12 = r7 * r10 (f)\n"
+      "r4 = r6 + r4 (f)\n"
+      "r11 = r11 - r12 (f)\n"
+      "r6 = r3 + r9 (f)\n"
+      "r4 = r7 * r11 (f) #\n"
+      "[r2+32] = r4\n"
+      "r12 = r3 * r10 (f)\n"
+      "r3 = r6 + r9 (f)\n"
+      "r9 = r10 + r4 (f) #\n"
+      "r4 = [r5+36]\n"
+      "r10 = r6 * r9 (f) #\n"
+      "[r1+8] = r3\n"
+      "r6 = r12 + r4 (f) #\n"
+      "r4 = [r5+40]\n"
+      "r12 = r7 * r9 (f) #\n"
+      "[r2+36] = r6\n"
+      "r6 = r10 + r4 (f) #\n"
+      "r4 = [r0+8]\n"
+      "r10 = r11 - r12 (f) #\n"
+      "[r2+40] = r6\n"
+      "r6 = r7 * r10 (f)\n"
+      "r6 = r9 + r6 (f) #\n"
+      "r5 = [r5+44]\n"
+      "r9 = r3 * r6 (f) #\n"
+      "[r1+-8] = r6\n"
+      "r5 = r9 + r5 (f) #\n"
+      "r3 = [r0+32]\n"
+      "[r2+44] = r5\n"
+      "r5 = r7 * r6 (f) #\n"
+      "r2 = [r1+12]\n"
+      "r5 = r10 - r5 (f) #\n"
+      "r6 = [r1+28]\n"
+      "r7 = r4 - r2 (f) #\n"
+      "r4 = [r1+20]\n"
+      "r8 = r7 / r3 (f) #\n"
+      "[r1+-4] = r5\n"
+      "iff (r4 >= r6) goto .Lwrap%=\n"
+      "r9 = r2 + r8 (f) #\n"
+      "r2 = [r1+16]\n"
+      "r3 = r9 + r8 (f)\n"
+      "r12 = r4 + r2 (f) #\n"
+      "r4 = [r0+40]\n"
+      "r13 = r12 + r2 (f)\n"
+      "r12 = r12 - r4 (f) #\n"
+      "r5 = [r1+24]\n"
+      "r12 = r12 * r3 (f)\n"
+      "r14 = r3 + r8 (f)\n"
+      "r15 = r5 - r4 (f)\n"
+      "r10 = r13 + r2 (f)\n"
+      "r3 = r15 * r9 (f)\n"
+      "r5 = r13 - r4 (f)\n"
+      "r6 = r14 + r8 (f)\n"
+      "r9 = r5 * r14 (f)\n"
+      "r13 = r10 - r4 (f) #\n"
+      "r5 = [r1+36]\n"
+      "r13 = r13 * r6 (f) #\n"
+      "r7 = [r0+0]\n"
+      "r14 = r10 + r2 (f)\n"
+      "r5 = umax(r7, r5)\n"
+      "r15 = r14 - r4 (f)\n"
+      "r10 = r6 + r8 (f) #\n"
+      "r6 = [r5+0]\n"
+      "r15 = r15 * r10 (f)\n"
+      "r6 = r3 + r6 (f) #\n"
+      "r3 = [r5+8]\n"
+      "r14 = r14 + r2 (f) #\n"
+      "[r7+0] = r6\n"
+      "r6 = r9 + r3 (f) #\n"
+      "r3 = [r5+4]\n"
+      "r9 = r10 + r8 (f) #\n"
+      "[r7+8] = r6\n"
+      "r6 = r12 + r3 (f) #\n"
+      "r3 = [r5+16]\n"
+      "r12 = r14 - r4 (f) #\n"
+      "[r7+4] = r6\n"
+      "r6 = r15 + r3 (f) #\n"
+      "r3 = [r5+20]\n"
+      "r12 = r12 * r9 (f) #\n"
+      "[r7+16] = r6\n"
+      "r14 = r14 + r2 (f)\n"
+      "r6 = r12 + r3 (f) #\n"
+      "r3 = [r5+12]\n"
+      "r9 = r9 + r8 (f) #\n"
+      "[r7+20] = r6\n"
+      "r6 = r13 + r3 (f) #\n"
+      "r3 = [r5+24]\n"
+      "r12 = r14 - r4 (f) #\n"
+      "[r7+12] = r6\n"
+      "r6 = r14 + r2 (f)\n"
+      "r12 = r12 * r9 (f)\n"
+      "r9 = r9 + r8 (f)\n"
+      "r13 = r6 + r2 (f)\n"
+      "r3 = r12 + r3 (f)\n"
+      "r12 = r6 - r4 (f) #\n"
+      "r6 = [r5+28]\n"
+      "r12 = r12 * r9 (f)\n"
+      "r9 = r9 + r8 (f)\n"
+      "r6 = r12 + r6 (f)\n"
+      "r3 = r13 - r4 (f) #\n"
+      "[r7+24] = r3\n"
+      "r12 = r13 + r2 (f) #\n"
+      "[r7+28] = r6\n"
+      "r13 = r3 * r9 (f) #\n"
+      "r3 = [r5+32]\n"
+      "r14 = r12 + r2 (f)\n"
+      "r6 = r13 + r3 (f) #\n"
+      "r3 = [r5+36]\n"
+      "r13 = r14 + r2 (f) #\n"
+      "[r7+32] = r6\n"
+      "r12 = r12 - r4 (f)\n"
+      "r6 = r13 + r2 (f) #\n"
+      "r2 = [r5+44]\n"
+      "r9 = r9 + r8 (f) #\n"
+      "[r1+20] = r6\n"
+      "r14 = r14 - r4 (f) #\n"
+      "[r1+24] = r6\n"
+      "r12 = r12 * r9 (f) #\n"
+      "r5 = [r5+40]\n"
+      "r6 = r12 + r3 (f) #\n"
+      "r3 = [r1+32]\n"
+      "r9 = r9 + r8 (f) #\n"
+      "[r7+36] = r6\n"
+      "r12 = r13 - r4 (f)\n"
+      "r6 = r9 + r8 (f) #\n"
+      "r4 = [r0+28]\n"
+      "r12 = r12 * r6 (f) #\n"
+      "[r1+12] = r6\n"
+      "r1 = r3 #\n"
+      "r3 = [r0+24]\n"
+      "r6 = r12 + r2 (f) #\n"
+      "r2 = [r1+-20]\n"
+      "r9 = r14 * r9 (f) #\n"
       "[r7+44] = r6\n"
-      "r13 = r9 + r13 (f) #\n"
-      "r6 = [r0+20]\n"
-      "r9 = r5 + r10 (f) #\n"
-      "r5 = [r0+24]\n"
+      "r3 = r2 * r3 (f) #\n"
+      "r2 = [r1+-32]\n"
+      "r8 = r4 - r3 (f) #\n"
+      "r4 = [r1+-28]\n"
+      "r6 = r9 + r5 (f) #\n"
+      "r5 = [r0+20]\n"
+      "r2 = r2 + r4 (f) #\n"
+      "r4 = [r1+-24]\n"
+      "r9 = r2 + r5 (f) #\n"
+      "r5 = [r1+-12]\n"
+      "[r7+40] = r6\n"
+      "r11 = r9 * r5 (f) #\n"
+      "r5 = [r0+16]\n"
       "r10 = r11 & 0x7FFFFFFF #\n"
-      "r7 = [r0+48]\n"
-      "r12 = r13 - r4 #\n"
-      "r4 = [r1+-8]\n"
+      "r6 = [r0+12]\n"
+      ".Ltail%=:\n"
       "if (r1 != r6) goto .Lvoice%=\n"
-      ".Lslow%=:\n"
-      "r2 = 0\n"
+      "r7 = r7 + 48 #\n"
+      "r6 = [r0+4]\n"
+      "r6 = r6 + 48 #\n"
+      "[r0+0] = r7\n"
+      "[r0+4] = r6\n"
+      "r6 = [r0+48]\n"
+      "if (r7 != r6) goto .Lvoice%=\n"
+      "r2 = 1\n"
       "goto .Ldone%=\n"
       ".Lwrap%=:\n"
-      "r2 = 1\n"
+      "r12 = r2 #\n"
+      "r5 = [r1+16]\n"
+      "r2 = r4 #\n"
+      "r7 = [r0+0]\n"
+      "r9 = r5 #\n"
+      "r3 = [r1+24]\n"
+      "r11 = 0x40000000 #\n"
+      "r5 = [r0+40]\n"
+      "r10 = r5\n"
+      "r14 = r3 - r10 (f)\n"
+      "r6 = [r1+36]\n"
+      "r6 = umax(r7, r6)\n"
+      ".Lnext%=:\n"
+      "r12 = r12 + r8 (f) #\n"
+      "r4 = [r6+0]\n"
+      "r5 = r2 + r9 (f)\n"
+      "iff (r5 >= r11) goto .Lturn0%=\n"
+      "r15 = r14 * r12 (f)\n"
+      "r14 = r5 - r10 (f)\n"
+      ".Lturned0%=:\n"
+      "r3 = r15 + r4 (f)\n"
+      "r12 = r12 + r8 (f) #\n"
+      "r4 = [r6+4]\n"
+      "r2 = r5 + r9 (f) #\n"
+      "[r7+0] = r3\n"
+      "iff (r2 >= r11) goto .Lturn1%=\n"
+      "r15 = r14 * r12 (f)\n"
+      "r14 = r2 - r10 (f)\n"
+      ".Lturned1%=:\n"
+      "r3 = r15 + r4 (f)\n"
+      "r12 = r12 + r8 (f) #\n"
+      "r4 = [r6+8]\n"
+      "r5 = r2 + r9 (f) #\n"
+      "[r7+4] = r3\n"
+      "iff (r5 >= r11) goto .Lturn2%=\n"
+      "r15 = r14 * r12 (f)\n"
+      "r14 = r5 - r10 (f)\n"
+      ".Lturned2%=:\n"
+      "r3 = r15 + r4 (f)\n"
+      "r12 = r12 + r8 (f) #\n"
+      "r4 = [r6+12]\n"
+      "r2 = r5 + r9 (f) #\n"
+      "[r7+8] = r3\n"
+      "r15 = r14 * r12 (f) #\n"
+      "[r1+24] = r2\n"
+      "iff (r2 >= r11) goto .Lturn3%=\n"
+      "r14 = r2 - r10 (f)\n"
+      ".Lturned3%=:\n"
+      "r3 = r15 + r4 (f)\n"
+      "[r7+12] = r3\n"
+      "r7 = r7 + 16\n"
+      "r6 = r6 + 16\n"
+      "r3 = [r0+0]\n"
+      "r3 = r7 - r3\n"
+      "if (r3 != 48) goto .Lnext%=\n"
+      "r3 = r12 #\n"
+      "[r1+20] = r2\n"
+      "[r1+12] = r3\n"
+      "r1 = [r1+32]\n"
+      "r7 = [r1+-28]\n"
+      "r2 = [r1+-32]\n"
+      "r3 = [r1+-20]\n"
+      "r2 = r2 + r7 (f) #\n"
+      "r7 = [r0+20]\n"
+      "r4 = [r0+24]\n"
+      "r9 = r2 + r7 (f) #\n"
+      "r7 = [r1+-12]\n"
+      "r3 = r3 * r4 (f) #\n"
+      "r6 = [r0+12]\n"
+      "r11 = r9 * r7 (f) #\n"
+      "r7 = [r0+28]\n"
+      "r10 = r11 & 0x7FFFFFFF #\n"
+      "r4 = [r1+-24]\n"
+      "r8 = r7 - r3 (f) #\n"
+      "r5 = [r0+16]\n"
+      "r7 = [r0+0]\n"
+      "goto .Ltail%=\n"
+      ".Lturn0%=:\n"
+      "r5 = r5 - r11 (f)\n"
+      "r15 = r5 / r9 (f)\n"
+      "r13 = r15 * r15 (f)\n"
+      "r13 = r2 - r13 (f)\n"
+      "r13 = r13 - r10 (f)\n"
+      "r3 = r10 - r15 (f)\n"
+      "r3 = r3 * r3 (f)\n"
+      "r3 = r3 + r5 (f)\n"
+      "r14 = r3 - r10 (f) #\n"
+      "[r1+24] = r3\n"
+      "r15 = r13 * r12 (f)\n"
+      "goto .Lturned0%=\n"
+      ".Lturn1%=:\n"
+      "r2 = r2 - r11 (f)\n"
+      "r15 = r2 / r9 (f)\n"
+      "r13 = r15 * r15 (f)\n"
+      "r13 = r5 - r13 (f)\n"
+      "r13 = r13 - r10 (f)\n"
+      "r3 = r10 - r15 (f)\n"
+      "r3 = r3 * r3 (f)\n"
+      "r3 = r3 + r2 (f)\n"
+      "r14 = r3 - r10 (f) #\n"
+      "[r1+24] = r3\n"
+      "r15 = r13 * r12 (f)\n"
+      "goto .Lturned1%=\n"
+      ".Lturn2%=:\n"
+      "r5 = r5 - r11 (f)\n"
+      "r15 = r5 / r9 (f)\n"
+      "r13 = r15 * r15 (f)\n"
+      "r13 = r2 - r13 (f)\n"
+      "r13 = r13 - r10 (f)\n"
+      "r3 = r10 - r15 (f)\n"
+      "r3 = r3 * r3 (f)\n"
+      "r3 = r3 + r5 (f)\n"
+      "r14 = r3 - r10 (f) #\n"
+      "[r1+24] = r3\n"
+      "r15 = r13 * r12 (f)\n"
+      "goto .Lturned2%=\n"
+      ".Lturn3%=:\n"
+      "r2 = r2 - r11 (f)\n"
+      "r15 = r2 / r9 (f)\n"
+      "r13 = r15 * r15 (f)\n"
+      "r13 = r5 - r13 (f)\n"
+      "r13 = r13 - r10 (f)\n"
+      "r3 = r10 - r15 (f)\n"
+      "r3 = r3 * r3 (f)\n"
+      "r3 = r3 + r2 (f)\n"
+      "r14 = r3 - r10 (f) #\n"
+      "[r1+24] = r3\n"
+      "r15 = r13 * r12 (f)\n"
+      "goto .Lturned3%=\n"
+      ".Lslow%=:\n"
+      "r2 = 0\n"
       ".Ldone%=:\n"
-      : "+r"(voice), "=r"(saw_left)
+      : "+r"(voice), "=r"(progress)
 #if FM1_PLAITS_SINE_PAIRS
       : "r"(data), [pairs] "i"(fm1_sine_pairs)
 #else
@@ -602,31 +729,30 @@ class SwarmVoice {
 #endif
       : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
         "r13", "r14", "r15", "memory", "cc");
-    *wrapped = saw_left;
-    return reinterpret_cast<SwarmVoice*>(voice - kBias);
+    *current = reinterpret_cast<SwarmVoice*>(voice - kBias);
+    return progress;
   }
 
-  static const int kBias = 16;
+  static const int kBias = 48;
 
   inline bool settled() const { return envelope_.settled(); }
-
-  // Finish the voice for which a settled run has set wrapped.
-  inline void FinishSettled(SwarmBlock* block) {
-    RenderSaw(0.0f, block->to, block->saw, kBlockSize);
+  inline void set_silence(const float* silence) {
+    silence_ = reinterpret_cast<uintptr_t>(silence);
   }
+  inline void set_next(SwarmVoice* voice) {
+    next_ = reinterpret_cast<char*>(voice) + kBias;
+  }
+
 #else
   inline __attribute__((always_inline)) bool RenderSettled(
-      float size_ratio, float limit, SwarmBlock* block) {
-    if (!(size_ratio >= limit) ||
-        !envelope_.Hold(block->density)) {
-      return false;
-    }
-    envelope_.EvaluateSpaced(size_ratio);
+      SwarmBlock* block) {
+    if (!envelope_.Hold()) return false;
+    envelope_.EvaluateSpaced();
     const float scale = 1.0f / static_cast<float>(kNumSwarmVoices);
     const float to = envelope_.amplitude() * scale;
     // A pulse correction affects the first sample of the following block.
     // Run the straight section only when all twelve steps stay below wrap.
-    if (__builtin_expect(phase_ + kBlockSize * frequency_ < 1.9998f, 1)) {
+    if (__builtin_expect(phase_ < saw_limit_, 1)) {
       RenderRun<false>(0.0f, to, block->saw);
     } else {
       RenderSaw(0.0f, to, block->saw, kBlockSize);
@@ -639,13 +765,12 @@ class SwarmVoice {
 #endif
 
   // Render any block.
-  inline __attribute__((always_inline)) void Render(
-      float size_ratio, SwarmBlock* block) {
+  inline __attribute__((always_inline)) void Render(SwarmBlock* block) {
     const float scale = 1.0f / static_cast<float>(kNumSwarmVoices);
     // Burst mode is the only reachable mode (plaits_config.h).
     envelope_.Step(block->density, true, block->start_burst);
     float expo_amount;
-    const float to = envelope_.Evaluate(size_ratio, &expo_amount) * scale;
+    const float to = envelope_.Evaluate(&expo_amount) * scale;
     Move(expo_amount, to, block);
   }
   
@@ -662,10 +787,7 @@ class SwarmVoice {
     // Multiply in envelope order before truncating the biased 8.8 pitch.
     // Changing that order can select the adjacent pitch-table entry.
     f0 *= stmlib::SemitonesToRatio(48.0f * expo_amount * spread * rank_);
-    const float linear_amount = rank_ * (rank_ + 0.01f) * spread * 0.25f;
-    f0 *= 1.0f + linear_amount;
-
-    return f0;
+    return f0 * linear_;
   }
 
   // Render a block in which the pitch may still move.
@@ -696,11 +818,11 @@ class SwarmVoice {
     RenderSine<true>(epsilon_step, to * sine_scale_, block->sine, size);
     // Both ramps end within rounding of their targets. The voice settles
     // once the steps of a further block are too small to change either.
-    const bool held = envelope_.spaced() &&
+    const bool held = size == kBlockSize && envelope_.spaced() &&
         RoundedSum(frequency_, (frequency - frequency_) / n) == frequency_ &&
-        RoundedSum(epsilon_, (epsilon - epsilon_) / n) == epsilon_;
-    // Both paths normalize the sine each block, even when AUX is skipped.
-    // Only the pitch ramps need to hold.
+        RoundedSum(epsilon_, (epsilon - epsilon_) / n) == epsilon_ &&
+        KeepsNorm();
+    if (held) saw_limit_ = 1.9998f - n * frequency_;
     envelope_.set_settled(held);
   }
 
@@ -758,7 +880,7 @@ class SwarmVoice {
     float phase = phase_;
     float next_sample = next_sample_;
 #if defined(__clang__)
-#pragma clang loop unroll_count(4)
+#pragma clang loop unroll(disable)
 #endif
     for (size_t i = 0; i < size; ++i) {
 #if defined(__clang__)
@@ -823,6 +945,16 @@ class SwarmVoice {
     }
   }
 
+  // Whether Normalize() has nothing to do for as long as the pitch holds.
+  // Without rounding, q = x * x + y * y + e * x * y stays the same from frame
+  // to frame, and the norm lies between q / (1 + e / 2) and q / (1 - e / 2).
+  // The margins cover the rounding of kMaxHeldFrames.
+  inline bool KeepsNorm() const {
+    const float half = 0.5f * epsilon_;
+    const float q = x_ * x_ + y_ * y_ + epsilon_ * x_ * y_;
+    return q > 0.53f + 0.53f * half && q < 1.95f - 1.95f * half;
+  }
+
   // The magic circle of FastSineOscillator.
   template<bool moving>
   __attribute__((always_inline)) void RenderSine(
@@ -866,6 +998,12 @@ class SwarmVoice {
   float frequency_;
   float phase_;
   float next_sample_;
+  float saw_limit_;  // The phase from which a settled block may wrap.
+  char* next_;  // The biased address of the voice after this one, on R3.
+  // On R3, the address of a silent block that the first voice reads in place
+  // of the outputs, which are not cleared then. Zero for the other voices.
+  uintptr_t silence_;
+  float linear_;  // The detuning of the voice which stays as grains change.
 
   float rank_;
 };
@@ -885,12 +1023,18 @@ class SwarmEngine : public Engine {
       bool* already_enveloped);
   
  private:
+  // The call that resets the counter can add up to kMaxRunSize frames.
+  // KeepsNorm() covers this call plus at most kMaxHeldFrames - 1 more.
+  static const uint32_t kMaxHeldFrames = 8192;
+
   SwarmVoice* swarm_voice_;
+  SwarmBlock block_;
+  uint32_t held_frames_;
+  float* silence_;
   float note_;
   float timbre_;
   float morph_;
   float harmonics_;
-  float f0_;
   float density_;
   float size_ratio_;
   

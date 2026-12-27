@@ -357,15 +357,17 @@ void LPCSpeechSynthController::Render(
   // PlayFrame is the only operation that changes the LPC pitch within a block.
   const float f = synth_.ExcitationFrequency(prosody_amount, pitch_shift);
   ParameterInterpolator gain_modulation(&gain_, gain, size);
+  const bool steady = gain_modulation.subsample(1.0f) == gain_;
   
   float clock_phase = clock_phase_;
   float pending[2] = {next_sample_[0], next_sample_[1]};
   // Hold the last LPC output in registers between clock ticks.
   float last[2] = {sample_[0], sample_[1]};
-  while (size--) {
+  // Clock ticks carry a BLEP into only the next output. After
+  // that, a steady gain repeats the same two samples until the next tick.
+  while (size) {
     float this_sample[2] = {pending[0], pending[1]};
     pending[0] = pending[1] = 0.0f;
-    
     clock_phase += rate;
     if (clock_phase >= 1.0f) {
       clock_phase -= 1.0f;
@@ -385,9 +387,29 @@ void LPCSpeechSynthController::Render(
     }
     pending[0] += last[0];
     pending[1] += last[1];
-    const float gain = gain_modulation.Next();
-    *excitation++ = this_sample[0] * gain;
-    *output++ = this_sample[1] * gain;
+    const float level = gain_modulation.Next();
+    *excitation++ = this_sample[0] * level;
+    *output++ = this_sample[1] * level;
+    --size;
+    if (steady && size && clock_phase + rate < 1.0f) {
+      clock_phase += rate;
+      *excitation++ = pending[0] * level;
+      *output++ = pending[1] * level;
+      --size;
+      pending[0] = 0.0f + last[0];
+      pending[1] = 0.0f + last[1];
+      const float a = pending[0] * level;
+      const float b = pending[1] * level;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
+      while (size && clock_phase + rate < 1.0f) {
+        clock_phase += rate;
+        *excitation++ = a;
+        *output++ = b;
+        --size;
+      }
+    }
   }
   sample_[0] = last[0];
   sample_[1] = last[1];

@@ -128,7 +128,9 @@ PLAITS_MODAL_SMALL void ModalEngine::Render(
   };
   // A normal voice renders excitation straight to AUX. For overlapping
   // outputs the available scratch holds just one short call at a time.
-  const bool grouped = parameters.in_blocks && separate && !(size % kBlockSize);
+  // Larger requests still advance structure once per control interval.
+  const bool grouped = parameters.in_blocks && separate &&
+      size <= kMaxRunSize && !(size % kBlockSize);
   const size_t count = parameters.in_blocks && !grouped ? kBlockSize : size;
   for (size_t pos = 0; pos < size; pos += count) {
     voice_.Render(

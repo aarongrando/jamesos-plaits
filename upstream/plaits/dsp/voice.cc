@@ -657,7 +657,7 @@ __attribute__((noinline)) void WriteOne(
     "r6 = r6 + 1\n" \
     "r6 = sat16(r6) (s)\n" \
     ".if %c[share]\n" \
-    "r6 *= %[scale]\n" \
+    "r6 = r6.l * %[scale].l (ssat)\n" \
     "r6 = r6 >> 15\n" \
     ".endif\n"
 #define PLAITS_WRITE_SINGLE \
@@ -682,6 +682,8 @@ __attribute__((noinline)) void WriteTwo(
     int16_t* out, size_t size, int32_t aux_mix) {
   if (!size) return;
   // Saturate each channel separately, then mix the two signed integers.
+  // Both clipped samples and both Q15 weights fit signed halves. With
+  // complementary weights the 32-bit sum never reaches saturation.
 #define PLAITS_WRITE_MIX(x, y) \
     "r6 = ftoi(r6) (trunc)" x "\n" \
     "r7 = ftoi(r5) (trunc)" y "\n" \
@@ -689,9 +691,8 @@ __attribute__((noinline)) void WriteTwo(
     "r7 = r7 + 1\n" \
     "r6 = sat16(r6) (s)\n" \
     "r7 = sat16(r7) (s)\n" \
-    "r6 *= %[weight]\n" \
-    "r7 *= %[mix]\n" \
-    "r6 += r7\n" \
+    "r6 = r6.l * %[weight].l (ssat)\n" \
+    "r6 += r7.l * %[mix].l (ssat)\n" \
     "r6 = r6 >> 15\n"
 #define PLAITS_WRITE_BOTH \
     PLAITS_WRITE_MIX(PLAITS_WRITE_LOAD, " #\nr5 = [%[aux]++=4]") \
@@ -816,7 +817,11 @@ uint32_t Voice::RenderDirect(
   // OSC MIX can change between requests, even in the middle of a queued
   // block. Advance both signal paths continuously and mix only on readout.
   EngineParameters p;
-  p.skip = p.resume = p.suspend = 0;
+  // Chiptune has its own envelope, and no limiter on AUX. If the
+  // current call consumes only OUT we still keep the full last block:
+  // a subsequent request may mix in the remaining AUX frames.
+  p.skip = !aux_mix && request.engine == 7 ? ENGINE_AUX_TAIL : 0;
+  p.resume = p.suspend = 0;
   const size_t size = request.chunk;
   const uint32_t gate = request.gate ? 1 : 0;
   // Preserve the reference lag of kTriggerDelay - 1 twelve-frame chunks.

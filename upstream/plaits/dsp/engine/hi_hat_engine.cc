@@ -129,12 +129,18 @@ void HiHatEngine::Render(
   // The hats take turns drawing from the random sequence.
   HatNoise noise(f0, parameters.harmonics);
   const size_t block = parameters.in_blocks ? kBlockSize : size;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_PLAITS_HIHAT_LOCAL_STATE
+  hi_hat_1_.RenderNoisePair(
+      hi_hat_2_, coefficients, noise, out, aux, size, block);
+#else
   for (size_t i = 0; i < size; i += block) {
     hi_hat_1_.RenderNoise(
         sustain, parameters.accent, decay, coefficients, noise, out + i, block);
     hi_hat_2_.RenderNoise(
         sustain, parameters.accent, decay, coefficients, noise, aux + i, block);
   }
+#endif
   Random::Seed(noise.rng);
   hi_hat_1_.RenderHighPass(out, size);
   hi_hat_2_.RenderHighPass(aux, size);

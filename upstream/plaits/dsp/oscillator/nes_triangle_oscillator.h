@@ -55,7 +55,7 @@ class NESTriangleOscillator {
   }
   
   inline void Render(float frequency, float* out, size_t size,
-                     bool in_blocks = false) {
+                     bool in_blocks = false, bool tail_only = false) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
 #endif
@@ -66,6 +66,26 @@ class NESTriangleOscillator {
       __asm__("" : "+r"(next));
 #endif
       if (size % kBlockSize == 0 && next == frequency_) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        // At a fixed rate in the stepped region only the previous
+        // sample's correction can reach the next output. Advance all
+        // phases as usual. Render one extra frame before the tail to
+        // reconstruct that correction, even at a step or wrap.
+        if (tail_only && kNumSteps == 32 && frequency_ > 1.0e-6f &&
+            frequency_ < 0.5f / kNumStepsF - 5.0e-6f) {
+          const size_t skip = size - kBlockSize - 1;
+          float p = phase_;
+#pragma clang loop unroll_count(8)
+          for (size_t i = 0; i < skip; ++i) {
+            p += frequency_;
+            if (p >= 1.0f) p -= 1.0f;
+          }
+          phase_ = p;
+          step_ = static_cast<int>(p * kNumStepsF);
+          out += skip;
+          size -= skip;
+        }
+#endif
         Process(frequency_, out, size);
       } else {
         for (size_t i = 0; i < size; i += kBlockSize) {
@@ -95,67 +115,105 @@ class NESTriangleOscillator {
       const float target = frequency_;
       float f = target;
       const float df = (frequency - target) / static_cast<float>(size);
-      const float* end = out + size;
-      while (out != end) {
-        // Stop on exactly the same step as the scalar oscillator. Until
-        // then the stored sample has one of the 16 plateau levels.
-        if (end - out >= 4) {
-          const float level_out = level * kScale - 1.0f;
-          float pending = next_sample * kScale - 1.0f;
-          float* first = out;
-#define PLAITS_CHIP_PAIR(sample) \
-          "r4 = %[f] + %[df] (f)\n" \
-          "r5 = %[phase] + r4 (f)\n" \
-          "iff (r5 >= %[boundary]) goto .LnesExit%=\n" \
-          "%[f] = r4 + %[df] (f) #\n" \
-          "[%[out]++=4] = " sample "\n" \
-          "%[phase] = r5 + %[f] (f)\n" \
-          "iff (%[phase] >= %[boundary]) goto .LnesOdd%=\n" \
-          "[%[out]++=4] = %[value]\n"
-          __asm__ volatile(
-              ".LnesNext%=:\n"
-              PLAITS_CHIP_PAIR("%[pending]")
-              PLAITS_CHIP_PAIR("%[value]")
-              "%[pending] = %[value]\n"
-              "if (%[out] < %[limit]) goto .LnesNext%=\n"
-              "goto .LnesExit%=\n"
-              ".LnesOdd%=:\n"
-              "%[f] = r4\n"
-              "%[phase] = r5\n"
-              ".LnesExit%=:\n"
-              : [phase] "+&r"(phase), [f] "+&r"(f), [out] "+&w"(out),
-                [pending] "+&w"(pending)
-              : [value] "w"(level_out), [limit] "r"(end - 3),
-                [boundary] "r"(boundary), [df] "r"(df)
-              : "r4", "r5", "memory", "cc");
-#undef PLAITS_CHIP_PAIR
-          if (out != first) next_sample = level;
-          if (out == end) break;
-        }
-        float sample = next_sample;
-        f += df;
-        phase += f;
-        next_sample = level;
-        if (__builtin_expect(phase >= boundary, 0)) {
-          ++step;
-          if (step == kNumSteps) {
-            step = 0;
-            phase -= 1.0f;
-          }
-          // The two turning points repeat the same level. Elsewhere
-          // the edge is one unit high, with a signed BLEP on each side.
-          if (step & (kHalf - 1)) {
-            const float t = (phase - boundary) / f;
-            const float sign = step < kHalf ? 1.0f : -1.0f;
-            level += sign;
-            next_sample = level;
-            sample += stmlib::ThisBlepSample(t) * sign;
-            next_sample += stmlib::NextBlepSample(t) * sign;
-          }
-          boundary = (step + 1) * (1.0f / kNumStepsF);
-        }
-        *out++ = sample * kScale - 1.0f;
-      }
+      // The pending sample can carry a correction across a call. Keep it
+      // and the current plateau in oscillator units, with a scaled copy
+      // of each for runs that do not cross a step.
+      register float pending __asm__("r3") = next_sample * kScale - 1.0f;
+      register float plateau __asm__("r4") = level * kScale - 1.0f;
+      register float one __asm__("r5") = 1.0f;
+      register float scale __asm__("r6") = kScale;
+      register float* cursor __asm__("r7") = out;
+      register float* end __asm__("r8") = out + size;
+      register float rate __asm__("r9") = f;
+      register float delta __asm__("r10") = df;
+      register float pos __asm__("r11") = phase;
+      register float limit __asm__("r12") = boundary;
+      register int index __asm__("r13") = step;
+      register float height __asm__("r14") = level;
+      register float queued __asm__("r15") = next_sample;
+      __asm__ volatile(
+          ".Lrun%=:\n"
+          "r0 = r8 - r7\n"
+          "if (r0 < 16) goto .Ltail%=\n"
+          "r9 = r9 + r10 (f)\n"
+          "r11 = r11 + r9 (f)\n"
+          "iff (r11 >= r12) goto .Ledge%=\n"
+          "r15 = r14\n"
+          "r9 = r9 + r10 (f) #\n"
+          "[r7++=4] = r3\n"
+          "r11 = r11 + r9 (f)\n"
+          "iff (r11 >= r12) goto .Ledge%=\n"
+          "r9 = r9 + r10 (f) #\n"
+          "[r7++=4] = r4\n"
+          "r11 = r11 + r9 (f)\n"
+          "iff (r11 >= r12) goto .Ledge%=\n"
+          "r9 = r9 + r10 (f) #\n"
+          "[r7++=4] = r4\n"
+          "r11 = r11 + r9 (f)\n"
+          "iff (r11 >= r12) goto .Ledge%=\n"
+          "r3 = r4 #\n"
+          "[r7++=4] = r4\n"
+          "goto .Lrun%=\n"
+          ".Ltail%=:\n"
+          "if (r7 == r8) goto .Ldone%=\n"
+          "r9 = r9 + r10 (f)\n"
+          "r11 = r11 + r9 (f)\n"
+          "iff (r11 >= r12) goto .Ledge%=\n"
+          "r15 = r14 #\n"
+          "[r7++=4] = r3\n"
+          "r3 = r4\n"
+          "goto .Ltail%=\n"
+          ".Ledge%=:\n"
+          "r0 = r11 - r12 (f)\n"
+          "r13 = r13 + 1\n"
+          "r2 = 0x3D000000\n"
+          "r12 = r12 + r2 (f)\n"
+          "r1 = r13 & 15\n"
+          "if (r1 == 0) goto .Lturn%=\n"
+          "r0 = r0 / r9 (f)\n"
+          "r1 = 0x3F000000\n"
+          "r2 = r5\n"
+          "if (r13 > 15) {\n"
+          "r1 = r1 ^ 0x80000000\n"
+          "r2 = r2 ^ 0x80000000\n"
+          "}\n"
+          "r14 = r14 + r2 (f)\n"
+          "r2 = r1 * r0 (f)\n"
+          "r2 = r2 * r0 (f)\n"
+          "r0 = r5 - r0 (f)\n"
+          "r15 = r15 + r2 (f)\n"
+          "r1 = r1 * r0 (f)\n"
+          "r3 = r15 * r6 (f)\n"
+          "r1 = r1 * r0 (f)\n"
+          "r3 = r3 - r5 (f)\n"
+          "r15 = r14 - r1 (f) #\n"
+          "[r7++=4] = r3\n"
+          "r4 = r14 * r6 (f)\n"
+          "r3 = r15 * r6 (f)\n"
+          "r4 = r4 - r5 (f)\n"
+          "r3 = r3 - r5 (f)\n"
+          "goto .Lrun%=\n"
+          ".Lturn%=:\n"
+          "if (r13 == 32) {\n"
+          "r13 = 0\n"
+          "r11 = r11 - r5 (f)\n"
+          "r12 = r2\n"
+          "}\n"
+          "r3 = r15 * r6 (f)\n"
+          "r3 = r3 - r5 (f)\n"
+          "r15 = r14 #\n"
+          "[r7++=4] = r3\n"
+          "r3 = r4\n"
+          "goto .Lrun%=\n"
+          ".Ldone%=:\n"
+          : "+r"(pending), "+r"(plateau), "+r"(cursor), "+r"(rate),
+            "+r"(pos), "+r"(limit), "+r"(index), "+r"(height), "+r"(queued)
+          : "r"(one), "r"(scale), "r"(end), "r"(delta)
+          : "r0", "r1", "r2", "cc", "memory");
+      f = rate;
+      phase = pos;
+      step = index;
+      next_sample = queued;
       frequency_ = f;
       step_ = step;
       ascending_ = step < kHalf;

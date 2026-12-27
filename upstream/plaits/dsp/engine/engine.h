@@ -60,7 +60,9 @@ enum TriggerState {
 
 enum EngineSkipOutput {
   ENGINE_SKIP_OUT = 1,
-  ENGINE_SKIP_AUX = 2
+  ENGINE_SKIP_AUX = 2,
+  // Only the last twelve AUX frames can be read in a multi-block run.
+  ENGINE_AUX_TAIL = 4
 };
 
 struct EngineParameters {

@@ -729,7 +729,13 @@ class VariableShapeOscillator {
             } else if (mode == RUN_ADD) {
               if (has_triangle) run(true, true); else run(false, true);
             } else {
-              if (has_triangle) run(true, false); else run(false, false);
+              if (has_triangle) {
+                run(true, false);
+              } else if (high) {
+                pulse(true, false, false);
+              } else {
+                pulse(false, false, false);
+              }
             }
           }
         }
@@ -738,7 +744,19 @@ class VariableShapeOscillator {
               ? AdvancePhase(master_phase, master_frequency, n)
               : AdvanceRun(master_phase, master_frequency, per_master, n);
         }
-        next_sample = blend(slave_phase);
+        if (enable_sync) {
+          // The run stayed on one side of the edge.
+          float shape = high ? 1.0f : 0.0f;
+          float amount = square_amount;
+          if (has_triangle) {
+            shape = high ? 1.0f - (slave_phase - pw) * slope_down
+                         : slave_phase * slope_up;
+            amount = triangle_amount;
+          }
+          next_sample = slave_phase + (shape - slave_phase) * amount;
+        } else {
+          next_sample = blend(slave_phase);
+        }
         previous_pw = pw;
         size -= n;
         // Two frames no longer fit before the next edge or reset, so the

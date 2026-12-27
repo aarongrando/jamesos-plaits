@@ -77,68 +77,78 @@ const float registrations[kRegistrationTableSize][kChordNumHarmonics * 2] = {
 };
 
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-// Drawbars::Interpolate. The packets with no access of their own clear
-// twelve frames.
-static __attribute__((always_inline)) inline void InterpolateAndClear(
-    float index, StringSynthOscillator::Drawbars* drawbars, float* clear) {
-#pragma clang fp reassociate(off)
-  MAKE_INTEGRAL_FRACTIONAL(index);
-  // This path fills the drawbars directly. Invalidate the shared ramp
-  // just as Drawbars::Interpolate does on a new registration.
-  drawbars->key = StringSynthOscillator::Drawbars::kNoRamp;
-  const float* row = registrations[index_integral];
-  float a, b, c, d, r0, r1, r2, r3;
-  __asm__ volatile(
-      "%0 = [%9+0]\n"
-      "%1 = [%9+24]\n"
-      "%2 = [%9+4]\n"
-      "%1 = %1 - %0 (f) #\n%3 = [%9+28]\n"
-      "%1 = %1 * %11 (f) #\n[%8++=4] = %12\n"
-      "%4 = %0 + %1 (f) #\n%0 = [%9+8]\n"
-      "%3 = %3 - %2 (f) #\n%1 = [%9+32]\n"
-      "%3 = %3 * %11 (f) #\n[%8++=4] = %12\n"
-      "%5 = %2 + %3 (f) #\n%2 = [%9+12]\n"
-      "%1 = %1 - %0 (f) #\n%3 = [%9+36]\n"
-      "%1 = %1 * %11 (f) #\n[%8++=4] = %12\n"
-      "%6 = %0 + %1 (f) #\n%0 = [%9+16]\n"
-      "%3 = %3 - %2 (f) #\n%1 = [%9+40]\n"
-      "%3 = %3 * %11 (f) #\n[%8++=4] = %12\n"
-      "%7 = %2 + %3 (f) #\n%2 = [%9+20]\n"
-      "%1 = %1 - %0 (f) #\n%3 = [%9+44]\n"
-      "%1 = %1 * %11 (f) #\n[%8++=4] = %12\n"
-      "%0 = %0 + %1 (f) #\n[%8++=4] = %12\n"
-      "%3 = %3 - %2 (f) #\n[%8++=4] = %12\n"
-      "%3 = %3 * %11 (f) #\n[%8++=4] = %12\n"
-      "%3 = %2 + %3 (f) #\n[%8++=4] = %12\n"
-      "%0 = %0 - %7 (f) #\n[%8++=4] = %12\n"
-      "%2 = %6 - %5 (f) #\n[%10+16] = %0\n"
-      "%7 = %7 + %7 (f) #\n[%10+20] = %2\n"
-      "%2 = %2 + %7 (f) #\n[%8++=4] = %12\n"
-      "%1 = %3 + %3 (f) #\n[%10+4] = %2\n"
-      "%1 = %0 + %1 (f) #\n[%8++=4] = %12\n"
-      "%3 = %3 ^ 0x80000000 #\n[%10+8] = %1\n"
-      "%2 = %5 + %5 (f) #\n[%10+12] = %3\n"
-      "%2 = %4 + %2 (f)\n"
-      "%0 = %4 #\n[%10+0] = %2\n"
-      "[%10+24] = %0\n"
-      : "=&w"(a), "=&w"(b), "=&w"(c), "=&w"(d),
-        "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "+&w"(clear)
-      : "w"(row), "w"(drawbars), "r"(index_fractional), "w"(0)
-      : "cc", "memory");
+// Start a moving block: Drawbars::Interpolate, the outputs of the four notes,
+// and twelve clear frames in the packets with no access of their own.
+static __attribute__((always_inline)) inline void StartNotes(
+    float morph, StringSynthOscillator::Drawbars* drawbars,
+    StringSynthOscillator::Note* notes, float* out, float* aux) {
+  // New drawbars have no shared ramp yet.
   static_assert(offsetof(StringSynthOscillator::Drawbars, top) == 16 &&
+                offsetof(StringSynthOscillator::Note, out) == 12 &&
+                sizeof(StringSynthOscillator::Note) == 16 &&
+                kBlockSize == 12 && kChordNumNotes == 4 &&
                 kChordNumHarmonics == 3, "R3 drawbar layout");
+  register float* l __asm__("r0") = out;
+  register float* r __asm__("r1") = aux;
+  register uint32_t zero __asm__("r2") = 0;
+  register const float* row __asm__("r3") = registrations[0];
+  register float index __asm__("r8") = morph;
+  register float scale __asm__("r9") = kRegistrationTableSize - 1.001f;
+  register StringSynthOscillator::Drawbars* bars __asm__("r12") = drawbars;
+  register StringSynthOscillator::Note* to __asm__("r13") = notes;
+  __asm__ volatile(
+      "r8 = fmax(r8, r2) #\n[r0+0] = r2\n"
+      "r8 = r8 * r9 (f) #\n[r1+0] = r2\n"
+      "r10 = ftoi(r8) (trunc) #\n[r0+4] = r2\n"
+      "r14 = ftof(r8) (trunc) #\n[r1+4] = r2\n"
+      "r10 = r10 * 24 #\n[r0+8] = r2\n"
+      "r3 = r3 + r10 #\n[r1+8] = r2\n"
+      "r14 = r8 - r14 (f) #\nr4 = [r3+0]\n"
+      "r5 = [r3+24]\n"
+      "r6 = [r3+4]\n"
+      "r5 = r5 - r4 (f) #\nr7 = [r3+28]\n"
+      "r5 = r5 * r14 (f) #\n[r0+12] = r2\n"
+      "r8 = r4 + r5 (f) #\nr4 = [r3+8]\n"
+      "r7 = r7 - r6 (f) #\nr5 = [r3+32]\n"
+      "r7 = r7 * r14 (f) #\n[r1+12] = r2\n"
+      "r9 = r6 + r7 (f) #\nr6 = [r3+12]\n"
+      "r5 = r5 - r4 (f) #\nr7 = [r3+36]\n"
+      "r5 = r5 * r14 (f) #\n[r0+16] = r2\n"
+      "r10 = r4 + r5 (f) #\nr4 = [r3+16]\n"
+      "r7 = r7 - r6 (f) #\nr5 = [r3+40]\n"
+      "r7 = r7 * r14 (f) #\n[r1+16] = r2\n"
+      "r11 = r6 + r7 (f) #\nr6 = [r3+20]\n"
+      "r5 = r5 - r4 (f) #\nr7 = [r3+44]\n"
+      "r5 = r5 * r14 (f) #\n[r0+20] = r2\n"
+      "r4 = r4 + r5 (f) #\n[r1+20] = r2\n"
+      "r7 = r7 - r6 (f) #\n[r0+24] = r2\n"
+      "r7 = r7 * r14 (f) #\n[r1+24] = r2\n"
+      "r7 = r6 + r7 (f) #\n[r0+28] = r2\n"
+      "r3 = r12 #\n[r1+28] = r2\n"
+      "r4 = r4 - r11 (f) #\n[r0+32] = r2\n"
+      "r6 = r10 - r9 (f) #\n[r3+16] = r4\n"
+      "r11 = r11 + r11 (f) #\n[r3+20] = r6\n"
+      "r6 = r6 + r11 (f) #\n[r1+32] = r2\n"
+      "r5 = r7 + r7 (f) #\n[r3+4] = r6\n"
+      "r5 = r4 + r5 (f) #\n[r0+36] = r2\n"
+      "r7 = r7 ^ 0x80000000 #\n[r3+8] = r5\n"
+      "r6 = r9 + r9 (f) #\n[r3+12] = r7\n"
+      "r6 = r8 + r6 (f) #\n[r1+36] = r2\n"
+      "r4 = r8 #\n[r3+0] = r6\n"
+      "r5 = r13 #\n[r3+24] = r4\n"
+      "[r0+40] = r2\n"
+      "[r1+40] = r2\n"
+      "[r0+44] = r2\n"
+      "[r1+44] = r2\n"
+      "[r5+12] = r0\n"
+      "[r5+28] = r1\n"
+      "[r5+44] = r0\n"
+      "[r5+60] = r1\n"
+      : "+r"(row), "+r"(index), "+r"(scale)
+      : "r"(l), "r"(r), "r"(zero), "r"(bars), "r"(to)
+      : "r4", "r5", "r6", "r7", "r10", "r11", "r14", "cc", "memory");
 }
 #endif
-
-static __attribute__((noinline)) void Clear(float* l, float* r, size_t n) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  for (; n >= kBlockSize; n -= kBlockSize) {
-#pragma clang loop unroll(full)
-    for (size_t i = 0; i < kBlockSize; ++i) *l++ = *r++ = 0.0f;
-  }
-#endif
-  for (; n; --n) *l++ = *r++ = 0.0f;
-}
 
 __attribute__((noinline)) void StringMachineEngine::SetChordPitchAndTimbre(
     const EngineParameters& parameters) {
@@ -309,30 +319,31 @@ void StringMachineEngine::Render(
     }
   } else {
     StringSynthOscillator::Drawbars drawbars;
-    const float registration =
-        FiniteMax(morph_lp_, 0.0f) * (kRegistrationTableSize - 1.001f);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Shorter calls clear their few frames below.
-    float unused[kBlockSize];
-    const size_t cleared = __builtin_expect(size >= kBlockSize, 1)
-        ? size_t(kBlockSize) : 0;
-    InterpolateAndClear(registration, &drawbars, cleared ? out : unused);
-    if (cleared) {
-#pragma clang loop unroll(full)
-      for (size_t i = 0; i < kBlockSize; ++i) aux[i] = 0.0f;
-    }
-    if (__builtin_expect(size != kBlockSize, 0)) {
-      Clear(out + cleared, aux + cleared, size - cleared);
+    // Other sizes start in a spare block.
+    float spare[kBlockSize];
+    const bool whole = size == kBlockSize;
+    StartNotes(morph_lp_, &drawbars, notes_, whole ? out : spare,
+               whole ? aux : spare);
+    if (__builtin_expect(!whole, 0)) {
+      StringSynthOscillator::Clear(out, size);
+      StringSynthOscillator::Clear(aux, size);
+#pragma clang loop unroll(disable)
+      for (int note = 0; note < kChordNumNotes; ++note) {
+        notes_[note].out = note & 1 ? aux : out;
+      }
     }
 #else
-    drawbars.Interpolate(registration, registrations);
-    Clear(out, aux, size);
-#endif
-
+    drawbars.Interpolate(
+        FiniteMax(morph_lp_, 0.0f) * (kRegistrationTableSize - 1.001f),
+        registrations);
+    StringSynthOscillator::Clear(out, size);
+    StringSynthOscillator::Clear(aux, size);
 #pragma clang loop unroll(full)
     for (int note = 0; note < kChordNumNotes; ++note) {
       notes_[note].out = note & 1 ? aux : out;
     }
+#endif
     bool settled = StringSynthOscillator::RenderNotes(
         notes_, notes_ + kChordNumNotes, drawbars, size);
     // Shorter calls can still move a ramp that rests over a full block.

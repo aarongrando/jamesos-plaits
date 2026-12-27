@@ -86,14 +86,16 @@ void ChiptuneEngine::Render(
   // its pitches, but both interpolators still restart every 12 frames.
   const float bass = f0 * 0.5f * octave;
   voice_.Render(note_f0, shape, out, size, parameters.in_blocks);
-  bass_.Render(bass, aux, size, parameters.in_blocks);
+  const bool unity = envelope_shape_ == 0.0f && envelope_state_ == 1.0f &&
+      aux_envelope_amount_ == 0.0f;
+  bass_.Render(bass, aux, size, parameters.in_blocks,
+      unity && (parameters.skip & ENGINE_AUX_TAIL));
 
   // Apply envelope if necessary.
   if (envelope_shape_ != NO_ENVELOPE) {
     // With the gate patched and no TIMBRE modulation, decay is exactly
     // one. Once struck, both envelope multipliers then stay at unity.
-    if (envelope_shape_ == 0.0f && envelope_state_ == 1.0f &&
-        aux_envelope_amount_ == 0.0f) {
+    if (unity) {
       return;
     }
     const float shape = __builtin_fabsf(envelope_shape_);

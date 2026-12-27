@@ -54,13 +54,20 @@ const int kMapPlanes = kNumBanks + 1;
 // cycle. Keep the cubics of the first ones in the rest of the 8 KiB arena
 // of a chord voice, behind the map and the position they belong to.
 const int kCacheWords = 72 * 16;
-static_assert(2 * kMaxRunSize * sizeof(float) +
-                  (kMapPlanes * kMapStride + 1 + kCacheWords) * 4 <= 8192,
-              "the cubics do not fit a compact arena");
 // No cubic starts with this value: it is not a whole number.
 const uint32_t kNoCubic = 1;
 const uint32_t kExternalWaves = 0xffffffffu;
 #endif
+
+struct WavetableEngine::WaveData {
+  // The R3 loop takes the map address directly from the engine.
+  const int16_t* map[kMapPlanes * kMapStride];
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  uint32_t cubics[1 + kCacheWords];
+  float note;
+  float frequency;
+#endif
+};
 
 const size_t kTableSize = 128;
 const float kTableSizeF = float(kTableSize);
@@ -84,11 +91,11 @@ PLAITS_COLD_INIT_ATTR void WavetableEngine::Init(BufferAllocator* allocator) {
   diff_out_.Init();
   
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  wave_map_ = allocator->Allocate<const int16_t*>(
-      kMapPlanes * kMapStride + 1 + kCacheWords);
-#else
-  wave_map_ = allocator->Allocate<const int16_t*>(kMapPlanes * kMapStride);
+  static_assert(__builtin_offsetof(WaveData, map) == 0 &&
+                    2 * kMaxRunSize * sizeof(float) + sizeof(WaveData) <= 8192,
+                "the wave map and its caches must fit a compact arena");
 #endif
+  data_ = allocator->Allocate<WaveData>(1);
 }
 
 PLAITS_COLD_INIT_ATTR void WavetableEngine::Reset() {
@@ -96,7 +103,7 @@ PLAITS_COLD_INIT_ATTR void WavetableEngine::Reset() {
 }
 
 PLAITS_COLD_INIT_ATTR void WavetableEngine::LoadUserData(const uint8_t* user_data) {
-  const int16_t** const map = wave_map_ + kMapStride;
+  const int16_t** const map = data_->map + kMapStride;
   for (int bank = 0; bank < kNumBanks; ++bank) {
     for (int wave = 0; wave < kNumWavesPerBank; ++wave) {
       int i = bank * kNumWavesPerBank + wave;
@@ -127,14 +134,14 @@ PLAITS_COLD_INIT_ATTR void WavetableEngine::LoadUserData(const uint8_t* user_dat
 
   // The upper Z endpoint mirrors bank zero and wraps back to the
   // beginning of bank zero for its nine neighbors.
-  std::copy(map, map + kNumWavesPerBank, wave_map_);
-  std::copy(map, map + kMapTail, wave_map_ + kNumWavesPerBank);
+  std::copy(map, map + kNumWavesPerBank, data_->map);
+  std::copy(map, map + kMapTail, data_->map + kNumWavesPerBank);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   // Custom samples can change in place between calls. Only retain
   // coefficients across calls for the built-in, immutable wave bank.
-  uint32_t* const cache = reinterpret_cast<uint32_t*>(
-      wave_map_ + kMapPlanes * kMapStride);
-  cache[0] = user_data ? kExternalWaves : 0;
+  data_->cubics[0] = user_data ? kExternalWaves : 0;
+  // Another model may have used the arena since the last visit.
+  data_->note = __builtin_nanf("");
 #endif
 }
 
@@ -219,9 +226,9 @@ struct Run {
 static_assert(sizeof(Run) == 136 && __builtin_offsetof(Run, f0) == 64,
               "The R3 loops use fixed byte offsets");
 
-// A resting run has no use for the targets and steps. y_target has log2 of
-// the size of a kept step, z_target the center of the first one and x_step
-// that of the planes for the steps above the limit.
+// A resting run has no use for the steps. y_step has log2 of the size of a
+// kept step, z_step the center of the first one and x_step that of the
+// planes for the steps above the limit.
 __attribute__((noinline, minsize)) void KeepCubics(
     void* cache, float* center, Run* run) {
   uint32_t* const words = static_cast<uint32_t*>(cache);
@@ -240,8 +247,8 @@ __attribute__((noinline, minsize)) void KeepCubics(
   if (zi == kNumBanks - 1) shift = 6;
   run->limit = (kCacheWords * 4) >> shift;
   const uint32_t* const first = words + 1 + 16;
-  __builtin_memcpy(&run->y_target, &shift, 4);
-  __builtin_memcpy(&run->z_target, &first, 4);
+  __builtin_memcpy(&run->y_step, &shift, 4);
+  __builtin_memcpy(&run->z_step, &first, 4);
 }
 
 }  // namespace
@@ -254,53 +261,190 @@ __attribute__((noinline, minsize)) void KeepCubics(
 // r15 holds the phase, r14 the output end and r13 the fraction. r7
 // points to the center of Run. r6 selects the planes or a cached cubic.
 // AUX is always written: its buffer exists, and skipping it saves nothing.
-inline __attribute__((always_inline)) void WavetableEngine::RenderLoops(
-    const Ramp& ramp, bool moving, float* out, float* aux, size_t size) {
+void WavetableEngine::Render(
+    const EngineParameters& parameters,
+    float* out,
+    float* aux,
+    size_t size,
+    bool* already_enveloped) {
   WAVETABLE_EXACT_FP
-  // Test the flag each time, to have only one copy of the loops.
-  __asm__("" : "+r"(moving));
-  Run run;
-  run.limit = 0;
-  float planes[32];
-  float f0 = previous_f0_;
-  run.x_target = previous_x_;
-  run.y_target = previous_y_;
-  run.z_target = previous_z_;
-  run.x_lp = x_lp_;
-  run.y_lp = y_lp_;
-  run.z_lp = z_lp_;
-  if (moving) {
-    f0 += ramp.f0;
-    run.x_target += ramp.x;
-    run.y_target += ramp.y;
-    run.z_target += ramp.z;
-    run.x_lp = Mac(run.x_lp, run.x_target - run.x_lp, ramp.lp_coefficient);
-    run.y_lp = Mac(run.y_lp, run.y_target - run.y_lp, ramp.lp_coefficient);
-    run.z_lp = Mac(run.z_lp, run.z_target - run.z_lp, ramp.lp_coefficient);
-    run.x_step = ramp.x;
-    run.y_step = ramp.y;
-    run.z_step = ramp.z;
-    run.lp_coefficient = ramp.lp_coefficient;
-  } else {
-    KeepCubics(wave_map_ + kMapPlanes * kMapStride, planes + 16, &run);
+  if (!size) return;
+  if (__builtin_expect(data_->note != parameters.note, 0)) {
+    data_->note = parameters.note;
+    data_->frequency = NoteToFrequency(data_->note);
   }
-  run.f0_step = ramp.bend ? ramp.f0 : 0.0f;
-  run.moving = moving ? 8 : 0;
-  run.f0 = f0;
-  run.gain = DifferenceGain(f0);
-  run.cutoff = FiniteMin(f0, 1.0f);
-  run.difference = diff_out_;
-  run.out = out;
-  run.aux = aux;
-  run.half = 0.5f;
-  run.aux_step = 1.0f / 32.0f;
-  run.one = 1.0f;
-  run.map = wave_map_ + kMapStride;
+  // The portable Render below in two parts. Loads and stores share packets
+  // with the arithmetic of other steps.
+  static_assert(__builtin_offsetof(EngineParameters, morph) ==
+                    __builtin_offsetof(EngineParameters, timbre) + 4 &&
+                __builtin_offsetof(EngineParameters, harmonics) ==
+                    __builtin_offsetof(EngineParameters, timbre) + 8,
+                "R3 controls");
+  register float x __asm__("r3");
+  register float y __asm__("r6");
+  register float z __asm__("r7");
+  register float lp_coefficient __asm__("r11");
+  register float quantization __asm__("r12") = 0.05f;
+  register uint32_t changed __asm__("r0");
+  register float* const state __asm__("r4") = &phase_;
+  register float f0 __asm__("r13") = data_->frequency;
+  {
+    register const float* controls __asm__("r5") = &parameters.timbre;
+    register float range __asm__("r14") = 6.9999f;
+    register float fast __asm__("r15") = 0.2f;
+    __asm__ volatile(
+      "r0 = [r5+0]\n"
+      "r1 = [r5+4]\n"
+      "r8 = r0 * r14 (f) #\nr2 = [r5+8]\n"
+      "r9 = r1 * r14 (f) #\nr0 = [r4+4]\n"
+      "r10 = r2 * r14 (f) #\nr1 = [r4+8]\n"
+      "r8 = r8 - r0 (f) #\nr2 = [r4+12]\n"
+      "r9 = r9 - r1 (f)\n"
+      "r10 = r10 - r2 (f)\n"
+      "r8 = r8 * r15 (f)\n"
+      "r9 = r9 * r15 (f)\n"
+      "r10 = r10 * r12 (f)\n"
+      "r3 = r0 + r8 (f)\n"
+      "r6 = r1 + r9 (f) #\n[r4+4] = r3\n"
+      "r0 = r0 ^ r3 #\n[r4+8] = r6\n"
+      "r7 = r2 + r10 (f)\n"
+      "r1 = r1 ^ r6 #\n[r4+12] = r7\n"
+      "r8 = 0x40400000\n"
+      "r2 = r2 ^ r7\n"
+      "r12 = r7 - r8 (f)\n"
+      "r9 = 0\n"
+      "r0 = r0 | r1\n"
+      "r12 = fmax(r12, r9)\n"
+      "r10 = 0x3f800000\n"
+      "r12 = fmin(r12, r10)\n"
+      "r9 = r12 * r8 (f)\n"
+      "r8 = 0x40800000\n"
+      "r9 = r8 - r9 (f)\n"
+      "r11 = r13 + r13 (f)\n"
+      "r11 = r11 * r9 (f)\n"
+      "r8 = 0x3c23d70a\n"
+      "r11 = fmax(r11, r8)\n"
+      "r8 = 0x3dcccccd\n"
+      "r11 = fmin(r11, r8)\n"
+      "r0 = r0 | r2\n"
+        : "=r"(x), "=r"(y), "=r"(z), "=r"(lp_coefficient),
+          "+r"(quantization), "=r"(changed)
+        : "r"(state), "r"(controls), "r"(range), "r"(fast), "r"(f0)
+        : "r1", "r2", "r8", "r9", "r10", "cc", "memory");
+  }
+  const bool still = changed == 0;
+  if (quantization > 0.0f) {
+    const float amount = quantization;
+    const float c = lp_coefficient;
+    const float f = f0;
+    const float qx = Quantize(x, amount);
+    const float qy = y, qz = z;
+    const float ry = Quantize(qy, amount);
+    const float rz = Quantize(qz, amount);
+    x = qx;
+    y = ry;
+    z = rz;
+    lp_coefficient = c;
+    f0 = f;
+  }
+
+  Run run;
+  float planes[32];
+  register float phase __asm__("r15");
+  bool moving;
+  {
+    register float* center __asm__("r5") = &run.f0;
+    register float* l __asm__("r8") = out;
+    register float* r __asm__("r9") = aux;
+    register uint32_t n __asm__("r12") = size;
+    register float length __asm__("r14") = kTableSizeF;
+    // A step that rounds back to its input repeats for the whole run.
+    // Without any change the first frame leaves the state as it was.
+    __asm__ volatile(
+      "r12 = itof(r12) #\nr0 = [r4+28]\n"
+      "r13 = r13 * r14 (f) #\nr1 = [r4+32]\n"
+      "r15 = r3 - r0 (f) #\nr2 = [r4+36]\n"
+      "r3 = r8\n"
+      "r8 = r15 / r12 (f) #\n[r5+24] = r3\n"
+      "r3 = r9\n"
+      "r9 = r6 - r1 (f) #\n[r5+28] = r3\n"
+      "r9 = r9 / r12 (f) #\nr3 = [r4+40]\n"
+      "r10 = r7 - r2 (f)\n"
+      "r10 = r10 / r12 (f) #\nr6 = [r4+16]\n"
+      "r14 = r13 - r3 (f)\n"
+      "r14 = r14 / r12 (f)\n"
+      "r7 = r0 + r8 (f)\n"
+      "r0 = r0 ^ r7 #\n[r5+-52] = r7\n"
+      "r15 = r7 - r6 (f)\n"
+      "r15 = r15 * r11 (f)\n"
+      "r12 = r6 + r15 (f)\n"
+      "r7 = r12\n"
+      "r6 = r6 ^ r12 #\n[r5+-28] = r7\n"
+      "r13 = r0 | r6\n"
+      "r0 = r8 #\nr6 = [r4+20]\n"
+      "r7 = r1 + r9 (f) #\n[r5+-40] = r0\n"
+      "r1 = r1 ^ r7 #\n[r5+-48] = r7\n"
+      "r15 = r7 - r6 (f)\n"
+      "r15 = r15 * r11 (f)\n"
+      "r12 = r6 + r15 (f)\n"
+      "r13 = r13 | r1\n"
+      "r7 = r12\n"
+      "r6 = r6 ^ r12 #\n[r5+-24] = r7\n"
+      "r13 = r13 | r6\n"
+      "r0 = r9 #\nr6 = [r4+24]\n"
+      "r7 = r2 + r10 (f) #\n[r5+-36] = r0\n"
+      "r2 = r2 ^ r7 #\n[r5+-44] = r7\n"
+      "r15 = r7 - r6 (f)\n"
+      "r15 = r15 * r11 (f)\n"
+      "r12 = r6 + r15 (f)\n"
+      "r13 = r13 | r2\n"
+      "r7 = r12\n"
+      "r6 = r6 ^ r12 #\n[r5+-20] = r7\n"
+      "r13 = r13 | r6\n"
+      "r0 = r10\n"
+      "r7 = r3 + r14 (f) #\n[r5+-32] = r0\n"
+      "r3 = r3 ^ r7 #\n[r5+0] = r7\n"
+      "if (r3 == 0) %{\nr14 = 0\n%}\n"
+      "r13 = r13 | r3 #\nr6 = [r4+0]\n"
+      "r0 = r14 #\nr1 = [r4+48]\n"
+      "r12 = 0x48000000\n"
+      "r15 = r7 * r12 (f) #\n[r5+60] = r0\n"
+      "r2 = 0x3f800000\n"
+      "r15 = r2 / r15 (f) #\n[r5+16] = r1\n"
+      "r12 = 0x42f33333\n"
+      "r12 = r12 - r7 (f) #\n[r5+40] = r2\n"
+      "r3 = r15 * r12 (f) #\nr1 = [r4+52]\n"
+      "r0 = fmin(r7, r2) #\n[r5+8] = r3\n"
+      "r15 = r6 + r7 (f) #\n[r5+20] = r1\n"
+      "r1 = r11 #\n[r5+12] = r0\n"
+      "r0 = 0 #\n[r5+-16] = r1\n"
+      "r1 = 0x3f000000 #\n[r5+56] = r0\n"
+      "r2 = [r4+44]\n"
+      "r0 = 0x3d000000 #\n[r5+32] = r1\n"
+      "r2 = r2 + 292 #\n[r5+36] = r0\n"
+      "r0 = 8\n"
+      "[r5+64] = r2\n"
+      "[r5+68] = r0\n"
+        : "+r"(x), "+r"(y), "+r"(z), "+r"(f0), "+r"(n), "+r"(l), "+r"(r),
+          "+r"(length), "=r"(phase)
+        : "r"(state), "r"(center), "r"(lp_coefficient)
+        : "r0", "r1", "r2", "r10", "cc", "memory");
+    uint32_t change;
+    __builtin_memcpy(&change, &f0, sizeof(change));
+    moving = change != 0;
+  }
+  steady = false;
+  if (__builtin_expect(!moving, 0)) {
+    steady = still;
+    run.moving = 0;
+    const float start = phase;
+    KeepCubics(data_->cubics, planes + 16, &run);
+    phase = start;
+  }
 
   register float* cells __asm__("r6") = planes + 16;
-  register float* state __asm__("r7") = &run.f0;
+  register float* center __asm__("r7") = &run.f0;
   register float* const end __asm__("r14") = out + size;
-  register float phase __asm__("r15") = phase_ + f0;
   __asm__ volatile(
       ".Llocate%=:\n"
       "r8 = 7 #\n"
@@ -347,8 +491,8 @@ inline __attribute__((always_inline)) void WavetableEngine::RenderLoops(
       "r0 = 0x43000000\n"
       "goto .Lstep%=\n"
       ".Lcached%=:\n"
-      "r1 = [r7+-48]\n"
-      "r0 = [r7+-44]\n"
+      "r1 = [r7+-36]\n"
+      "r0 = [r7+-32]\n"
       "r10 = r8 << r1 #\n"
       "r1 = [r7+52]\n"
       "r6 = r10 + r0 #\n"
@@ -1186,20 +1330,35 @@ inline __attribute__((always_inline)) void WavetableEngine::RenderLoops(
       "goto .Lbend_lone_back%=\n"
       ".Ldone%=:\n"
       : "+r"(phase), "+r"(cells)
-      : "r"(end), "r"(state)
+      : "r"(end), "r"(center)
       : "r0", "r1", "r2", "r3", "r4", "r5", "r8", "r9", "r10", "r11", "r12",
         "r13", "memory", "cc");
 
-  phase_ = phase;
-  diff_out_ = run.difference;
-  if (moving) {
-    previous_f0_ = run.f0;
-    previous_x_ = run.x_target;
-    previous_y_ = run.y_target;
-    previous_z_ = run.z_target;
-    x_lp_ = run.x_lp;
-    y_lp_ = run.y_lp;
-    z_lp_ = run.z_lp;
+  // Keep the state. A resting run has not changed the targets and the pitch.
+  {
+    register float* const to __asm__("r4") = &phase_;
+    __asm__ volatile(
+        "r0 = [r7+16]\n"
+        "r1 = [r7+20]\n"
+        "[r4+48] = r0\n"
+        "[r4+52] = r1\n"
+        "r0 = [r7+-52]\n"
+        "r1 = [r7+-48]\n"
+        "[r4+28] = r0\n"
+        "[r4+32] = r1\n"
+        "r0 = [r7+-44]\n"
+        "r1 = [r7+-28]\n"
+        "[r4+36] = r0\n"
+        "[r4+16] = r1\n"
+        "r0 = [r7+-24]\n"
+        "r1 = [r7+-20]\n"
+        "[r4+20] = r0\n"
+        "[r4+24] = r1\n"
+        "r0 = [r7+0]\n"
+        "r1 = r15\n"
+        "[r4+0] = r1\n"
+        "[r4+40] = r0\n"
+        : : "r"(to), "r"(center), "r"(phase) : "r0", "r1", "memory");
   }
 }
 
@@ -1346,7 +1505,7 @@ inline __attribute__((always_inline)) void WavetableEngine::RenderRun(
     if (__builtin_expect(static_cast<unsigned>(zi) > 7u, 0)) {
       zi = zi < 0 ? 0 : 7;
     }
-    waves = wave_map_ + (zi < kNumBanks ? zi + 1 : 2 * kNumBanks - zi) *
+    waves = data_->map + (zi < kNumBanks ? zi + 1 : 2 * kNumBanks - zi) *
         kMapStride + yi * 8 + xi;
   };
 
@@ -1420,8 +1579,6 @@ inline __attribute__((always_inline)) void WavetableEngine::RenderLoops(
   }
 }
 
-#endif  // FM1_TOOLCHAIN_PI32V2_LLVM
-
 void WavetableEngine::Render(
     const EngineParameters& parameters,
     float* out,
@@ -1453,9 +1610,7 @@ void WavetableEngine::Render(
     y = Quantize(y, quantization);
     z = Quantize(z, quantization);
   }
-#if !(defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM)
   if (parameters.skip & ENGINE_SKIP_AUX) aux = NULL;
-#endif
 
   const float frames = static_cast<float>(size);
   // Keep phase and frequency in table samples. The exact factor 128
@@ -1481,5 +1636,7 @@ void WavetableEngine::Render(
   const Ramp ramp = { f0_step, x_step, y_step, z_step, lp_coefficient, bend };
   RenderLoops(ramp, moving, out, aux, size);
 }
+
+#endif  // FM1_TOOLCHAIN_PI32V2_LLVM
 
 }  // namespace plaits

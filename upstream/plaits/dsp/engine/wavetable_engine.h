@@ -81,7 +81,8 @@ class WavetableEngine : public Engine {
   
   // Maps a (bank, X, Y) coordinate to a waveform index.
   // This allows all waveforms to be reshuffled by the user to create new maps.
-  const int16_t** wave_map_;
+  struct WaveData;
+  WaveData* data_;
 
   Differentiator diff_out_;
   

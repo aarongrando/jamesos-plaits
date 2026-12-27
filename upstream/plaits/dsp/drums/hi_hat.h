@@ -99,6 +99,20 @@ struct HiHatControlCoefficients {
   float cutoff;
 };
 
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+__attribute__((noinline)) inline void ClearRun(float* out, size_t size) {
+  for (; size >= 12; size -= 12) {
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 12; ++i) out[i] = 0.0f;
+    out += 12;
+  }
+  while (__builtin_expect(size != 0, 0)) {
+    *out++ = 0.0f;
+    --size;
+  }
+}
+#endif
+
 // 808 style "metallic noise" with 6 square oscillators.
 class SquareNoise {
  public:
@@ -149,10 +163,7 @@ class SquareNoise {
     };
     typedef int32_t __attribute__((may_alias)) Mark;
     Mark* marks = reinterpret_cast<Mark*>(out);
-    for (size_t n = 0; n < size; n += 6) {
-#pragma clang loop unroll(full)
-      for (size_t i = 0; i < 6; ++i) marks[n + i] = 0;
-    }
+    ClearRun(out, size);
     int32_t high = 0;
 #pragma clang loop unroll(disable)
     for (int i = 0; i < 6; ++i) {
@@ -302,8 +313,7 @@ class RingModNoise {
         { 510.0f / kSampleRate, 8075.0f / kSampleRate },
         { 730.0f / kSampleRate, 10500.0f / kSampleRate }
     };
-#pragma clang loop unroll_count(4)
-    for (size_t j = 0; j < size; ++j) out[j] = 0.0f;
+    ClearRun(out, size);
 #pragma clang loop unroll(disable)
     for (int i = 0; i < 3; ++i) {
       AddPair(&oscillator_[2 * i], kPairs[i][0] * ratio, kPairs[i][1] * ratio,
@@ -559,11 +569,28 @@ class RingModNoise {
         n -= m;
         // AddLevel takes the address of the ramp. Copy it for this loop.
         Saw ramp = saw;
+        // A square that rests at its level up to here stays there while its
+        // phase is below this limit.
+        const auto rest_limit = [&]() __attribute__((always_inline)) {
+          const float level = high ? 1.0f : 0.0f;
+          return next == level ? (high ? 1.0f : 0.5f) : -1.0f;
+        };
+        float limit = rest_limit();
         do {
-          // The edges of Oscillator::ApplyRingSquare.
-          float sample = next;
           f += step;
           phase += f;
+          ramp.frequency += saw_step;
+          if (__builtin_expect(phase < limit, 1)) {
+            float value = ramp.Next(1.0f, 2.0f);
+            uint32_t bits;
+            __builtin_memcpy(&bits, &value, sizeof(bits));
+            bits ^= high ? 0u : 0x80000000u;
+            __builtin_memcpy(&value, &bits, sizeof(value));
+            *out++ += value;
+            continue;
+          }
+          // The edges of Oscillator::ApplyRingSquare.
+          float sample = next;
           if (phase < 0.5f) {
             next = high ? 1.0f : 0.0f;
           } else if (__builtin_expect(phase >= 1.0f, 0)) {
@@ -580,8 +607,8 @@ class RingModNoise {
           } else {
             next = 1.0f;
           }
-          ramp.frequency += saw_step;
           *out++ += ramp.Next(1.0f, 2.0f) * (2.0f * sample - 1.0f);
+          limit = rest_limit();
         } while (--m);
         saw = ramp;
       }
@@ -673,9 +700,9 @@ template<stmlib::FilterMode mode>
 __attribute__((noinline)) inline void HatFilter(
     stmlib::Svf& filter, float* __restrict out, size_t size) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  for (; size >= 6; size -= 6) {
-    filter.ProcessLocalCoefficients<mode>(out, out, 6);
-    out += 6;
+  for (; size >= 12; size -= 12) {
+    filter.ProcessLocalCoefficients<mode>(out, out, 12);
+    out += 12;
   }
   if (__builtin_expect(size == 0, 1)) return;
 #endif
@@ -739,6 +766,9 @@ template<
     bool two_stage_envelope>
 class HiHat {
  public:
+  typedef VCA Amplifier;
+  template <typename, typename, bool, bool> friend class HiHat;
+
   HiHat() { }
   ~HiHat() { }
 
@@ -814,45 +844,149 @@ class HiHat {
 #endif
   }
 
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // RenderNoise with one decay for the whole block.
-  __attribute__((always_inline)) inline uint32_t RenderNoiseStage(
-      uint32_t rng, float step, float mix, float decay, float* out,
-      size_t size) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
+    FM1_PLAITS_HIHAT_LOCAL_STATE
+  // RenderNoise for both hats at once. Their clocks have run together since
+  // Init, so their noise changes on the same samples. The second hat draws
+  // after the first has finished the block, so the number of draws has to be
+  // known beforehand.
+  template <typename Other>
+  __attribute__((always_inline)) inline void RenderNoisePair(
+      Other& other, const HiHatControlCoefficients& coefficients,
+      HatNoise& shared, float* __restrict out, float* __restrict aux,
+      size_t size, size_t block) {
 #pragma clang fp reassociate(off)
-    float clock = noise_clock_;
-    float noise = noise_sample_;
-    float envelope = envelope_;
-    float one = 1.0f;
-    uint32_t multiplier = 1664525u, increment = 1013904223u;
-    float word_scale = 1.0f / 4294967296.0f, half = 0.5f;
-    VCA vca;
-    const auto frame = [&]() __attribute__((always_inline)) {
-#pragma clang fp reassociate(off)
-      clock += step;
-      if (__builtin_expect(clock >= one, 0)) {
-        clock -= one;
-        rng = rng * multiplier + increment;
-        noise = static_cast<float>(rng) * word_scale - half;
-      }
-      const float dry = *out;
-      envelope *= decay;
-      *out++ = vca(dry + mix * (noise - dry), envelope);
+    static const uint32_t kSkip[13][2] = {
+      { 1u, 0u },
+      { 1664525u, 1013904223u },
+      { 389569705u, 1196435762u },
+      { 2940799637u, 3519870697u },
+      { 158984081u, 2868466484u },
+      { 2862450781u, 1649599747u },
+      { 3211393721u, 2670642822u },
+      { 1851289957u, 1476291629u },
+      { 3934847009u, 2748932008u },
+      { 2184914861u, 2180890343u },
+      { 246739401u, 2498801434u },
+      { 1948736821u, 3421909937u },
+      { 2941245873u, 3167820124u }
     };
-    for (; size >= 4; size -= 4) {
-      frame();
-      frame();
-      frame();
-      frame();
+    float step = shared.step, mix = shared.mix;
+    const float advance = step * static_cast<float>(block);
+    float one = 1.0f;
+    float word_scale = 1.0f / 4294967296.0f, half = 0.5f;
+    uint32_t multiplier = 1664525u, increment = 1013904223u;
+    float decay_a = coefficients.envelope_decay;
+    VCA vca_a;
+    typename Other::Amplifier vca_b;
+    KeepValue(one, word_scale, half, multiplier, increment, step, mix,
+        decay_a);
+    for (; size; size -= block) {
+      float clock = noise_clock_;
+      uint32_t clock_a, clock_b;
+      __builtin_memcpy(&clock_a, &noise_clock_, sizeof(clock_a));
+      __builtin_memcpy(&clock_b, &other.noise_clock_, sizeof(clock_b));
+      // Each step of the clock rounds by at most 2^-24. Away from a wrap
+      // the count is certain.
+      const float end = clock + advance;
+      const int32_t draws = static_cast<int32_t>(end);
+      const float rest = end - static_cast<float>(draws);
+      float envelope_b = other.envelope_;
+      const bool cut = !(envelope_b > 0.5f);
+      // Above 5/8, a decay of at most 1/128 per sample cannot reach
+      // the cut stage within 24 frames. Even the linear lower bound
+      // (5/8) * (1 - 24/128) leaves ample room for rounding.
+      if (clock_a == clock_b && block <= 24 && rest > 1.0e-5f &&
+          rest < 1.0f - 1.0e-5f &&
+          (cut || (envelope_b > 0.625f && decay_a >= 1.0f - 1.0f / 128.0f))) {
+        float decay_b = cut ? coefficients.cut_decay : decay_a;
+        float envelope_a = envelope_;
+        float noise_a = noise_sample_, noise_b = other.noise_sample_;
+        uint32_t rng_a = shared.rng;
+        uint32_t rng_b = rng_a * kSkip[draws][0] + kSkip[draws][1];
+        const auto frame = [&]() __attribute__((always_inline)) {
+#pragma clang fp reassociate(off)
+          clock += step;
+          if (__builtin_expect(clock >= one, 0)) {
+            clock -= one;
+            rng_a = rng_a * multiplier + increment;
+            noise_a = static_cast<float>(rng_a) * word_scale - half;
+            rng_b = rng_b * multiplier + increment;
+            noise_b = static_cast<float>(rng_b) * word_scale - half;
+          }
+          envelope_b *= decay_b;
+          float b = *aux;
+          float a = *out;
+          float db = noise_b - b;
+          db *= mix;
+          envelope_a *= decay_a;
+          b += db;
+          b = vca_b(b, envelope_b);
+          *aux++ = b;
+          float da = noise_a - a;
+          da *= mix;
+          a += da;
+          a = vca_a(a, envelope_a);
+          *out++ = a;
+        };
+        size_t n = block;
+        for (; n >= 4; n -= 4) {
+#pragma clang loop unroll(full)
+          for (int i = 0; i < 4; ++i) frame();
+        }
+        while (__builtin_expect(n != 0, 0)) {
+          frame();
+          --n;
+        }
+        shared.rng = rng_b;
+        noise_clock_ = other.noise_clock_ = clock;
+        noise_sample_ = noise_a;
+        other.noise_sample_ = noise_b;
+        envelope_ = envelope_a;
+        other.envelope_ = envelope_b;
+      } else {
+        RenderLocalNoise(coefficients, shared, out, block);
+        other.RenderLocalNoise(coefficients, shared, aux, block);
+        out += block;
+        aux += block;
+      }
     }
-    while (__builtin_expect(size != 0, 0)) {
-      frame();
-      --size;
+  }
+#endif
+
+#if FM1_PLAITS_HIHAT_LOCAL_STATE
+  __attribute__((noinline)) void RenderLocalNoise(
+      const HiHatControlCoefficients& coefficients,
+      HatNoise& noise,
+      float* out,
+      size_t size) {
+    const float noise_f = noise.step;
+    const float noisiness = noise.mix;
+    // Keep the clock, generator and VCA in one pass. The VCA takes
+    // no random draws, so the two hats retain the same shared sequence.
+    uint32_t rng = noise.rng;
+    float noise_clock = noise_clock_;
+    float noise_sample = noise_sample_;
+    float envelope = envelope_;
+    const float envelope_decay = coefficients.envelope_decay;
+    const float cut_decay = coefficients.cut_decay;
+    for (size_t i = 0; i < size; ++i) {
+      noise_clock += noise_f;
+      if (noise_clock >= 1.0f) {
+        noise_clock -= 1.0f;
+        noise_sample = KitRandomFloat<true>(&rng) - 0.5f;
+      }
+      const float sample = out[i] + noisiness * (noise_sample - out[i]);
+      VCA vca;
+      envelope *= envelope > 0.5f || !two_stage_envelope
+          ? envelope_decay
+          : cut_decay;
+      out[i] = vca(sample, envelope);
     }
-    noise_clock_ = clock;
-    noise_sample_ = noise;
+    noise.rng = rng;
+    noise_clock_ = noise_clock;
+    noise_sample_ = noise_sample;
     envelope_ = envelope;
-    return rng;
   }
 #endif
 
@@ -867,57 +1001,11 @@ class HiHat {
     // This is not at all part of the 808 circuit! But to add more variety, we
     // add a variable amount of clocked noise to the output of the 6 schmitt
     // trigger oscillators.
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM && \
-    FM1_PLAITS_HIHAT_LOCAL_STATE
-    const bool cut = two_stage_envelope && !(envelope_ > 0.5f);
-    // The envelope only falls, so a block that starts in the second stage
-    // stays there.
-    // Above 5/8, a decay of at most 1/128 per sample cannot reach
-    // the cut stage within 24 frames. Even the linear lower bound
-    // (5/8) * (1 - 24/128) leaves ample room for rounding.
-    if (cut || !two_stage_envelope ||
-        (size <= 24 && envelope_ > 0.625f &&
-         coefficients.envelope_decay >= 1.0f - 1.0f / 128.0f)) {
-      noise.rng = RenderNoiseStage(
-          noise.rng, noise.step, noise.mix,
-          cut ? coefficients.cut_decay : coefficients.envelope_decay,
-          out, size);
-      return;
-    }
-#endif
+#if FM1_PLAITS_HIHAT_LOCAL_STATE
+    RenderLocalNoise(coefficients, noise, out, size);
+#else
     const float noise_f = noise.step;
     const float noisiness = noise.mix;
-    
-#if FM1_PLAITS_HIHAT_LOCAL_STATE
-    {
-      // Keep the clock, generator and VCA in one pass. The VCA takes
-      // no random draws, so the two hats retain the same shared sequence.
-      uint32_t rng = noise.rng;
-      float noise_clock = noise_clock_;
-      float noise_sample = noise_sample_;
-      float envelope = envelope_;
-      const float envelope_decay = coefficients.envelope_decay;
-      const float cut_decay = coefficients.cut_decay;
-      for (size_t i = 0; i < size; ++i) {
-        noise_clock += noise_f;
-        if (noise_clock >= 1.0f) {
-          noise_clock -= 1.0f;
-          noise_sample = KitRandomFloat<true>(&rng) - 0.5f;
-        }
-        const float sample = out[i] + noisiness * (noise_sample - out[i]);
-        VCA vca;
-        envelope *= envelope > 0.5f || !two_stage_envelope
-            ? envelope_decay
-            : cut_decay;
-        out[i] = vca(sample, envelope);
-      }
-      noise.rng = rng;
-      noise_clock_ = noise_clock;
-      noise_sample_ = noise_sample;
-      envelope_ = envelope;
-    }
-
-#else
     for (size_t i = 0; i < size; ++i) {
       noise_clock_ += noise_f;
       if (noise_clock_ >= 1.0f) {

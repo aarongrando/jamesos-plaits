@@ -35,7 +35,7 @@
 
 namespace plaits {
 
-const int kNumParticles = 6;
+const int kNumParticles = ParticleRing::kCount;
 
 class ParticleEngine : public Engine {
  public:
@@ -52,14 +52,39 @@ class ParticleEngine : public Engine {
       bool* already_enveloped);
 
  private:
-  void RenderPostFilter(
-      const stmlib::Svf& filter, float* out, size_t size);
+  // The impulses of one block, and how far it has been rendered.
+  struct Strikes {
+    size_t left;
+    uint32_t any;  // Bit i: some particle is struck i frames from now.
+    struct {
+      uint32_t frames;  // The same for this particle.
+      const float* next;
+      float r, g, h;
+      float pre_gain;
+    } particle[kNumParticles];
+    float impulse[kNumParticles * kMaxBlockSize];
+  };
 
-  Particle particle_[kNumParticles];
+  void Draw(
+      const EngineParameters& parameters,
+      int first,
+      bool sync,
+      size_t size,
+      float* aux,
+      uint32_t* random_state,
+      Strikes* strikes);
+  float RenderStruckFrame(Strikes* strikes);
+
+  ParticleRing ring_;
   Diffuser diffuser_;
-  float post_state_1_;
-  float post_state_2_;
-  
+
+  // The controls of the last call and what only depends on them.
+  float note_;
+  float timbre_;
+  float morph_;
+  float density_;
+  ParticleRandomGate gate_;
+
   DISALLOW_COPY_AND_ASSIGN(ParticleEngine);
 };
 

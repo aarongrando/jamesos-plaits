@@ -149,10 +149,11 @@ class AnalogBassDrum {
     float one = 1.0f, half = 0.5f, diode_gain = 1.4f * 0.5f;
     float lp_gain = 10.0f, punch_offset = 0.7f, punch_gain = 0.08f;
     float f_max = 0.4f, tan_a = 3.736e-01f * M_PI_POW_3, tan_b = M_PI_F;
-    KeepValue(scale, retrig_decay, retrig_gain, one, half, diode_gain);
     if (feedback) {
-      KeepValue(lp_gain, punch_offset, punch_gain, f_max, tan_a, tan_b);
+      KeepValue(scale, retrig_decay, retrig_gain, one, diode_gain, lp_gain,
+          punch_offset, punch_gain, f_max, tan_b);
     } else {
+      KeepValue(scale, retrig_decay, retrig_gain, one, half, diode_gain);
       KeepValue(decay, k, pulse_leak);
     }
     // Both terms of the diode's quotient are halved. That is exact here, as
@@ -191,14 +192,24 @@ class AnalogBassDrum {
         pulse = Diode((p - pl) + p * pulse_leak);
       }
       retrig *= retrig_decay;
-      const float in = quiet ? (retrig * retrig_gain) * negative_scale
-                             : (pulse - retrig * retrig_gain) * scale;
-      const float d = g * ((in - r * s1 - g * s1 - s2) * h);
-      const float bp = d + s1;
-      s1 = d + bp;
-      lp = g * bp + s2;
-      s2 = g * bp + lp;
-      ONE_POLE(low, quiet ? bp : pulse * leak + bp, tone_f);
+      float in = quiet ? (retrig * retrig_gain) * negative_scale
+                       : (pulse - retrig * retrig_gain) * scale;
+      float rs = r * s1;
+      float gs = g * s1;
+      in -= rs;
+      in -= gs;
+      in -= s2;
+      in *= h;
+      in *= g;
+      float bp = in + s1;
+      s1 = in + bp;
+      float gb = g * bp;
+      lp = gb + s2;
+      s2 = gb + lp;
+      float t = quiet ? bp : pulse * leak + bp;
+      t -= low;
+      t *= tone_f;
+      low += t;
       *out++ = low;
     };
     // Without feedback the loop is short-lived. Keep only one copy of it.

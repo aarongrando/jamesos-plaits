@@ -42,7 +42,9 @@ class Diffuser {
   
   void Init(uint16_t* buffer) {
     buffer_ = buffer;
-    write_ptr_ = left_ = 0;
+#if !defined(FM1_TOOLCHAIN_PI32V2_LLVM) || !FM1_TOOLCHAIN_PI32V2_LLVM
+    write_ptr_ = 0;
+#endif
 #if PLAITS_INTERNAL_SAMPLE_RATE == 44100
     // Official: SetLFOFrequency(LFO_1, 0.3f / 48000.0f), a fixed per-sample
     // increment that FxEngine multiplies by 32. Keep it unchanged at the
@@ -54,82 +56,115 @@ class Diffuser {
         (0.3f / kSampleRate) * 32.0f);
 #endif
     lp_decay_ = 0.0f;
+    set_mix(0.0f, 0.0f);
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    slice_.q12 = 4096.0f;
+    slice_.to_q12 = 4096.0f;
+    slice_.klp = 0.75f;
+    slice_.from_q12 = 2.0f / 4096.0f;
+    Rewind();
 #endif
+  }
+
+  void set_mix(float amount, float rt) {
+    slice_.amount = amount;
+    slice_.rt = rt;
   }
   
   void Reset() {
     std::fill(&buffer_[0], &buffer_[kSize], 0);
-    write_ptr_ = left_ = 0;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    Rewind();
+#else
+    write_ptr_ = 0;
+#endif
   }
   
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Set the cursors for as many frames as they stay valid, up to the next
-  // change of the LFO or to the first wrap. The delay memory runs backwards
-  // here, because only a load or store which then advances its address can
-  // share a packet with arithmetic.
-  inline __attribute__((always_inline)) void Seek() {
-    const uint32_t mask = kSize - 1;
-    const uint32_t wp = (write_ptr_ - 1u) & mask;
-    uint16_t* const buf = buffer_;
-    float lfo_value = lfo_.value();
-    uint32_t count = wp & 31;
-    if (!count) {
-      lfo_value = lfo_.Next();
-      count = 32;
+  // The delay memory runs backwards here, because only a load or store which
+  // then advances its address can share a packet with arithmetic. It wraps
+  // before its end, so that a cell can be read ahead.
+  __attribute__((noinline)) void Rewind() {
+    static const uint16_t base[kFixed] = {
+        0, kAp4Base, kDapaBase, kDapbBase, kDelBase, kAp2Base, kAp3Base };
+    for (int i = 0; i < kFixed; ++i) {
+      slice_.fixed[i] = buffer_ + (kRing - base[i]) % kRing;
     }
+    until_wrap_ = 0;
+    until_tick_ = 31;  // The LFO moves before every 32nd frame.
+    left_ = 0;
+    Modulate(lfo_.value());
+  }
+
+  // Place the interpolated taps. Also fetch the last cells they passed.
+  inline __attribute__((always_inline)) void Modulate(float lfo_value) {
     const float ap = 400.0f + 43.0f * lfo_value;
     const float del = 3070.0f + 340.0f * lfo_value;
     MAKE_INTEGRAL_FRACTIONAL(ap);
     MAKE_INTEGRAL_FRACTIONAL(del);
-    auto cursor = [&](uint32_t offset) __attribute__((always_inline)) {
-      const uint32_t left = ((wp + offset) & mask) + 1;
-      count = std::min(count, left);
-      return buf + kSize - left;
-    };
-    slice_.ap1 = cursor(0);
-    slice_.ap2 = cursor(kAp2Base);
-    slice_.ap3 = cursor(kAp3Base);
-    slice_.ap4 = cursor(kAp4Base);
-    slice_.ap = cursor(kAp4Base + ap_integral);
-    slice_.del = cursor(kDelBase + del_integral);
-    slice_.dapa = cursor(kDapaBase);
-    slice_.dapb = cursor(kDapbBase);
-    slice_.feedback = cursor(kDelBase);
     slice_.ap_frac = ap_fractional;
     slice_.del_frac = del_fractional;
+    uint16_t* const start = buffer_;
+    const auto place = [&](uint16_t* p, int32_t offset, float* passed)
+        __attribute__((always_inline)) {
+      p -= offset;
+      if (p < start) p += kRing;
+      *passed = Decompress(p == start ? p[kRing - 1] : p[-1]);
+      return p;
+    };
+    slice_.ap = place(slice_.fixed[1], ap_integral, &ap_passed_);
+    slice_.del = place(slice_.fixed[4], del_integral, &del_passed_);
+  }
+
+  // Find how many frames remain until a cursor wraps or the LFO moves.
+  inline __attribute__((always_inline)) void Seek() {
+    uint16_t* const start = buffer_;
+    uint16_t* const end = start + kRing;
+    if (__builtin_expect(!until_wrap_, 0)) {
+      int32_t least = kRing;
+#pragma clang loop unroll(disable)
+      for (int i = 0; i < kFixed; ++i) {
+        if (slice_.fixed[i] == end) slice_.fixed[i] = start;
+        least = std::min<int32_t>(least, end - slice_.fixed[i]);
+      }
+      until_wrap_ = least;
+    }
+    if (!until_tick_) {
+      until_tick_ = 32;
+      Modulate(lfo_.Next());
+    }
+    if (slice_.ap == end) slice_.ap = start;
+    if (slice_.del == end) slice_.del = start;
+    int32_t count = std::min<int32_t>(until_tick_, until_wrap_);
+    count = std::min<int32_t>(count, end - slice_.ap);
+    count = std::min<int32_t>(count, end - slice_.del);
+    until_tick_ -= count;
+    until_wrap_ -= count;
     left_ = count;
-    write_ptr_ = (write_ptr_ - count) & mask;
   }
 
   // Keep the allpasses and the loop filter in the delay memory's Q12 units.
   // Keep each multiply and addition in order. Rounding a sample to a
   // different delay cell value can feed back for thousands of frames.
-  void Process(float amount, float rt, float* in_out, size_t size) {
-    slice_.rt = rt;
-    slice_.amount = amount;
-    // The last cell that a modulated tap has read.
-    auto previous = [&](uint16_t* cursor) __attribute__((always_inline)) {
-      return Decompress(buffer_[(cursor - buffer_ - 1) & (kSize - 1)]);
-    };
-    while (size) {
+  inline __attribute__((always_inline)) void Process(
+      float* in_out, size_t size) {
+    do {
       if (!left_) Seek();
       const uint32_t count = std::min<uint32_t>(left_, size);
       left_ -= count;
       size -= count;
       register Slice* data __asm__("r0") = &slice_;
       register float* io __asm__("r1") = in_out;
-      register uint16_t* ap2 __asm__("r2") = slice_.ap2;
-      register uint16_t* ap3 __asm__("r3") = slice_.ap3;
+      register uint16_t* ap2 __asm__("r2") = slice_.fixed[5];
+      register uint16_t* ap3 __asm__("r3") = slice_.fixed[6];
       register float low __asm__("r10") = lp_decay_;
       // r11 and r12 carry the previous near cells of the interpolators.
-      register float af __asm__("r11") = previous(slice_.ap);
-      register float df __asm__("r12") = previous(slice_.del);
+      register float af __asm__("r11") = ap_passed_;
+      register float df __asm__("r12") = del_passed_;
       register float coeff __asm__("r13") = 0.625f;
       register uint32_t n __asm__("r14") = count;
-      // r10 holds the low-pass state, r13 the allpass gain. Each #
-      // pairs two independent operations. In order, a frame feeds
+      // r10 holds the low-pass state, r13 the allpass gain, and r5 the cell
+      // that ap2 reads next. Each # pairs two independent operations. In
+      // order, a frame feeds
       //   w = 4096 * in + ap2 * k            to ap1
       //   w = (ap2 - w * k) + ap3 * k        to ap2, and likewise to ap3
       //   w = (ap4 - w * k) + near + (far - near) * frac, times k, to ap4,
@@ -137,123 +172,124 @@ class Diffuser {
       // copies are truncated and saturated. The near cells of a frame are
       // the far cells of the next one, so frames alternate their registers.
 #define FM1_DIFFUSER_FRAME(AF, AN, DF, DN) \
-        "r15 = 0x3A000000 #\n" \
-        "r4 = h[r2+0] (u)\n" \
-        "r5 = 0x3F400000\n" \
-        AN " = sextra(r4, p:0, l:16) #\n" \
+        "r15 = sextra(r5, p:0, l:16) #\n" \
         "r4 = [r1+0]\n" \
-        AN " = itof(" AN ") #\n" \
-        "r6 = [r0+44]\n" \
-        DN " = " AN " * r13 (f)\n" \
-        "r6 = r4 * r6 (f) #\n" \
+        "r15 = itof(r15) #\n" \
+        "r6 = [r0+52]\n" \
+        AN " = r15 * r13 (f) #\n" \
+        "r7 = [r0+0]\n" \
+        DN " = r4 * r6 (f) #\n" \
         "r4 = h[r3+0] (u)\n" \
-        DN " = r6 + " DN " (f)\n" \
-        "r4 = r4.l (s)\n" \
-        "r6 = ftoi(" DN ") (trunc)\n" \
-        "r7 = " DN " * r13 (f)\n" \
-        "r6 = sat16(r6) (s)\n" \
-        DN " = itof(r4)\n" \
-        AN " = " AN " - r7 (f)\n" \
-        "r7 = " DN " * r13 (f) #\n" \
-        "r4 = [r0+0]\n" \
-        AN " = " AN " + r7 (f) #\n" \
-        "r7 = [r0+4]\n" \
-        "r6 = " AN " * r13 (f) #\n" \
-        "h[r4++=2] = r6\n" \
-        "r4 = ftoi(" AN ") (trunc) #\n" \
-        "[r0+0] = r4\n" \
-        AN " = " DN " - r6 (f) #\n" \
-        "r6 = h[r7+0] (u)\n" \
-        "r4 = sat16(r4) (s)\n" \
-        DN " = sextra(r6, p:0, l:16) #\n" \
-        "r6 = [r0+8]\n" \
-        DN " = itof(" DN ")\n" \
-        "r4 = " DN " * r13 (f) #\n" \
-        "h[r2++=2] = r4\n" \
-        AN " = " AN " + r4 (f) #\n" \
+        AN " = " DN " + " AN " (f) #\n" \
+        "r6 = [r0+28]\n" \
+        "r5 = ftoi(" AN ") (trunc)\n" \
+        DN " = sextra(r4, p:0, l:16) #\n" \
         "r4 = h[r6++=2] (u)\n" \
-        "r6 = ftoi(" AN ") (trunc) #\n" \
-        "[r0+8] = r6\n" \
-        "r6 = sat16(r6) (s)\n" \
-        "r4 = r4.l (s)\n" \
-        "r6 = " AN " * r13 (f) #\n" \
-        "h[r3++=2] = r6\n" \
-        AN " = itof(r4) #\n" \
-        "r4 = [r0+28]\n" \
-        AF " = " AF " - " AN " (f)\n" \
-        AF " = " AF " * r4 (f) #\n" \
-        "r4 = [r0+12]\n" \
-        AF " = " AN " + " AF " (f)\n" \
-        DN " = " DN " - r6 (f)\n" \
-        "r6 = " AF " * r13 (f)\n" \
-        DN " = " DN " + r6 (f) #\n" \
-        "r6 = h[r4++=2] (u)\n" \
-        "r4 = ftoi(" DN ") (trunc) #\n" \
-        "[r0+12] = r4\n" \
-        "r4 = sat16(r4) (s)\n" \
-        "r6 = r6.l (s)\n" \
-        "r4 = " DN " * r13 (f) #\n" \
-        "h[r7++=2] = r4\n" \
-        DN " = itof(r6) #\n" \
-        "r6 = [r0+32]\n" \
-        AF " = " AF " - r4 (f) #\n" \
-        "[r0+4] = r7\n" \
-        DF " = " DF " - " DN " (f) #\n" \
-        "r4 = [r0+20]\n" \
-        DF " = " DF " * r6 (f) #\n" \
-        "r6 = [r0+36]\n" \
-        DF " = " DN " + " DF " (f) #\n" \
-        "r7 = h[r4+0] (u)\n" \
-        DF " = " DF " * r6 (f)\n" \
-        "r6 = r7.l (s)\n" \
-        AF " = " AF " + " DF " (f) #\n" \
-        "r7 = [r0+24]\n" \
-        AF " = " AF " - r10 (f)\n" \
-        "r6 = itof(r6)\n" \
-        AF " = " AF " * r5 (f) #\n" \
-        "r5 = h[r7+0] (u)\n" \
-        DF " = r6 * r13 (f)\n" \
-        "r10 = r10 + " AF " (f)\n" \
-        AF " = sextra(r5, p:0, l:16)\n" \
-        "r5 = r10 - " DF " (f)\n" \
-        AF " = itof(" AF ")\n" \
-        DF " = r5 * r13 (f)\n" \
-        "r5 = ftoi(r5) (trunc)\n" \
-        "r6 = r6 + " DF " (f)\n" \
-        DF " = " AF " * r13 (f)\n" \
-        DF " = r6 + " DF " (f) #\n" \
-        "r6 = [r0+16]\n" \
-        "r5 = sat16(r5) (s)\n" \
-        "r5 = " DF " * r13 (f) #\n" \
-        "h[r6++=2] = r5\n" \
-        "r6 = ftoi(" DF ") (trunc) #\n" \
-        "[r0+16] = r6\n" \
-        AF " = " AF " - r5 (f) #\n" \
-        "r5 = [r1+0]\n" \
-        "r6 = sat16(r6) (s)\n" \
-        DF " = " AF " * r15 (f) #\n" \
-        "h[r4++=2] = r6\n" \
-        AF " = ftoi(" AF ") (trunc) #\n" \
-        "[r0+20] = r4\n" \
-        DF " = " DF " - r5 (f) #\n" \
-        "r4 = [r0+40]\n" \
-        "r6 = sat16(" AF ") (s)\n" \
-        AF " = " DF " * r4 (f) #\n" \
+        "r6 = sat16(r5) (s) #\n" \
+        "[r0+28] = r6\n" \
+        AN " = " AN " * r13 (f) #\n" \
+        "r5 = [r0+4]\n" \
+        DN " = itof(" DN ") #\n" \
         "h[r7++=2] = r6\n" \
-        "r4 = r5 + " AF " (f) #\n" \
-        "[r0+24] = r7\n" \
+        "r15 = r15 - " AN " (f) #\n" \
+        "[r0+0] = r7\n" \
+        AN " = " DN " * r13 (f) #\n" \
+        "r6 = h[r5+0] (u)\n" \
+        "r15 = r15 + " AN " (f)\n" \
+        AN " = sextra(r6, p:0, l:16) #\n" \
+        "r6 = [r0+36]\n" \
+        "r7 = ftoi(r15) (trunc)\n" \
+        "r15 = r15 * r13 (f)\n" \
+        "r7 = sat16(r7) (s)\n" \
+        "r4 = r4.l (s)\n" \
+        "r7 = " DN " - r15 (f) #\n" \
+        "h[r2++=2] = r7\n" \
+        "r15 = itof(" AN ")\n" \
+        AN " = itof(r4)\n" \
+        DN " = r15 * r13 (f) #\n" \
+        "r4 = [r0+32]\n" \
+        AF " = " AF " - " AN " (f)\n" \
+        DN " = r7 + " DN " (f) #\n" \
+        "r7 = h[r4++=2] (u)\n" \
+        "r4 = ftoi(" DN ") (trunc) #\n" \
+        "[r0+32] = r4\n" \
+        AF " = " AF " * r6 (f)\n" \
+        "r6 = sat16(r4) (s) #\n" \
+        "r4 = [r0+40]\n" \
+        DN " = " DN " * r13 (f) #\n" \
+        "h[r3++=2] = r6\n" \
+        "r6 = r7.l (s)\n" \
+        "r7 = r15 - " DN " (f)\n" \
+        DN " = itof(r6)\n" \
+        AF " = " AN " + " AF " (f) #\n" \
+        "r6 = [r0+12]\n" \
+        "r15 = " AF " * r13 (f)\n" \
+        DF " = " DF " - " DN " (f)\n" \
+        "r15 = r7 + r15 (f)\n" \
+        DF " = " DF " * r4 (f)\n" \
+        "r7 = ftoi(r15) (trunc) #\n" \
+        "r4 = h[r6+0] (u)\n" \
+        "r7 = sat16(r7) (s)\n" \
+        DF " = " DN " + " DF " (f)\n" \
+        "r7 = r15 * r13 (f) #\n" \
+        "h[r5++=2] = r7\n" \
+        "r15 = sextra(r4, p:0, l:16) #\n" \
+        "r4 = [r0+44]\n" \
+        "r7 = " AF " - r7 (f) #\n" \
+        "[r0+4] = r5\n" \
+        AF " = " DF " * r4 (f) #\n" \
+        "r4 = [r0+16]\n" \
+        AF " = r7 + " AF " (f) #\n" \
+        "r7 = [r0+56]\n" \
+        AF " = " AF " - r10 (f)\n" \
+        DF " = itof(r15) #\n" \
+        "r5 = h[r4+0] (u)\n" \
+        AF " = " AF " * r7 (f)\n" \
+        "r7 = " DF " * r13 (f)\n" \
+        "r10 = r10 + " AF " (f)\n" \
+        "r5 = r5.l (s)\n" \
+        "r7 = r10 - r7 (f)\n" \
+        AF " = itof(r5)\n" \
+        "r15 = r7 * r13 (f)\n" \
+        "r5 = " AF " * r13 (f)\n" \
+        DF " = " DF " + r15 (f)\n" \
+        "r7 = ftoi(r7) (trunc)\n" \
+        DF " = " DF " + r5 (f) #\n" \
+        "r5 = [r0+8]\n" \
+        "r7 = sat16(r7) (s)\n" \
+        "r7 = ftoi(" DF ") (trunc) #\n" \
+        "h[r5++=2] = r7\n" \
+        DF " = " DF " * r13 (f) #\n" \
+        "[r0+8] = r5\n" \
+        "r5 = sat16(r7) (s) #\n" \
+        "r7 = [r0+60]\n" \
+        AF " = " AF " - " DF " (f) #\n" \
+        "h[r6++=2] = r5\n" \
+        DF " = ftoi(" AF ") (trunc) #\n" \
+        "[r0+12] = r6\n" \
+        AF " = " AF " * r7 (f) #\n" \
+        "r6 = [r1+0]\n" \
+        "r5 = sat16(" DF ") (s) #\n" \
+        "r7 = [r0+48]\n" \
+        "r5 = " AF " - r6 (f) #\n" \
+        "h[r4++=2] = r5\n" \
+        "r4 = r5 * r7 (f) #\n" \
+        "[r0+16] = r4\n" \
+        "r4 = r6 + r4 (f) #\n" \
+        "r5 = h[r2+0] (u)\n" \
         "[r1++=4] = r4\n"
       // A slice enters the loop at its remainder. Both register orders
       // start with the same cells.
       __asm__ volatile(
-          "r5 = r14 & 3\n"
+          "r4 = r14 & 3 #\n"
+          "r5 = h[r2+0] (u)\n"
           "r14 = r14 + 3\n"
           "r14 = r14 >> 2\n"
           "r8 = r11\n"
           "r9 = r12\n"
-          "if (r5 == 1) goto .Lone%=\n"
-          "if (r5 == 2) goto .Ltwo%=\n"
-          "if (r5 == 3) goto .Lthree%=\n"
+          "if (r4 == 1) goto .Lone%=\n"
+          "if (r4 == 2) goto .Ltwo%=\n"
+          "if (r4 == 3) goto .Lthree%=\n"
           ".Ldiff%=:\n"
           FM1_DIFFUSER_FRAME("r11", "r8", "r12", "r9")
           ".Lthree%=:\n"
@@ -269,16 +305,20 @@ class Diffuser {
           : "r4", "r5", "r6", "r7", "r8", "r9", "r15", "memory", "cc");
 #undef FM1_DIFFUSER_FRAME
       in_out = io;
-      slice_.ap2 = ap2;
-      slice_.ap3 = ap3;
+      slice_.fixed[5] = ap2;
+      slice_.fixed[6] = ap3;
       lp_decay_ = low;
-    }
+      ap_passed_ = af;
+      del_passed_ = df;
+    } while (size);
   }
 #else
   // Keep the first four allpasses in the delay memory's Q12 units.
   // Keep each multiply and addition in order. Rounding a sample to a
   // different delay cell value can feed back for thousands of frames.
-  void Process(float amount, float rt, float* in_out, size_t size) {
+  void Process(float* in_out, size_t size) {
+    const float amount = slice_.amount;
+    const float rt = slice_.rt;
     const uint32_t mask = kSize - 1;
     const float kap = 0.625f;
     const float klp = 0.75f;
@@ -426,23 +466,35 @@ class Diffuser {
   }
 
   uint16_t* buffer_;
-  uint16_t write_ptr_;  // On R3, where the cursors run out.
-  uint16_t left_;  // Frames until then. Only used on R3.
   stmlib::CosineOscillator lfo_;
   float lp_decay_;  // Q12 on R3, normalized on the host.
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // The cursors rest on the next cell. All but the interpolated taps read the
+  // oldest cell of a delay before the next one writes there.
+  enum { kFixed = 7, kRing = kSize - 32 };
+  static_assert(kDelBase + kDelLen <= kRing && kRing % 32 == 0,
+                "diffuser ring");
+  uint16_t left_;  // Frames until a cursor or the LFO needs attention.
+  uint16_t until_wrap_, until_tick_;  // From the end of these frames.
+  float ap_passed_, del_passed_;
+
   // One low register addresses the cursors, gains and constants that don't
   // fit in registers. The assembly uses these byte offsets.
   struct Slice {
-    uint16_t *ap1, *ap4, *ap, *del, *dapa, *dapb, *feedback;
-    float ap_frac, del_frac, rt, amount, q12;
-    uint16_t *ap2, *ap3;
+    uint16_t* fixed[kFixed];  // ap1, ap4, dapa, dapb, feedback, ap2, ap3
+    uint16_t *ap, *del;
+    float ap_frac, del_frac, rt, amount, to_q12, klp, from_q12;
   } slice_;
-  static_assert(__builtin_offsetof(Slice, amount) == 40 &&
-                __builtin_offsetof(Slice, q12) == 44,
+  static_assert(__builtin_offsetof(Slice, ap) == 28 &&
+                __builtin_offsetof(Slice, from_q12) == 60,
                 "R3 diffuser slice layout");
+#else
+  uint16_t write_ptr_;
+  struct {
+    float amount, rt;
+  } slice_;
 #endif
-  
+
   DISALLOW_COPY_AND_ASSIGN(Diffuser);
 };
 

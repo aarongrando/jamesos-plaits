@@ -202,9 +202,8 @@ class SyntheticBassDrum {
     uint32_t multiplier = 1664525u * 1664525u;
     uint32_t increment = 1013904223u * (1664525u + 1u);
     float one = 1.0f;
-    KeepValue(g, decay, env_f, lp_f, hp_f, word_scale, one);
-    KeepValue(multiplier, increment);
-    KeepValue(r, h);
+    KeepValue(env_f, h, word_scale, hp_f, multiplier, g, one, r, increment,
+        lp_f, decay);
 
     // Click and transient use the same pulse as the body, which steps the
     // stored width later.
@@ -223,11 +222,22 @@ class SyntheticBassDrum {
     const auto quiet = [&]() __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
       rng = rng * multiplier + increment;
-      ONE_POLE(noise_lp, static_cast<float>(rng), lp_f);
-      ONE_POLE(noise_hp, noise_lp, hp_f);
+      float n = static_cast<float>(rng);
+      n -= noise_lp;
+      n *= lp_f;
+      noise_lp += n;
+      float m = noise_lp - noise_hp;
+      m *= hp_f;
+      noise_hp += m;
       env *= decay;
-      ONE_POLE(env_lp, env, env_f);
-      *wet++ = (rest + (noise_lp - noise_hp)) * env_lp * rest_level;
+      float e = env - env_lp;
+      e *= env_f;
+      env_lp += e;
+      float y = noise_lp - noise_hp;
+      y += rest;
+      y *= env_lp;
+      y *= rest_level;
+      *wet++ = y;
     };
     const auto step = [&](bool settled) __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
@@ -337,18 +347,17 @@ class SyntheticBassDrum {
     float one = 1.0f, half = 0.5f, quarter = 0.25f, sine_offset = 0.75f;
     float word_scale = 1073741824.0f;
     float bias = 0.6f, drive = -3.0f, two = 2.0f, leak = -0.3f;
-    KeepValue(clean, one, half, quarter, sine_offset, word_scale);
+    KeepValue(bias, body_decay, one, fm_decay, increment, half, sine_offset,
+        word_scale, two, quarter, drive, multiplier, clean, leak, tone_f,
+        f0_increment, fm_amount);
 #if FM1_PLAITS_SINE_PAIRS
     const float* table = fm1_sine_pairs;
-    KeepValue(bias, drive, two, leak, table);
+    KeepValue(table);
 #else
     const float* table = lut_sine;
     const float* slopes = fm1_sine_slopes;
-    KeepValue(bias, drive, two, leak, table, slopes);
+    KeepValue(table, slopes);
 #endif
-    KeepValue(f0_increment, fm_decay, body_decay, fm_amount, tone_f);
-    if (!rate2) KeepValue(multiplier, increment);
-
     float phase = phase_;
     float fm = fm_;
     float fm_lp = fm_lp_;
@@ -368,8 +377,11 @@ class SyntheticBassDrum {
         random = static_cast<float>(rng);
       }
       rng = rng * multiplier + increment;
-      noise += ((random + noise_center) - noise) * noise_f;
       if (!steady) f0 += f0_increment;
+      random += noise_center;
+      random -= noise;
+      random *= noise_f;
+      noise += random;
       fm *= fm_decay;
       float increment = f0 * (one + fm_amount * fm_lp);
       if (!steady) increment = FiniteMin(increment, rate2 ? one : half);
@@ -381,11 +393,15 @@ class SyntheticBassDrum {
       } else {
         phase = midpoint;
       }
-      ONE_POLE(fm_lp, fm, env_f);
+      float fd = fm - fm_lp;
+      fd *= env_f;
+      fm_lp += fd;
       env *= body_decay;
-      ONE_POLE(env_lp, env, env_f);
+      float ed = env - env_lp;
       const float jitter = noise * dirt;
       float ph = midpoint + jitter;
+      ed *= env_f;
+      env_lp += ed;
       if (rate2) {
         if (ph >= one) ph -= one;
       } else if (__builtin_expect(phase >= one || ph >= one, 0)) {
@@ -399,30 +415,52 @@ class SyntheticBassDrum {
       }
       // For ph in [0.5, 1], 1 - ph is exact. The triangle is held at a
       // quarter of its size, which scales the quotient by one.
-      const float triangle = FiniteMin(ph, one - ph) - quarter;
-      const float sine = (triangle + triangle) /
-          (quarter + __builtin_fabsf(triangle));
+      float triangle = one - ph;
+      triangle = FiniteMin(ph, triangle);
+      triangle -= quarter;
+      float twice = triangle + triangle;
+      float bend = quarter + __builtin_fabsf(triangle);
       // The sum is in [1/2, 2) and a multiple of 2^-24, so its word is exact.
-      const uint32_t word = static_cast<int32_t>(
-          (ph + sine_offset) * word_scale);
+      float turn = ph + sine_offset;
+      turn *= word_scale;
+      const uint32_t word = static_cast<int32_t>(turn);
+      float dry_gain = leak * env_lp;
+      float transient = *out;
+      float sine = twice / bend;
       uint32_t index = (word >> 21) & ((1 << kSineLUTBits) - 1);
       __asm__("" : "+r"(index));
 #if FM1_PLAITS_SINE_PAIRS
       const float* pair = table + 2 * index;
       __asm__("" : "+r"(pair));
-      const float l = pair[0];
-      const float delta = pair[1] * static_cast<float>(word << 11);
+      float l = pair[0];
+      float delta = pair[1];
+      float part = static_cast<float>(word << 11);
+      delta *= part;
+      l += delta;
+      l -= sine;
+      l *= clean;
+      sine += l;
+      sine -= bias;
+      sine *= env_lp;
+      float body = drive * sine;
+      float knee = two + __builtin_fabsf(sine);
+      body /= knee;
+      body += dry_gain;
+      body -= transient;
+      body -= low;
+      body *= tone_f;
+      low += body;
 #else
-      const float l = table[index];
+      float l = table[index];
       // Finish interpolating the clean sine before blending it with
       // the distorted one. Apply the VCA before the transient.
       const float delta = slopes[index] * static_cast<float>(word << 11);
-#endif
       const float shape = (sine + clean * ((l + delta) - sine)) - bias;
       const float value = shape * env_lp;
       const float body = drive * value / (two + __builtin_fabsf(value));
-      const float error = ((body + leak * env_lp) - *out) - low;
+      const float error = ((body + dry_gain) - transient) - low;
       low += tone_f * error;
+#endif
       if (rate2) {
         *out++ = previous + quarter * (low - previous);
         *out++ = previous + sine_offset * (low - previous);

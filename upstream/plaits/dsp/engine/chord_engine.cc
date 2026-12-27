@@ -102,7 +102,7 @@ const int16_t* const wavetable[] = {
 
 // Neighboring notes share one call so we save the registers just once.
 // Returning here releases the wave scratch space before the strings run.
-// The gains follow the pitch ratios in the same array.
+// The gains follow ten places after the pitch ratios.
 __attribute__((noinline)) bool ChordEngine::RenderWaves(
     const float* notes,
     int first,
@@ -116,10 +116,131 @@ __attribute__((noinline)) bool ChordEngine::RenderWaves(
              cache_, out, aux);
   waves.voice = &wavetable_voice_[first];
   waves.ratio = notes + first;
-  waves.gain = notes + first + kChordNumVoices;
-  return ChordWavetableVoice::RenderChord(
-      &waves, last - first, aux_note_mask >> first, wavetable);
+  waves.mask = ((aux_note_mask | (1 << last)) & ((2 << last) - 1)) >> first;
+  return ChordWavetableVoice::RenderChord(&waves, wavetable);
 }
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+// ChordBank::ComputeChordInversion, which also clears the first block of both
+// outputs. Its stores share packets with the arithmetic.
+//
+// The five notes form a ring that starts at the note r8. Writing each ratio
+// here and five places lower saves the wrap, so ratios needs five spare
+// places on both sides. The gains follow after those. A note that has moved up
+// has exactly twice the ratio of the next one still waiting.
+static __attribute__((always_inline)) inline int InvertAndClear(
+    float inversion, const float* base, float* ratios, float* out,
+    float* aux) {
+  static_assert(kBlockSize == 12 && kChordNumNotes == 4, "R3 inversion");
+  register uint32_t mask __asm__("r8");
+  __builtin_memcpy(&mask, &inversion, sizeof(mask));
+  register float* l __asm__("r0") = out;
+  register float* r __asm__("r1") = aux;
+  register float zero __asm__("r2") = 0.0f;
+  register float* to __asm__("r3") = ratios;
+  register const float* from __asm__("r4") = base;
+  register float gain __asm__("r6") = 0.25f;
+  register float steps __asm__("r11") = float(kChordNumNotes * kChordNumVoices);
+  register float one __asm__("r12") = 1.0f;
+  __asm__ volatile(
+      "r8 = fmin(r8, r12) #\n[r0+0] = r2\n"
+      "r8 = fmax(r8, r2) #\n[r1+0] = r2\n"
+      "r8 = r8 * r11 (f) #\n[r0+4] = r2\n"
+      "r9 = ftoi(r8) (trunc) #\n[r1+4] = r2\n"
+      "r14 = itof(r9) #\n[r0+8] = r2\n"
+      "r10 = r9 & 3 #\n[r1+8] = r2\n"
+      "r9 = r9 >> 2 #\n[r0+12] = r2\n"
+      "r14 = r8 - r14 (f) #\n[r1+12] = r2\n"
+      "r11 = r9 + 125 #\n[r0+16] = r2\n"
+      "r15 = r12 - r14 (f) #\n[r1+16] = r2\n"
+      "r11 = r11 << 23 #\n[r0+20] = r2\n"
+      "r14 = r14 * r6 (f) #\n[r3+40] = r6\n"
+      "r15 = r15 * r6 (f) #\n[r3+44] = r6\n"
+      "r8 = r9 ^ -1 #\n[r3+48] = r6\n"
+      "r8 = r8 + 5 #\n[r3+52] = r6\n"
+      "if (r9 == 5) %{\nr8 = 4\n%}\n"
+      "r9 = r8 + r10 #\n[r3+56] = r6\n"
+      "r13 = r8 << 2 #\nr5 = [r4+0]\n"
+      "if (r9 > 4) %{\nr9 = r9 + -5\n%}\n"
+      "r12 = r9 + 1 #\nr6 = [r4+4]\n"
+      "if (r12 == 5) %{\nr12 = 0\n%}\n"
+      "r8 = r2 | (1 << r8) #\nr7 = [r4+8]\n"
+      "if (r10 == 0) %{\nr8 = r8 | (1 << r12)\n%}\n"
+      "r9 = r9 + 10 #\n[r1+20] = r2\n"
+      "r12 = r12 + 10 #\n[r0+24] = r2\n"
+      "[r3+r9<<2] = r14\n"
+      "[r3+r12<<2] = r15\n"
+      "r9 = r5 * r11 (f) #\nr5 = [r4+12]\n"
+      "r3 = r3 + r13 #\n[r1+24] = r2\n"
+      "r12 = r6 * r11 (f) #\n[r0+28] = r2\n"
+      "r13 = r7 * r11 (f) #\n[r1+28] = r2\n"
+      "r14 = r5 * r11 (f) #\n[r0+32] = r2\n"
+      "r7 = r9 + r9 (f) #\n[r1+32] = r2\n"
+      "r5 = r12 + r12 (f) #\n[r0+36] = r2\n"
+      "if (r10 == 0) %{\nr5 = r9\n%}\n"
+      "r6 = r13 + r13 (f) #\n[r3+0] = r7\n"
+      "if (r10 < 2) %{\nr6 = r12\n%}\n"
+      "r7 = r14 + r14 (f) #\n[r3+-20] = r7\n"
+      "if (r10 < 3) %{\nr7 = r13\n%}\n"
+      "r4 = r14 #\n[r3+4] = r5\n"
+      "[r1+36] = r2\n"
+      "[r0+40] = r2\n"
+      "[r1+40] = r2\n"
+      "[r0+44] = r2\n"
+      "[r1+44] = r2\n"
+      "[r3+8] = r6\n"
+      "[r3+12] = r7\n"
+      "[r3+16] = r4\n"
+      "[r3+-16] = r5\n"
+      "[r3+-12] = r6\n"
+      "[r3+-8] = r7\n"
+      "[r3+-4] = r4\n"
+      : "+r"(mask), "+r"(to), "+r"(from), "+r"(gain), "+r"(steps), "+r"(one)
+      : "r"(l), "r"(r), "r"(zero)
+      : "r5", "r7", "r9", "r10", "r13", "r14", "r15", "cc", "memory");
+  return mask;
+}
+
+// All five notes as strings, without those above the range.
+static __attribute__((always_inline)) inline StringSynthOscillator::Note*
+PrepareStrings(
+    StringSynthOscillator::Note* strings, StringSynthOscillator* voices,
+    const float* ratios, float f0, int aux_mask, float* out, float* aux) {
+  static_assert(sizeof(StringSynthOscillator) == 28 &&
+                sizeof(StringSynthOscillator::Note) == 16, "R3 strings");
+  register uint32_t mask __asm__("r0") = aux_mask | (1 << kChordNumVoices);
+  register StringSynthOscillator::Note* to __asm__("r1") = strings;
+  register const float* from __asm__("r2") = ratios;
+  register StringSynthOscillator* voice __asm__("r4") = voices;
+  register float zero __asm__("r9") = 0.0f;
+  register float note __asm__("r10") = f0;
+  register float* right __asm__("r11") = aux;
+  register float eight __asm__("r12") = 8.0f;
+  register float four __asm__("r13") = 4.0f;
+  register float one __asm__("r14") = 1.0f;
+  register float* left __asm__("r15") = out;
+  __asm__ volatile(
+      ".Lchord_string%=:\n"
+      "r7 = r15 #\nr5 = [r2++=4]\n"
+      "if ((r0 & 1) != 0) %{\nr7 = r11\n%}\n"
+      "r5 = r5 * r10 (f) #\nr3 = [r2+36]\n"
+      "r5 = r5 * r12 (f) #\n[r1+8] = r4\n"
+      "r8 = r5 * r13 (f) #\n[r1+12] = r7\n"
+      "r8 = r13 - r8 (f) #\n[r1+0] = r5\n"
+      "r4 = r4 + 28\n"
+      "r8 = fmax(r8, r9)\n"
+      "r8 = fmin(r8, r14)\n"
+      "r6 = r3 * r8 (f)\n"
+      "r0 = r0 >> 1 #\n[r1+4] = r6\n"
+      "if (r8 != 0) %{\nr1 = r1 + 16\n%}\n"
+      "if (r0 != 1) goto .Lchord_string%=\n"
+      : "+r"(mask), "+r"(to), "+r"(from), "+r"(voice)
+      : "r"(zero), "r"(note), "r"(right), "r"(eight), "r"(four), "r"(one),
+        "r"(left)
+      : "r3", "r5", "r6", "r7", "r8", "cc", "memory");
+  return to;
+}
+#endif
 
 PLAITS_COMPACT void ChordEngine::Render(
     const EngineParameters& parameters,
@@ -131,6 +252,14 @@ PLAITS_COMPACT void ChordEngine::Render(
 #pragma clang fp reassociate(off)
 #endif
   // A new chord or note, or a control still on its way, moves the ramps again.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  static_assert(__builtin_offsetof(EngineParameters, morph) ==
+                    __builtin_offsetof(EngineParameters, timbre) + 4 &&
+                __builtin_offsetof(EngineParameters, harmonics) ==
+                    __builtin_offsetof(EngineParameters, timbre) + 8,
+                "R3 controls");
+  const bool moved = chords_.SmoothAndSet(&parameters.timbre, &morph_lp_);
+#else
   const float previous_morph = morph_lp_;
   const float previous_timbre = timbre_lp_;
   const int previous_chord = chords_.chord_index();
@@ -138,6 +267,9 @@ PLAITS_COMPACT void ChordEngine::Render(
   ONE_POLE(timbre_lp_, parameters.timbre, 0.1f);
 
   chords_.set_chord(parameters.harmonics);
+  const bool moved = previous_morph != morph_lp_ ||
+      previous_timbre != timbre_lp_ || previous_chord != chords_.chord_index();
+#endif
   if (__builtin_expect(note_ != parameters.note, 0)) {
     note_ = parameters.note;
     settled_ = false;
@@ -146,50 +278,38 @@ PLAITS_COMPACT void ChordEngine::Render(
     f0_ = NoteToFrequency(note_) * 0.998f;
   }
 
-  {
-    float* l = out;
-    float* r = aux;
-    size_t n = size;
+  // A hit reuses only the settled ramps. New targets take the ordinary path.
+  steady = settled_ && size >= kBlockSize && !moved;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    for (; n >= kBlockSize; n -= kBlockSize) {
-      // Short stores need low registers.
-      static_assert(kBlockSize == 12, "R3 clear");
-      __asm__ volatile(
-          "[%0+4] = %2\n[%1+4] = %2\n"
-          "[%0+8] = %2\n[%1+8] = %2\n"
-          "[%0+12] = %2\n[%1+12] = %2\n"
-          "[%0+16] = %2\n[%1+16] = %2\n"
-          "[%0+20] = %2\n[%1+20] = %2\n"
-          "[%0+24] = %2\n[%1+24] = %2\n"
-          "[%0+28] = %2\n[%1+28] = %2\n"
-          "[%0+32] = %2\n[%1+32] = %2\n"
-          "[%0+36] = %2\n[%1+36] = %2\n"
-          "[%0+40] = %2\n[%1+40] = %2\n"
-          "[%0+44] = %2\n[%1+44] = %2\n"
-          "[%0++=48] = %2\n[%1++=48] = %2\n"
-          : "+&w"(l), "+&w"(r) : "w"(0.0f) : "memory");
-    }
+  const bool invert = !steady && size >= kBlockSize;
+  const size_t done = invert ? kBlockSize : 0;
+#else
+  const size_t done = 0;
 #endif
-    for (; n; --n) *l++ = *r++ = 0.0f;
+  if (!steady && size != done) {
+    StringSynthOscillator::Clear(out + done, size - done);
+    StringSynthOscillator::Clear(aux + done, size - done);
   }
 
-  // A hit reuses only the settled ramps. New targets take the ordinary path.
-  steady = false;
-  if (__builtin_expect(settled_ && size >= kBlockSize &&
-      previous_morph == morph_lp_ && previous_timbre == timbre_lp_ &&
-      previous_chord == chords_.chord_index(), 0)) {
-    steady = true;
+  if (__builtin_expect(steady, 0)) {
+    // The first string of a channel needs no clear frames.
+    bool fresh[2] = { true, true };
     for (int note = 0; note < kChordNumVoices; ++note) {
       const int bit = 1 << note;
+      const int channel = bit & settled_aux_ ? 1 : 0;
+      float* const to = channel ? aux : out;
       if (bit & settled_wave_) {
-        wavetable_voice_[note].RenderSettled(
-            wavetable, cache_, bit & settled_aux_ ? aux : out, size);
+        if (fresh[channel]) StringSynthOscillator::Clear(to, size);
+        fresh[channel] = false;
+        wavetable_voice_[note].RenderSettled(wavetable, cache_, to, size);
       }
       if (bit & settled_divide_) {
-        divide_down_voice_[note].RenderSettled(
-            bit & settled_aux_ ? aux : out, size);
+        divide_down_voice_[note].RenderSettled(to, size, fresh[channel]);
+        fresh[channel] = false;
       }
     }
+    if (fresh[0]) StringSynthOscillator::Clear(out, size);
+    if (fresh[1]) StringSynthOscillator::Clear(aux, size);
   } else {
     bool settled = true;
     int wave_mask = 0;
@@ -206,10 +326,20 @@ PLAITS_COMPACT void ChordEngine::Render(
     }
 
     // Start with ratios and note amplitudes, then scale them in place.
-    float frequency[kChordNumVoices * 2];
-    float* const wavetable_gain = frequency + kChordNumVoices;
-    const int aux_note_mask = chords_.ComputeChordInversion(
-        timbre_lp_, frequency, wavetable_gain);
+    float ring[kChordNumVoices * 4];
+    float* const frequency = ring + kChordNumVoices;
+    float* const wavetable_gain = frequency + 2 * kChordNumVoices;
+    int aux_note_mask;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (__builtin_expect(invert, 1)) {
+      aux_note_mask = InvertAndClear(
+          timbre_lp_, chords_.ratios(), frequency, out, aux);
+    } else
+#endif
+    {
+      aux_note_mask = chords_.ComputeChordInversion(
+          timbre_lp_, frequency, wavetable_gain);
+    }
 
     const float f0 = f0_;
     const auto note_pitch = [&](int note) __attribute__((always_inline)) {
@@ -225,6 +355,22 @@ PLAITS_COMPACT void ChordEngine::Render(
       wave_mask = (1 << kChordNumVoices) - 1;
       settled = RenderWaves(
           frequency, 0, kChordNumVoices, aux_note_mask, out, aux, size);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    } else if (morph_lp_ <= fade_point[1]) {
+      // No fade has started, so there are only strings.
+      StringSynthOscillator::Note strings[kChordNumVoices];
+      StringSynthOscillator::Note* const end = PrepareStrings(
+          strings, divide_down_voice_, frequency, f0, aux_note_mask, out, aux);
+      if (end != strings) {
+        settled = StringSynthOscillator::RenderNotes(
+            strings, end, drawbars, size);
+      }
+      if (settled) {
+        for (const StringSynthOscillator::Note* n = strings; n != end; ++n) {
+          divide_mask |= 1 << (n->voice - divide_down_voice_);
+        }
+      }
+#endif
     } else {
       // Waves wait until the next string, which keeps the order of all sums.
       // The fades start with notes 1 to 4 in turn and end with note 0, so

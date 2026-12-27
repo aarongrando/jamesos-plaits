@@ -123,9 +123,9 @@ class AnalogSnareDrum {
   static __attribute__((noinline)) void RingMode(
       stmlib::Svf* filter, size_t size) {
     Mode mode(*filter);
-    for (; size >= 6; size -= 6) {
+    for (; size >= 12; size -= 12) {
 #pragma clang loop unroll(full)
-      for (int i = 0; i < 6; ++i) mode.Ring();
+      for (int i = 0; i < 12; ++i) mode.Ring();
     }
     while (__builtin_expect(size != 0, 0)) {
       mode.Ring();
@@ -213,11 +213,11 @@ class AnalogSnareDrum {
     // draw is zero or normal, and neither doubling can overflow.
     float word_scale = 1.0f / 1073741824.0f, two = 2.0f, zero = 0.0f;
     float limit = 3.0f, nine = 9.0f, curve = 27.0f;
-    KeepValue(two, zero, limit, nine, curve);
     // Fold the scale of the random words into the gain. That is exact
     // while the scaled gain stays normal through a whole run.
     float center = 2147483648.0f, scaled_snappy = snappy * word_scale;
-    KeepValue(center, scaled_snappy);
+    KeepValue(two, zero, limit, nine, curve, center, scaled_snappy,
+        multiplier, increment);
     const bool loud = envelope > 1.0e-15f;
     const auto step = [&](bool scaled) __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
@@ -227,20 +227,25 @@ class AnalogSnareDrum {
       const float shell = __builtin_expect(__builtin_fabsf(value) > limit, 0)
           ? __builtin_copysignf(1.0f, value)
           : value * (curve + value * value) / (curve + nine * value * value);
-      rng = rng * multiplier + increment;
-      // A draw from the lower half leaves only the filter tail.
-      const float word = static_cast<float>(rng);
-      const float noise = FiniteMax(
-          scaled ? word - center : word * word_scale - two, zero);
       // Round the envelope update before applying the snare gain.
       envelope *= decay;
-      const float x = band.Next(noise * (envelope * (scaled ? scaled_snappy : snappy)));
-      *out++ = x + shell * shell_gain;
+      rng = rng * multiplier + increment;
+      const float word = static_cast<float>(rng);
+      float y = shell * shell_gain;
+      float noise = scaled ? word - center : word * word_scale - two;
+      // A draw from the lower half leaves only the filter tail.
+      noise = FiniteMax(noise, zero);
+      float gain = envelope * (scaled ? scaled_snappy : snappy);
+      noise *= gain;
+      float x = band.Next(noise);
+      x += y;
+      *out++ = x;
     };
     while (size) {
       size_t frames = in_blocks ? kBlockSize : size;
       size -= frames;
-      for (; loud && frames >= 3; frames -= 3) {
+      for (; loud && frames >= 4; frames -= 4) {
+        step(true);
         step(true);
         step(true);
         step(true);

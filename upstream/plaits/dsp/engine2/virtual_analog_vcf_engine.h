@@ -62,6 +62,8 @@ class VirtualAnalogVCFEngine : public Engine {
       VirtualAnalogVCFEngine* self, const EngineParameters& parameters,
       float* out, float* aux, size_t size, Coefficients* c);
   void Filter(const Coefficients& c, float* out, float* aux, size_t size);
+  void FilterFirst(
+      const Coefficients* c, float* out, float* aux, size_t size);
   void FilterMoving(Coefficients* c, float* out, float* aux, size_t size);
 
   // Two state variable filter stages (the arithmetic of stmlib::Svf with

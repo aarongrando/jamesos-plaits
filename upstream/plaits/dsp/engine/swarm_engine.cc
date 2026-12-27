@@ -36,17 +36,26 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void SwarmEngine::Init(BufferAllocator* allocator) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // RenderSettled fetches the next voice's envelope while finishing the
-  // current saw, including on the last iteration. Reserve that lookahead
-  // inside the voice arena. It never contributes to either output.
-  swarm_voice_ = allocator->Allocate<SwarmVoice>(kNumSwarmVoices + 1);
-  swarm_voice_[kNumSwarmVoices].Init(0.0f);
-#else
   swarm_voice_ = allocator->Allocate<SwarmVoice>(kNumSwarmVoices);
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  for (int i = 0; i < kNumSwarmVoices; ++i) {
+    swarm_voice_[i].set_next(&swarm_voice_[(i + 1) % kNumSwarmVoices]);
+    swarm_voice_[i].set_silence(NULL);
+  }
+  // The scratch buffers come first in the arena, see Render().
+  silence_ = allocator->Allocate<float>(kBlockSize);
+  for (size_t i = 0; i < kBlockSize; ++i) silence_[i] = 0.0f;
+  block_.first = reinterpret_cast<char*>(swarm_voice_) + SwarmVoice::kBias;
+  block_.limit = GrainEnvelope::kRatioUnit;
+  block_.minus_half = -0.5f;
+  block_.filter_step = 0.95f;
+  block_.half = 0.5f;
+  block_.frames = static_cast<float>(kBlockSize);
+  block_.sine_offset = 2.5f * GrainEnvelope::kRatioUnit;
+  block_.one = 1.0f;
+  block_.scale = 1.0f / static_cast<float>(kNumSwarmVoices);
 #endif
-  // No parameter takes this value.
-  note_ = timbre_ = morph_ = harmonics_ = 1.0e9f;
+  held_frames_ = 0;
 }
 
 PLAITS_COLD_INIT_ATTR void SwarmEngine::Reset() {
@@ -55,6 +64,9 @@ PLAITS_COLD_INIT_ATTR void SwarmEngine::Reset() {
     float rank = (static_cast<float>(i) - n) / n;
     swarm_voice_[i].Init(rank);
   }
+  // No parameter takes this value.
+  note_ = timbre_ = morph_ = harmonics_ = 1.0e9f;
+  block_.size = 0;
 }
 
 void SwarmEngine::Render(
@@ -63,19 +75,26 @@ void SwarmEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
+  // Every call of whole blocks renders them one at a time.
+  steady = true;
+  const size_t block_size = parameters.in_blocks ? kBlockSize : size;
   const bool start_burst = parameters.trigger & TRIGGER_RISING_EDGE;
   const float harmonics = parameters.harmonics;
+  bool reshaped = block_size != block_.size;
   // The pitch of a grain only depends on the note and on the spread.
-  bool settled = !start_burst && size == kBlockSize && harmonics == harmonics_;
-  harmonics_ = harmonics;
+  held_frames_ += size;
+  bool settled = !start_burst && !reshaped && harmonics == harmonics_ &&
+      held_frames_ < kMaxHeldFrames;
+  block_.size = block_size;
   if (parameters.note != note_) {
     note_ = parameters.note;
-    f0_ = NoteToFrequency(note_);
+    block_.f0 = NoteToFrequency(note_);
     settled = false;
   }
   if (parameters.timbre != timbre_) {
     timbre_ = parameters.timbre;
     density_ = NoteToFrequency(timbre_ * 120.0f) * 0.025f;
+    reshaped = true;
   }
   if (parameters.morph != morph_) {
     morph_ = parameters.morph;
@@ -84,67 +103,74 @@ void SwarmEngine::Render(
     // The last voice has 0.97^7 = 0.808 of this ratio. If its grains might
     // now overlap, evaluate every voice again.
     if (size_ratio_ < 1.25f * GrainEnvelope::kRatioUnit) settled = false;
+    reshaped = true;
+  }
+
+  SwarmVoice* const first = swarm_voice_;
+  SwarmVoice* const end = first + kNumSwarmVoices;
+  SwarmVoice* voice;
+  if (!settled) {
+    harmonics_ = harmonics;
+    block_.spread = harmonics * harmonics * harmonics;
+    held_frames_ = 0;
+    voice = first;
+    do {
+      voice->Unsettle(block_.spread);
+    } while (++voice != end);
+  }
+  if (reshaped) {
+    block_.density = density_ * static_cast<float>(block_size);
+    float size_ratio = size_ratio_;
+    voice = first;
+    do {
+      voice->set_shape(block_.density, size_ratio);
+      size_ratio *= 0.97f;
+    } while (++voice != end);
   }
 
   // Both outputs are accumulated even if the caller ignores one of them.
-  if (__builtin_expect(size == kBlockSize, 1)) {
-#if defined(__clang__)
-#pragma clang loop unroll(full)
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Voice supplies separate OUT and AUX buffers. The settled loop reads the
+  // higher address, so a zero block above both buffers can seed the first
+  // voice. Compare addresses as integers even for separate allocations.
+  const uintptr_t silence = reinterpret_cast<uintptr_t>(silence_);
+  const bool clears = block_size == kBlockSize &&
+      reinterpret_cast<uintptr_t>(out + size) <= silence &&
+      reinterpret_cast<uintptr_t>(aux + size) <= silence;
+  first->set_silence(clears ? silence_ : NULL);
+#else
+  const bool clears = false;
 #endif
-    for (size_t i = 0; i < kBlockSize; ++i) out[i] = aux[i] = 0.0f;
-  } else {
+  if (!clears) {
     for (size_t i = 0; i < size; ++i) out[i] = aux[i] = 0.0f;
   }
 
-  SwarmVoice* voice = swarm_voice_;
-  SwarmVoice* const end = voice + kNumSwarmVoices;
-  SwarmBlock block;
-  block.density = density_ * static_cast<float>(size);
-  block.saw = out;
-  block.sine = aux;
-  block.f0 = f0_;
-  block.spread = harmonics * harmonics * harmonics;
-  block.start_burst = start_burst;
-  block.size = size;
+  block_.saw = out;
+  block_.sine = aux;
+  block_.end = out + size;
+  block_.start_burst = start_burst;
+  voice = first;
+  for (;;) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  block.size_ratio = size_ratio_;
-  if (settled) {
-    block.end = reinterpret_cast<char*>(end) + SwarmVoice::kBias;
-    block.limit = GrainEnvelope::kRatioUnit;
-    block.minus_half = -0.5f;
-    block.filter_step = 0.95f;
-    block.half = 0.5f;
-    block.frames = static_cast<float>(kBlockSize);
-    block.low_norm = 0x3f000001;  // The first float above 0.5.
-    block.norm_range = 0x40000000 - 0x3f000001;
-    block.sine_offset = 2.5f * GrainEnvelope::kRatioUnit;
-    block.one = 1.0f;
-    block.ratio_step = 0.97f;
-  }
-  do {
-    if (settled && voice->settled()) {
-      bool wrapped;
-      voice = SwarmVoice::RenderSettled(voice, &block, &wrapped);
-      if (voice == end) break;
-      if (wrapped) {
-        voice->FinishSettled(&block);
-        continue;
+    if (voice->settled() && SwarmVoice::RenderSettled(&voice, &block_)) break;
+    if (clears && voice == first) {
+#pragma clang loop unroll(full)
+      for (size_t i = 0; i < kBlockSize; ++i) {
+        block_.saw[i] = block_.sine[i] = 0.0f;
       }
     }
-    voice->Render(block.size_ratio, &block);
-    block.size_ratio *= 0.97f;
-  } while (++voice != end);
+    voice->Render(&block_);
 #else
-  // No ratio reaches infinity, so a block that is not settled moves every voice.
-  const float limit = settled ? GrainEnvelope::kRatioUnit : __builtin_inff();
-  float size_ratio = size_ratio_;
-  do {
-    if (!voice->RenderSettled(size_ratio, limit, &block)) {
-      voice->Render(size_ratio, &block);
-    }
-    size_ratio *= 0.97f;
-  } while (++voice != end);
+    if (!voice->RenderSettled(&block_)) voice->Render(&block_);
 #endif
+    if (++voice == end) {
+      voice = first;
+      block_.start_burst = false;
+      block_.saw += block_size;
+      block_.sine += block_size;
+      if (block_.saw == block_.end) break;
+    }
+  }
 }
 
 }  // namespace plaits

@@ -29,6 +29,7 @@
 #include "plaits/dsp/engine/particle_engine.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace plaits {
 
@@ -36,11 +37,10 @@ using namespace std;
 using namespace stmlib;
 
 PLAITS_COLD_INIT_ATTR void ParticleEngine::Init(BufferAllocator* allocator) {
-  for (int i = 0; i < kNumParticles; ++i) {
-    particle_[i].Init();
-  }
+  memset(&ring_, 0, sizeof(ring_));
   diffuser_.Init(allocator->Allocate<uint16_t>(8192));
-  post_state_1_ = post_state_2_ = 0.0f;
+  // No parameter takes this value.
+  note_ = timbre_ = morph_ = 1.0e9f;
   steady = true;
 }
 
@@ -48,33 +48,93 @@ PLAITS_COLD_INIT_ATTR void ParticleEngine::Reset() {
   diffuser_.Reset();
 }
 
-// Low-pass Svf on local coefficients and states: the members would be reloaded
-// every sample because the output buffer may alias them. Kept apart from
-// Render() so that the loop has the registers to itself.
-__attribute__((noinline)) void ParticleEngine::RenderPostFilter(
-    const Svf& filter, float* out, size_t size) {
-  const float g = filter.g();
-  const float r = filter.r();
-  const float h = filter.h();
-  float state_1 = post_state_1_;
-  float state_2 = post_state_2_;
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  for (; size >= kBlockSize; size -= kBlockSize) {
-#pragma clang loop unroll(full)
-    for (size_t i = 0; i < kBlockSize; ++i) {
-      out[i] = Svf::ProcessSample<FILTER_MODE_LOW_PASS>(
-          out[i], r, g, h, state_1, state_2);
-    }
-    out += kBlockSize;
-  }
+// Take the draws of a block from particle `first` on. The impulses accumulate
+// into AUX, including when only OUT is requested.
+__attribute__((noinline)) void ParticleEngine::Draw(
+    const EngineParameters& parameters,
+    int first,
+    bool sync,
+    size_t size,
+    float* aux,
+    uint32_t* random_state,
+    Strikes* strikes) {
+  // The parameters of new impulses.
+  const float f0 = NoteToFrequency(note_);
+  const float gain = 1.0f / density_;
+  const float density_sqrt = Sqrt(density_);
+  const float q_sqrt = SemitonesToRatio(parameters.morph >= 0.5f
+      ? (parameters.morph - 0.5f) * 120.0f
+      : 0.0f);
+  const float q = 0.5f + q_sqrt * q_sqrt;
+  const float spread = 48.0f * parameters.harmonics * parameters.harmonics;
+
+#if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
-  for (; size; --size, ++out) {
-    *out = Svf::ProcessSample<FILTER_MODE_LOW_PASS>(
-        *out, r, g, h, state_1, state_2);
+  for (size_t i = 0; i < size; ++i) aux[i] = 0.0f;
+  strikes->left = size;
+  strikes->any = 0;
+  float* impulse = strikes->impulse;
+  uint32_t state = *random_state;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+  for (int i = 0; i < kNumParticles; ++i) {
+    auto& p = strikes->particle[i];
+    p.frames = 0;
+    if (i < first) continue;
+    p.next = impulse;
+    uint32_t word = ParticleRandomWord(&state);
+    for (size_t j = 0; j < size; ++j) {
+      const bool forced = sync && j == 0;
+      if (__builtin_expect(forced || (word | gate_.fixed) <= gate_.threshold, 0)) {
+        const float s = (forced
+            ? density_ : ParticleRandomFloatFromWord(word)) * gain;
+        if (!p.frames) {
+          // Cutoff is randomized only at the first impulse of a block.
+          const float u = 2.0f * ParticleRandomFloat(&state) - 1.0f;
+          const float f = min(SemitonesToRatio(spread * u) * f0, 0.25f);
+          p.pre_gain = ParticleInverseSqrtGain(q * f * density_sqrt);
+          Svf filter;
+          filter.set_f_q_uncached<FREQUENCY_DIRTY>(f, q);
+          p.r = filter.r();
+          p.g = filter.g();
+          p.h = filter.h();
+        }
+        p.frames |= 1u << j;
+        aux[j] += s;
+        *impulse++ = s;
+      }
+      // Even the final frame draws the next word.
+      word = ParticleRandomWord(&state);
+    }
+    strikes->any |= p.frames;
   }
-  post_state_1_ = state_1;
-  post_state_2_ = state_2;
+  *random_state = state;
+}
+
+__attribute__((noinline)) float ParticleEngine::RenderStruckFrame(
+    Strikes* strikes) {
+  uint32_t struck = 0;
+  float in[kNumParticles];
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+  for (int i = 0; i < kNumParticles; ++i) {
+    auto& p = strikes->particle[i];
+    if (p.frames & 1u) {
+      ParticleRing::Resonator& resonator = ring_.resonator[i];
+      resonator.r = p.r;
+      resonator.g = p.g;
+      resonator.h = p.h;
+      in[i] = p.pre_gain * *p.next++;
+      struck |= 1u << i;
+    }
+    p.frames >>= 1;
+  }
+  strikes->any >>= 1;
+  --strikes->left;
+  return ring_.RenderFrame(struck, in);
 }
 
 void ParticleEngine::Render(
@@ -83,135 +143,91 @@ void ParticleEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
-  const float f0 = NoteToFrequency(parameters.note);
-  const float density_sqrt = NoteToFrequency(
-      60.0f + parameters.timbre * parameters.timbre * 72.0f);
-  float density = density_sqrt * density_sqrt * (1.0f / kNumParticles);
+  if (__builtin_expect(parameters.note != note_, 0)) {
+    note_ = parameters.note;
+    // With a fixed resonance and a cubic tangent approximation, compute
+    // the coefficients directly.
+    Svf filter;
+    filter.set_f_q_uncached<FREQUENCY_DIRTY>(
+        FiniteMin(NoteToFrequency(note_), 0.49f), 0.5f);
+    ring_.low_pass.g = filter.g();
+    ring_.low_pass.r = filter.r();
+    ring_.low_pass.h = filter.h();
+  }
+  if (__builtin_expect(parameters.timbre != timbre_, 0)) {
+    timbre_ = parameters.timbre;
+    const float density_sqrt = NoteToFrequency(
+        60.0f + timbre_ * timbre_ * 72.0f);
+    float density = density_sqrt * density_sqrt * (1.0f / kNumParticles);
 #if !PLAITS_ORIGINAL_CLOCK
-  // Experimental rates preserve the event rate of the JamesOS profile.
-  density *= kSampleRate * (1.0f / 44100.0f);
+    // Experimental rates preserve the event rate of the JamesOS profile.
+    density *= kSampleRate * (1.0f / 44100.0f);
 #endif
+    density_ = density;
+    gate_ = PrepareParticleRandomGate(density);
+  }
+  if (__builtin_expect(parameters.morph != morph_, 0)) {
+    morph_ = parameters.morph;
+    const float raw_diffusion_sqrt = 2.0f * __builtin_fabsf(morph_ - 0.5f);
+    const float raw_diffusion = raw_diffusion_sqrt * raw_diffusion_sqrt;
+    const float diffusion = morph_ < 0.5f ? raw_diffusion : 0.0f;
+    diffuser_.set_mix(0.8f * diffusion * diffusion, 0.5f * diffusion + 0.25f);
+  }
 
-  const bool sync = parameters.trigger & TRIGGER_RISING_EDGE;
+  const bool sync =
+      (parameters.trigger & TRIGGER_RISING_EDGE) && density_ == density_;
   // The particles take turns drawing from the random sequence, and pick a new
   // cutoff at the first impulse of a block.
   const size_t block = parameters.in_blocks ? kBlockSize : size;
-#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
-  const ParticleRandomGate random_gate = PrepareParticleRandomGate(density, sync);
-#endif
-  
-  // Impulses accumulate into AUX, including when only OUT is requested.
-  size_t cleared = 0;
-  for (; size - cleared >= kBlockSize; cleared += kBlockSize) {
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#endif
-    for (size_t j = 0; j < kBlockSize; ++j) {
-      out[cleared + j] = aux[cleared + j] = 0.0f;
-    }
-  }
-  for (; cleared < size; ++cleared) out[cleared] = aux[cleared] = 0.0f;
-  uint32_t local_random_state = Random::state();
-  
-  // Particle by particle and block by block. Blocks without an impulse only
-  // let the filters ring, so consecutive ones are rendered in one stretch.
-  // The parameters of new impulses are computed when the first one comes.
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-  const bool can_be_quiet = block == kBlockSize &&
-      !random_gate.force_first_event && !random_gate.always &&
-      !random_gate.disable;
-#endif
-  float gain = 0.0f;
-  float density_sqrt_for_gain = 0.0f;
-  bool density_sqrt_ready = false;
-  float q = 0.0f;
-  float spread = 0.0f;
+  const bool can_be_quiet = block == kBlockSize && !sync && !gate_.fixed;
+  uint32_t random_state = Random::state();
+
+  // Without an impulse the filters only ring. Render such blocks, and the
+  // frames between two impulses of a block, in one stretch.
+  const size_t unit = ParticleRing::kFrames;
   float* o = out;
-  float* a = aux;
   size_t left = size;
-  int i = 0;
-  while (true) {
-#ifdef FM1_PARTICLE_HAS_TAIL_BLOCK
-    if (can_be_quiet) {
-      const size_t blocks_left = left / kBlockSize;
-      const int limit = static_cast<int>(blocks_left) * kNumParticles - i;
-      int quiet = Particle::SkipQuietBlocks(
-          limit, random_gate.threshold, &local_random_state);
-      // A run with no events can ring straight to the end of the buffer.
-      if (i == 0 && quiet && quiet == limit) {
-        Particle::RenderTails(particle_, kNumParticles, o, blocks_left);
-        break;
-      }
-      while (quiet) {
-        // Only whole blocks can share a tail pass. A partial block
-        // either finishes the current mix or ends at the next event.
-        const int particles = min(quiet, kNumParticles - i);
-        const int blocks = particles == kNumParticles
-            ? quiet / kNumParticles : 1;
-        Particle::RenderTails(&particle_[i], particles, o, blocks);
-        quiet -= particles * blocks;
-        i += particles;
-        if (i == kNumParticles) {
-          i = 0;
-          o += blocks * kBlockSize;
-          a += blocks * kBlockSize;
-          left -= blocks * kBlockSize;
+  Strikes strikes;
+  strikes.left = 0;
+  do {
+    size_t units = 0;
+    if (strikes.left) {
+      *o++ = RenderStruckFrame(&strikes);
+    } else {
+      int first = 0;
+      if (can_be_quiet) {
+        static_assert(kNumParticles / 2 * 4 == kBlockSize, "4 frames a pair");
+        const size_t limit = left / 4;
+        const size_t pairs = SkipQuietPairs(
+            limit, gate_.threshold, &random_state, aux);
+        if (__builtin_expect(pairs == limit, 1)) {
+          units = left / unit;
+          left = 0;
+        } else {
+          const size_t quiet = pairs * 4 / kBlockSize * kBlockSize;
+          units = quiet / unit;
+          aux += quiet;
+          left -= quiet;
+          first = (pairs * 4 - quiet) / 2;
         }
       }
-      if (!left) break;
+      if (left) {
+        Draw(parameters, first, sync, block, aux, &random_state, &strikes);
+        aux += block;
+        left -= block;
+      }
     }
-#endif
-    if (gain == 0.0f) {
-      gain = 1.0f / density;
-      const float q_sqrt = SemitonesToRatio(parameters.morph >= 0.5f
-          ? (parameters.morph - 0.5f) * 120.0f
-          : 0.0f);
-      q = 0.5f + q_sqrt * q_sqrt;
-      spread = 48.0f * parameters.harmonics * parameters.harmonics;
+    while (strikes.left >= unit && !(strikes.any & ((1u << unit) - 1u))) {
+      strikes.any >>= unit;
+      for (auto& p : strikes.particle) p.frames >>= unit;
+      strikes.left -= unit;
+      ++units;
     }
-    particle_[i].Render(
-#if FM1_PARTICLE_FAST_RANDOM_GATE && 1
-        random_gate,
-#else
-        sync,
-        density,
-#endif
-        &density_sqrt_for_gain,
-        &density_sqrt_ready,
-        gain,
-        f0,
-        spread,
-        q,
-        o,
-        a,
-        block,
-        &local_random_state);
-    if (++i == kNumParticles) {
-      i = 0;
-      o += block;
-      a += block;
-      left -= block;
-      if (!left) break;
-    }
-  }
+    if (units) o = ring_.RenderFrames(o, units);
+  } while (left | strikes.left);
+  Random::Seed(random_state);
 
-  // With a fixed resonance and a cubic tangent approximation, compute
-  // the coefficients directly and avoid maintaining a cache key.
-  Svf post_filter;
-  post_filter.set_f_q_uncached<FREQUENCY_DIRTY>(FiniteMin(f0, 0.49f), 0.5f);
-  RenderPostFilter(post_filter, out, size);
-
-  const float raw_diffusion_sqrt = 2.0f * __builtin_fabsf(parameters.morph - 0.5f);
-  const float raw_diffusion = raw_diffusion_sqrt * raw_diffusion_sqrt;
-  const float diffusion = parameters.morph < 0.5f
-      ? raw_diffusion
-      : 0.0f;
-  diffuser_.Process(
-      0.8f * diffusion * diffusion,
-      0.5f * diffusion + 0.25f,
-      out,
-      size);
-  Random::Seed(local_random_state);
+  diffuser_.Process(out, size);
 }
 
 }  // namespace plaits

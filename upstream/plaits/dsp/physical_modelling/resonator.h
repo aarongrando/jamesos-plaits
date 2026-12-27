@@ -59,6 +59,8 @@ const int kModeBatchSize = 4;
 // precision in the low modes.
 template<int num_modes>
 class ResonatorSvf {
+  struct Mode;
+
  public:
   ResonatorSvf() { }
 
@@ -128,26 +130,56 @@ class ResonatorSvf {
     void* end;
   };
 
-  // Add the band-pass outputs over one control interval. Modes whose first
-  // state has every bit of a nonzero quiet mask do not need the input. With
-  // direct set, the output starts from the first batch instead of its
-  // present contents.
+  // Add the band-pass outputs of whole batches of modes, from first up to
+  // last, over one control interval. Modes whose first state has every bit
+  // of a nonzero quiet mask do not need the input. With direct set, the
+  // output starts from the first batch instead of its present contents, and
+  // the range must hold at least two batches.
   template<int batch_size>
   void ProcessBlock(const float* in, Scratch* scratch, float* out,
-                    uint32_t quiet, uint32_t direct) {
+                    uint32_t quiet, uint32_t direct,
+                    Mode* first, Mode* last) {
     if (direct) {
       for (size_t i = 0; i < kBlockSize; ++i) out[i] = 0.0f;
     }
-    ProcessShort<batch_size>(in, scratch->partial, out, kBlockSize);
+    ProcessShort<batch_size>(
+        in, scratch->partial, out, kBlockSize, first - mode_, last - mode_);
+  }
+
+  // Advance the modes from first up to last over one control interval without
+  // their outputs. Returns the end of the modes with new states, or first if
+  // every state is as before.
+  Mode* Advance(const float* in, Mode* first, Mode* last) {
+    Mode* moving = first;
+    for (Mode* m = first; m < last; ++m) {
+      const float s1 = m->state_1;
+      const float s2 = m->state_2;
+      for (size_t n = 0; n < kBlockSize; ++n) {
+        const float hp =
+            (in[n] - m->r_plus_g * m->state_1 - m->state_2) * m->h;
+        const float g_hp = m->g * hp;
+        const float bp = g_hp + m->state_1;
+        m->state_1 = g_hp + bp;
+        const float g_bp = m->g * bp;
+        const float lp = g_bp + m->state_2;
+        m->state_2 = g_bp + lp;
+      }
+      if (__builtin_memcmp(&s1, &m->state_1, sizeof(s1)) ||
+          __builtin_memcmp(&s2, &m->state_2, sizeof(s2))) {
+        moving = m + 1;
+      }
+    }
+    return moving;
   }
 
   // Up to one control interval. The partial sums keep the additions of
   // each batch in the order used by Process.
   template<int batch_size>
   __attribute__((noinline, minsize)) void ProcessShort(
-      const float* in, float* partial, float* out, size_t size) {
+      const float* in, float* partial, float* out, size_t size,
+      int first = 0, int last = num_modes) {
 #pragma clang loop unroll(disable)
-    for (int i = 0; i < num_modes; ++i) {
+    for (int i = first; i < last; ++i) {
       Mode* const m = &mode_[i];
       float s1 = m->state_1;
       float s2 = m->state_2;
@@ -170,16 +202,29 @@ class ResonatorSvf {
     }
   }
 
-  // Low-pass response of the first mode over one control interval to an
-  // impulse on the first sample, at unit gain. Returns the bits of a number
-  // that no later output exceeds if there is no further input.
-  uint32_t ProcessClick(float impulse, float* out) {
-    union { float f; uint32_t u; } bound;
-    bound.f = fabsf(mode_[0].state_1) + fabsf(mode_[0].state_2);
-    for (size_t n = 0; n < kBlockSize; ++n) out[n] = 0.0f;
-    out[0] = impulse;
-    Process<stmlib::FILTER_MODE_LOW_PASS, false, 1>(0, out, out, kBlockSize);
-    return bound.u;
+  // Low-pass response of the first mode, at unit gain, to an impulse on the
+  // first sample. Each bound receives a number that no later output exceeds
+  // if there is no further input. Stops after an interval that leaves the
+  // states as they were, and returns how many repeat it, itself included.
+  size_t ProcessClicks(
+      float impulse, float* out, uint32_t* bounds, size_t blocks) {
+    for (; blocks; --blocks) {
+      const float s1 = mode_[0].state_1;
+      const float s2 = mode_[0].state_2;
+      const float bound = fabsf(s1) + fabsf(s2);
+      __builtin_memcpy(bounds++, &bound, sizeof(bound));
+      for (size_t n = 0; n < kBlockSize; ++n) out[n] = 0.0f;
+      out[0] = impulse;
+      Process<stmlib::FILTER_MODE_LOW_PASS, false, 1>(0, out, out, kBlockSize);
+      out += kBlockSize;
+      if (impulse == 0.0f &&
+          !__builtin_memcmp(&s1, &mode_[0].state_1, sizeof(s1)) &&
+          !__builtin_memcmp(&s2, &mode_[0].state_2, sizeof(s2))) {
+        break;
+      }
+      impulse = 0.0f;
+    }
+    return blocks;
   }
 #endif
 
@@ -249,8 +294,14 @@ class Resonator {
 #endif
 
  private:
+#if PLAITS_RESONATOR_BLOCK_KERNELS
+  // The kernels leave no registers to save around a call.
+  inline __attribute__((always_inline)) void SetCoefficients(
+      float f0, float structure, float brightness, float damping, float q);
+#else
   __attribute__((noinline)) void SetCoefficients(
       float f0, float structure, float brightness, float damping, float q);
+#endif
 
   int resolution_;
   float mode_amplitude_[kMaxNumModes];

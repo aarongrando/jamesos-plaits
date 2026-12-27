@@ -84,19 +84,19 @@ inline __attribute__((always_inline)) float NthHarmonicCompensation(int n, float
 }
 
 #if PLAITS_RESONATOR_BLOCK_KERNELS && defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-// The impulse response of the low-pass filter. Without input, negating the
-// high-pass output saves a subtraction. The states are never negative zero,
-// so every output keeps its sign. Returns the sum of the magnitudes of the
-// two initial states.
+// The impulse response of the low-pass filter, for whole control intervals.
+// Without input, negating the high-pass output saves a subtraction. The
+// states are never negative zero, so every output keeps its sign.
 template<>
-inline __attribute__((always_inline)) uint32_t ResonatorSvf<1>::ProcessClick(
-    float impulse, float* out) {
+inline __attribute__((always_inline)) size_t ResonatorSvf<1>::ProcessClicks(
+    float impulse, float* out, uint32_t* bounds, size_t blocks) {
   register Mode* m __asm__("r0") = mode_;
   register float* dst __asm__("r1") = out;
-  register float x __asm__("r3") = impulse;
-  register uint32_t bound __asm__("r2");
-#define R3_CLICK(input) \
-      "r11 = r6 * r4 (f)\n" input \
+  register uint32_t* sums __asm__("r2") = bounds;
+  register float x __asm__("r15") = impulse;
+  register size_t left __asm__("r13") = blocks;
+#define R3_CLICK(first) \
+      "r11 = r6 * r4 (f)\n" first \
       "r11 = r11 + r5 (f)\n" \
       "r11 = r11 * r10 (f)\n" \
       "r11 = r7 * r11 (f)\n" \
@@ -105,40 +105,46 @@ inline __attribute__((always_inline)) uint32_t ResonatorSvf<1>::ProcessClick(
       "r12 = r7 * r12 (f)\n" \
       "r5 = r12 + r5 (f)\n" \
       "r5 = r12 + r5 (f) #\n[r1++=4] = r5\n"
+#define R3_CLICKS R3_CLICK("") R3_CLICK("") R3_CLICK("") R3_CLICK("")
   __asm__ volatile(
+      "r7 = [r0+8]\n"
       "r4 = [r0+16]\n"
-      "r5 = [r0+20]\n"
-      "r14 = 3 #\nr6 = [r0+4]\n"
-      "r8 = r4 << 1 #\nr7 = [r0+8]\n"
-      "r9 = r5 << 1\n"
-      "r8 = r8 >> 1\n"
-      "r9 = r9 >> 1\n"
       "r10 = r7 #\nr7 = [r0+0]\n"
-      "r2 = r8 + r9 (f)\n"
-      "r11 = r6 * r4 (f)\n"
-      "r11 = r11 - r3 (f)\n"
-      "goto .Lclick_first\n"
+      "r5 = [r0+20]\n"
       ".Lclick:\n"
-      "r11 = r6 * r4 (f)\n"
-      ".Lclick_first:\n"
-      "r11 = r11 + r5 (f)\n"
-      "r11 = r11 * r10 (f)\n"
-      "r11 = r7 * r11 (f)\n"
-      "r12 = r4 - r11 (f)\n"
-      "r4 = r12 - r11 (f)\n"
-      "r12 = r7 * r12 (f)\n"
-      "r5 = r12 + r5 (f)\n"
-      "r5 = r12 + r5 (f) #\n[r1++=4] = r5\n"
-      R3_CLICK("") R3_CLICK("") R3_CLICK("")
-      "if (--r14 != 0) goto .Lclick\n"
+      // Keep the states from before the interval in memory.
+      "r8 = r4 << 1 #\n[r0+16] = r4\n"
+      "r9 = r5 << 1 #\n[r0+20] = r5\n"
+      "r8 = r8 >> 1 #\nr6 = [r0+4]\n"
+      "r9 = r9 >> 1\n"
+      "r3 = r8 + r9 (f)\n"
+      R3_CLICK("r11 = r11 - r15 (f) #\n[r2++=4] = r3\n")
+      R3_CLICK("") R3_CLICK("") R3_CLICK("") R3_CLICKS R3_CLICKS
+      // Only the smallest numbers can stop moving.
+      "r8 = 0x02000000\n"
+      "if (r3 < r8) goto .Lclick_small\n"
+      ".Lclick_moving:\n"
+      "r15 = 0\n"
+      "if (--r13 != 0) goto .Lclick\n"
+      "goto .Lclick_done\n"
+      ".Lclick_small:\n"
+      "r3 = [r0+16]\n"
+      "r6 = [r0+20]\n"
+      "r3 = r3 ^ r4\n"
+      "r6 = r6 ^ r5\n"
+      "r3 = r3 | r6\n"
+      "r3 = r3 | r15\n"
+      "if (r3 != 0) goto .Lclick_moving\n"
+      ".Lclick_done:\n"
       "[r0+16] = r4\n"
       "[r0+20] = r5\n"
-      : "+r"(m), "+r"(dst), "=&r"(bound)
-      : "r"(x)
-      : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r14",
+      : "+r"(m), "+r"(dst), "+r"(sums), "+r"(x), "+r"(left)
+      :
+      : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
         "cc", "memory");
 #undef R3_CLICK
-  return bound;
+#undef R3_CLICKS
+  return left;
 }
 
 // Keep one mode in registers for all twelve samples. The low registers can
@@ -258,14 +264,14 @@ inline __attribute__((always_inline)) uint32_t ResonatorSvf<1>::ProcessClick(
 template<> template<>
 inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
     const float* in, Scratch* scratch, float* out, uint32_t quiet,
-    uint32_t direct) {
+    uint32_t direct, Mode* first, Mode* last) {
   static_assert(sizeof(Mode) == 24 && kBlockSize == 12, "R3 block layout");
   static_assert(__builtin_offsetof(Scratch, quiet) == 48 && __builtin_offsetof(Scratch, end) == 52,
                 "R3 scratch layout");
   scratch->quiet = quiet;
   static_assert(kStoredModes >= kMaxNumModes + 4, "R3 prefetch batch");
-  scratch->end = mode_ + kMaxNumModes + 2;
-  register Mode* m __asm__("r0") = mode_ + 2;
+  scratch->end = last + 2;
+  register Mode* m __asm__("r0") = first + 2;
   register const float* src __asm__("r1") = in;
   register float* tmp __asm__("r2") = scratch->partial;
   register float* dst __asm__("r3") = out;
@@ -352,6 +358,52 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
       : "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "cc",
         "memory");
 }
+
+// The driven filter without its output. The last sample of a mode fetches the
+// next one, and a mode with a new state moves r10 past itself.
+#define R3_ADVANCE(load1, load2, load3, load4) \
+    "r8 = r6 * r3 (f)\n" \
+    "r8 = r2 - r8 (f) #\n" load1 "\n" \
+    "r8 = r8 - r4 (f)" load2 "\n" \
+    "r8 = r7 * r8 (f)\n" \
+    "r8 = r5 * r8 (f)\n" \
+    "r9 = r3 + r8 (f)\n" \
+    "r3 = r8 + r9 (f)\n" \
+    "r9 = r5 * r9 (f)\n" \
+    "r4 = r4 + r9 (f)" load3 "\n" \
+    "r4 = r9 + r4 (f)" load4 "\n"
+#define R3_ADVANCE_TO(next) R3_ADVANCE("r2 = [r1+" #next "]", "", "", "")
+template<>
+inline __attribute__((always_inline)) ResonatorSvf<24>::Mode*
+ResonatorSvf<24>::Advance(const float* in, Mode* first, Mode* last) {
+  if (first == last) return first;
+  register Mode* m __asm__("r0") = first;
+  register const float* src __asm__("r1") = in;
+  register Mode* moving __asm__("r10") = m;
+  register Mode* end __asm__("r11") = last;
+  __asm__ volatile(
+      "r5 = [r0+0]\nr6 = [r0+4]\nr7 = [r0+8]\nr2 = [r1+0]\n"
+      ".Ladvance:\n"
+      "r11 = r11 #\nr3 = [r0+16]\n"
+      "r11 = r11 #\nr4 = [r0+20]\n"
+      R3_ADVANCE_TO(4) R3_ADVANCE_TO(8) R3_ADVANCE_TO(12) R3_ADVANCE_TO(16)
+      R3_ADVANCE_TO(20) R3_ADVANCE_TO(24) R3_ADVANCE_TO(28) R3_ADVANCE_TO(32)
+      R3_ADVANCE_TO(36) R3_ADVANCE_TO(40) R3_ADVANCE_TO(44)
+      R3_ADVANCE("r6 = [r0+28]", " #\nr2 = [r1+0]", " #\nr7 = [r0+16]",
+                 " #\nr5 = [r0+24]")
+      "r8 = r7 ^ r3 #\nr7 = [r0+20]\n"
+      "r9 = r7 ^ r4 #\nr7 = [r0+32]\n"
+      "r8 = r8 | r9 #\n[r0+16] = r3\n"
+      "r0 = r0 + 24 #\n[r0+20] = r4\n"
+      "if (r8 != 0) {\nr10 = r0\n}\n"
+      "if (r0 != r11) goto .Ladvance\n"
+      : "+r"(m), "+r"(moving)
+      : "r"(src), "r"(end)
+      : "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory");
+  return moving;
+}
+#undef R3_ADVANCE
+#undef R3_ADVANCE_TO
 #undef R3_NO
 #undef R3_LD_PARTIAL
 #undef R3_ST_PARTIAL
@@ -373,130 +425,15 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
 #undef R3_QUIET_NEXT
 #endif
 
-#if PLAITS_RESONATOR_BLOCK_KERNELS
-// Without input the states of a mode turn and shrink. Over twelve samples
-// their length keeps at least 2^-10.3 of its value for every q >= 1, and it
-// never grows. Suppose one state starts at 2^63 times the largest input x or
-// more. Then at each sample either |s2| >= 2^51 |x| or |(r + g) s1| >= 2^25
-// |x|. In both cases x - (r + g) s1 - s2 rounds as it does with x = 0.
-//
-// A mask of the leading exponent bits tests four states with one AND. All
-// its bits are set in every number from the given size up to 2.
-static inline uint32_t QuietMask(uint32_t input) {
-  uint32_t mask = 0x20000000;                 // 2^-63
-  if (input > 0x00800000) mask = 0x30000000;  // 2^-31, input up to 2^-94
-  if (input > 0x10800000) mask = 0x38000000;  // 2^-15, input up to 2^-78
-  if (input > 0x18800000) mask = 0x3c000000;  // 2^-7, input up to 2^-70
-  if (input > 0x1c800000) mask = 0;
-  return mask;
-}
-
-PLAITS_MODAL_SMALL void Resonator::ProcessBlocks(
-    float f0,
-    float structure,
-    float brightness,
-    float damping,
-    ResonatorSvf<1>* exciter,
-    float impulse,
-    float* in,
-    float* out,
-    size_t size,
-    const StructureRamp* ramp) {
-  // A small pitch or structure change can shift the phase of a long
-  // decay. Reuse the coefficients only if all four inputs are unchanged.
-  bool update = !coefficient_cache_valid_ || f0 != f0_ ||
-      structure != structure_ || brightness != brightness_ ||
-      damping != damping_;
-  const float q = DampingQ(damping);
-  ResonatorSvf<24>::Scratch scratch;
-  float* const end = out + size;
-#pragma clang loop unroll(disable)
-  for (;;) {
-    if (update) SetCoefficients(f0, structure, brightness, damping, q);
-    if (!exciter) break;
-    // The two states bound every output that follows the click.
-    uint32_t bound = exciter->ProcessClick(impulse, in);
-    if (impulse != 0.0f) bound = 0x7f000000;
-    impulse = 0.0f;
-    // Keep one copy of the loop and its kernels.
-    __asm__("" : "+r"(impulse), "+r"(exciter));
-    // The first batch may replace the contents of the output unless all its
-    // products can be negative zero. That takes a first mode at rest.
-    const uint32_t s1 = Bits(mode_filters_.mode_[0].state_1) & 0x7fffffff;
-    uint32_t direct = s1 >= 0x21800000 && s1 >= bound + 0x08800000;
-    if (!direct) {
-#pragma clang loop unroll(full)
-      for (size_t i = 0; i < kBlockSize; ++i) out[i] = 0.0f;
-    }
-    __asm__("" : "+r"(direct));
-    mode_filters_.ProcessBlock<kModeBatchSize>(
-        in, &scratch, out, QuietMask(bound), direct);
-    in += kBlockSize;
-    out += kBlockSize;
-    if (out == end) return;
-    update = false;
-    if (ramp) {
-      const float next = ramp->Next();
-      update = structure != next;
-      structure = next;
-      // A settled ramp gives the same value from now on.
-      if (!update) ramp = nullptr;
-    }
-  }
-  // Uneven requests and overlapping outputs, with the input ready.
-  while (out < end) {
-    const size_t n = min(kBlockSize, static_cast<size_t>(end - out));
-    mode_filters_.ProcessShort<kModeBatchSize>(in, scratch.partial, out, n);
-    in += n;
-    out += n;
-  }
-}
-
-#else
-void Resonator::Process(
-    float f0,
-    float structure,
-    float brightness,
-    float damping,
-    const float* in,
-    float* out,
-    size_t size,
-    const StructureRamp* ramp) {
-  // A small pitch or structure change can shift the phase of a long
-  // decay. Reuse the coefficients only if all four inputs are unchanged.
-  if (!coefficient_cache_valid_ || f0 != f0_ || structure != structure_ ||
-      brightness != brightness_ || damping != damping_) {
-    SetCoefficients(f0, structure, brightness, damping, DampingQ(damping));
-  }
-  // Accumulate four modes at a time, in the original order.
-  float input_copy[kMaxBlockSize];
-  if (in == out && size <= kMaxBlockSize) {
-    copy(in, in + size, input_copy);
-    in = input_copy;
-  }
-  const size_t block = ramp ? kBlockSize : size;
-  for (size_t pos = 0; pos < size; pos += block) {
-    if (pos) {
-      SetCoefficients(
-          f0, ramp->Next(), brightness, damping, DampingQ(damping));
-    }
-    for (int i = 0; i + kModeBatchSize <= resolution_; i += kModeBatchSize) {
-      mode_filters_.Process<FILTER_MODE_BAND_PASS, true, kModeBatchSize>(
-          i, in + pos, out + pos, block);
-    }
-  }
-}
-#endif
-
 void Resonator::SetCoefficients(
     float f0, float structure, float brightness, float damping, float q) {
-  f0_ = f0;
   structure_ = structure;
-  brightness_ = brightness;
-  damping_ = damping;
-  coefficient_cache_valid_ = true;
 
-  float stiffness = Interpolate(lut_stiffness, structure, 64.0f);
+  // As Interpolate(), without a call in a function built for size.
+  float index = structure * 64.0f;
+  MAKE_INTEGRAL_FRACTIONAL(index)
+  const float* const table = &lut_stiffness[index_integral];
+  float stiffness = table[0] + (table[1] - table[0]) * index_fractional;
   f0 *= NthHarmonicCompensation(3, stiffness);
 
   float harmonic = f0;
@@ -577,5 +514,230 @@ void Resonator::SetCoefficients(
   }
 #endif
 }
+
+#if PLAITS_RESONATOR_BLOCK_KERNELS
+// Without input the states of a mode turn and shrink. Over twelve samples
+// their length keeps at least 2^-10.3 of its value for every q >= 1, and it
+// never grows. Suppose one state starts at 2^63 times the largest input x or
+// more. Then at each sample either |s2| >= 2^51 |x| or |(r + g) s1| >= 2^25
+// |x|. In both cases x - (r + g) s1 - s2 rounds as it does with x = 0.
+//
+// A mask of the leading exponent bits tests four states with one AND. All
+// its bits are set in every number from the given size up to 2.
+static inline uint32_t QuietMask(uint32_t input) {
+  uint32_t mask = 0x20000000;                 // 2^-63
+  if (input > 0x00800000) mask = 0x30000000;  // 2^-31, input up to 2^-94
+  if (input > 0x10800000) mask = 0x38000000;  // 2^-15, input up to 2^-78
+  if (input > 0x18800000) mask = 0x3c000000;  // 2^-7, input up to 2^-70
+  if (input > 0x1c800000) mask = 0;
+  return mask;
+}
+
+// Late in a note the high modes ring far below the output. Leave out their
+// sums when no addition can change a sample.
+//
+// The effective damping r can round to zero in r + g. For any r >= 0,
+//   E = s1^2 + s2^2,  E' - E = 4 g bp (x - r bp) <= 4 g |bp x|.
+// The energy bound holds across coefficient changes. Over at most 264 frames
+// with g < 4.6, initial states bounded by v and |x| <= 2^-18 v, the largest
+// state norm A satisfies A^2 <= 2 v^2 + 264 * 4 * 4.6 * A * 2^-18 v
+// before rounding. This gives A < 1.425 v. Even allowing 256 * 2^-24 A
+// rounding error per frame, |bp| and the four weighted modes sum to less
+// than 2 v in magnitude. Below 2^-25 of the power of two under a sample,
+// an addition cannot change it.
+const uint32_t kFaintInput = 18 << 23;
+const uint32_t kFaintLimit = 0x2f000000;    // 2^-33, for samples from 2^-7
+
+// Every output of the interval has all bits of a nonzero mask.
+static inline bool AllAbove(const float* out, uint32_t mask) {
+  uint32_t bits = mask;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  uint32_t a;
+#define R3_AND(n) "%[bits] &= %[a] #\n%[a] = [%[out]+" #n "]\n"
+  __asm__("%[a] = [%[out]+0]\n"
+          R3_AND(4) R3_AND(8) R3_AND(12) R3_AND(16) R3_AND(20) R3_AND(24)
+          R3_AND(28) R3_AND(32) R3_AND(36) R3_AND(40) R3_AND(44)
+          "%[bits] &= %[a]\n"
+          : [bits] "+&r"(bits), [a] "=&w"(a)
+          : [out] "w"(out)
+          : "memory", "cc");
+#undef R3_AND
+#else
+  for (size_t i = 0; i < kBlockSize; ++i) bits &= Bits(out[i]);
+#endif
+  return bits == mask;
+}
+
+void Resonator::ProcessBlocks(
+    float f0,
+    float structure,
+    float brightness,
+    float damping,
+    ResonatorSvf<1>* exciter,
+    float impulse,
+    float* in,
+    float* out,
+    size_t size,
+    const StructureRamp* ramp) {
+  // A small pitch or structure change can shift the phase of a long
+  // decay. Reuse the coefficients only if all four inputs are unchanged.
+  bool update = !coefficient_cache_valid_ || f0 != f0_ ||
+      structure != structure_ || brightness != brightness_ ||
+      damping != damping_;
+  const float q = DampingQ(damping);
+  ResonatorSvf<24>::Scratch scratch;
+  float* const end = out + size;
+  auto* const modes = mode_filters_.mode_;
+  auto* const modes_end = modes + kMaxNumModes;
+  f0_ = f0;
+  brightness_ = brightness;
+  damping_ = damping;
+  coefficient_cache_valid_ = true;
+
+  // Render the click for the whole call. The two states before each interval
+  // bound every output that follows.
+  uint32_t bounds[kMaxRunSize / kBlockSize];
+  const uint32_t* bound = bounds;
+  float* still = in + size;
+  auto* faint = modes_end;
+  uint32_t above = 0x3c000000;                              // 2^-7
+  if (exciter) {
+    const size_t repeats =
+        exciter->ProcessClicks(impulse, in, bounds, size / kBlockSize);
+    if (impulse != 0.0f) bounds[0] = 0x7f000000;
+    if (repeats) {
+      // From this interval on the filter repeats itself.
+      still -= repeats * kBlockSize;
+      const uint32_t last = bounds[size / kBlockSize - repeats];
+#pragma clang loop unroll(disable)
+      for (size_t i = size / kBlockSize - repeats + 1; i < size / kBlockSize;
+           ++i) {
+        bounds[i] = last;
+      }
+#pragma clang loop unroll_count(4)
+      for (float* x = still + kBlockSize; x != in + size; ++x) {
+        *x = x[-static_cast<int>(kBlockSize)];
+      }
+    }
+    // Find the faint modes. The kernel needs two batches when the first one
+    // goes straight to the output.
+    uint32_t v = *bound + kFaintInput;
+#pragma clang loop unroll(disable)
+    while (v <= kFaintLimit && faint != modes + 2 * kModeBatchSize) {
+      uint32_t most = v;
+      auto* m = faint - kModeBatchSize;
+#pragma clang loop unroll(disable)
+      for (; m != faint; ++m) {
+        const uint32_t s1 = Bits(m->state_1) & 0x7fffffff;
+        const uint32_t s2 = Bits(m->state_2) & 0x7fffffff;
+        if (s1 > most) most = s1;
+        if (s2 > most) most = s2;
+      }
+      if (most > kFaintLimit) break;
+      v = most;
+      faint -= kModeBatchSize;
+    }
+    if (v <= kFaintLimit - (8 << 23)) above = 0x38000000;   // 2^-15
+    if (v <= kFaintLimit - (24 << 23)) above = 0x30000000;  // 2^-31
+  }
+  // The end of the faint modes that still move.
+  auto* moving = modes_end;
+
+#pragma clang loop unroll(disable)
+  for (;;) {
+    if (update) {
+      SetCoefficients(f0, structure, brightness, damping, q);
+      moving = modes_end;
+    }
+    if (!exciter) break;
+    // The first batch may replace the contents of the output unless all its
+    // products can be negative zero. That takes a first mode at rest.
+    uint32_t direct = max(*bound + 0x08800000, static_cast<uint32_t>(0x21800000));
+    direct = (Bits(modes->state_1) & 0x7fffffff) >= direct;
+    if (__builtin_expect(!direct, 0)) {
+#pragma clang loop unroll(full)
+      for (size_t i = 0; i < kBlockSize; ++i) out[i] = 0.0f;
+    }
+    __asm__("" : "+r"(direct));
+    const uint32_t mask = QuietMask(*bound++);
+    auto* first = modes;
+    auto* last = faint;
+#pragma clang loop unroll(disable)
+    for (;;) {
+      // Keep one copy of the kernel.
+      __asm__("" : "+r"(first), "+r"(last), "+r"(direct));
+      mode_filters_.ProcessBlock<kModeBatchSize>(
+          in, &scratch, out, mask, direct, first, last);
+      if (__builtin_expect(last == modes_end, 1)) break;
+      if (AllAbove(out, above)) {
+        moving = mode_filters_.Advance(in, last, moving);
+        // The next interval is the same only if its input is.
+        if (in < still) moving = modes_end;
+        break;
+      }
+      first = last;
+      last = modes_end;
+      direct = 0;
+    }
+    in += kBlockSize;
+    out += kBlockSize;
+    if (out == end) return;
+    update = false;
+    if (ramp) {
+      const float next = ramp->Next();
+      update = structure != next;
+      structure = next;
+      // A settled ramp gives the same value from now on.
+      if (!update) ramp = nullptr;
+    }
+  }
+  // Uneven requests and overlapping outputs, with the input ready.
+  while (out < end) {
+    const size_t n = min(kBlockSize, static_cast<size_t>(end - out));
+    mode_filters_.ProcessShort<kModeBatchSize>(in, scratch.partial, out, n);
+    in += n;
+    out += n;
+  }
+}
+
+#else
+void Resonator::Process(
+    float f0,
+    float structure,
+    float brightness,
+    float damping,
+    const float* in,
+    float* out,
+    size_t size,
+    const StructureRamp* ramp) {
+  // A small pitch or structure change can shift the phase of a long
+  // decay. Reuse the coefficients only if all four inputs are unchanged.
+  if (!coefficient_cache_valid_ || f0 != f0_ || structure != structure_ ||
+      brightness != brightness_ || damping != damping_) {
+    f0_ = f0;
+    brightness_ = brightness;
+    damping_ = damping;
+    coefficient_cache_valid_ = true;
+    SetCoefficients(f0, structure, brightness, damping, DampingQ(damping));
+  }
+  // Accumulate four modes at a time, in the original order.
+  float input_copy[kMaxBlockSize];
+  if (in == out && size <= kMaxBlockSize) {
+    copy(in, in + size, input_copy);
+    in = input_copy;
+  }
+  const size_t block = ramp ? kBlockSize : size;
+  for (size_t pos = 0; pos < size; pos += block) {
+    if (pos) {
+      SetCoefficients(
+          f0, ramp->Next(), brightness, damping, DampingQ(damping));
+    }
+    for (int i = 0; i + kModeBatchSize <= resolution_; i += kModeBatchSize) {
+      mode_filters_.Process<FILTER_MODE_BAND_PASS, true, kModeBatchSize>(
+          i, in + pos, out + pos, block);
+    }
+  }
+}
+#endif
 
 }  // namespace plaits

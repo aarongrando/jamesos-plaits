@@ -147,25 +147,17 @@ struct RenderCall {
 #define FM1_R3_LOOKUP(phase, step, filler) \
     "r7_r6 <<= 9\n\t" \
     "r4 <= insert(r7, p:3, l:9)\n\t" \
-    "r6 = utof(r6)\n\t" \
-    phase " = " step " + " phase "  #\n\t" \
+    filler "\n\t" \
+    "r6 = utof(r6)  #\n\t" \
     "r3 = [r4+4]\n\t" \
-    filler "  #\n\t" \
+    phase " = " step " + " phase "  #\n\t" \
     "r7 = [r4+0]\n\t" \
     "r3 = r3 * r6 (f)\n\t"
 #define FM1_R3_ADVANCE(a, d) a " = " a " + " d " (f)"
 #define FM1_R3_ADVANCE0 FM1_R3_ADVANCE("r10", "r11")
 #define FM1_R3_IDLE "r6 = r6"
-// The phase of a first operator is a pair of registers, the index above the
-// fraction. The pointer to its entry is ready since the previous sample. It
-// is made between a sample and its store, which would otherwise wait.
-#define FM1_R3_FREE_LOOKUP \
-    "r6 = utof(r8)  #\n\t" \
-    "r3 = [r4+4]\n\t" \
-    "r8 = r12 + r8  #\n\t" \
-    "r7 = [r4+0]\n\t" \
-    "r9 = r9 + r13 + c\n\t" \
-    "r3 = r3 * r6 (f)\n\t"
+// The phase of an operator without modulation is a pair of registers, the
+// index above the fraction.
 #define FM1_R3_FREE_NEXT "r4 <= insert(r9, p:3, l:9)\n\t"
 // Convert a sample to a phase word, relative to the phase of an operator.
 // The offset makes it positive and sets its rounding. Whole cycles drop out.
@@ -177,7 +169,6 @@ struct RenderCall {
     "r6 <<= 6\n\t" \
     "r6 = r6 + " phase "\n\t"
 #define FM1_R3_OFFSET "0x4F000000"  // 32 * kOperatorScale
-#define FM1_R3_READ "  #\n\tr6 = [r1++=4]"
 #define FM1_R3_STORE(x) "  #\n\t[r2++=4] = " x
 #define FM1_R3_LOAD_BUS "  #\n\tr3 = [r2+0]"
 #define FM1_R3_2(x) x x
@@ -222,7 +213,8 @@ struct RenderCall {
     [feedback] "i"(__builtin_offsetof(RenderContext, feedback)), \
     [resume] "i"(__builtin_offsetof(RenderContext, resume)), \
     [size] "i"(__builtin_offsetof(RenderContext, size)), \
-    [group] "i"(4 * kRenderGroup)
+    [group] "i"(4 * kRenderGroup), \
+    [steps] "i"(8 * (kRenderGroup - 1))
 
 // Whole groups, then single samples. The usual 24 samples are two groups.
 // The rare single samples are behind the last jump of each renderer, so the
@@ -296,68 +288,109 @@ __attribute__((always_inline)) inline void RenderCalls(
         "r15", "memory", "cc");
 }
 
-// With an external modulation. r1 is its next sample's address and r6 its
-// value. r9 is the offset. This reads one word past the last sample:
-// SixOpEngine keeps another buffer behind each of its buses.
-#define FM1_R3_FIRST(filler, pair) \
-    FM1_R3_MODULATE("r6", "r9", "r8", pair) \
-    FM1_R3_LOOKUP("r8", "r12", filler)
-#define FM1_R3_WRITE \
-    "r7 = r3 + r7 (f)" FM1_R3_READ "\n\t" \
-    "r7 = r7 * r10 (f)\n\t"
-// Keep the pointer to the output when loading the bus beside the sum.
-#define FM1_R3_MIX(a) \
-    "r7 = r3 + r7 (f)" FM1_R3_LOAD_BUS "\n\t" \
-    "r7 = r7 * " a " (f)" FM1_R3_READ "\n\t" \
-    "r7 = r3 + r7 (f)\n\t"
-#define FM1_R3_MODULATED(sample) \
+// An address is ready several cycles after its insert(). The renderers without
+// feedback overlap consecutive samples to do useful work in between: while
+// one sample is interpolated and scaled, the next one gets its phase. Each
+// value is still the result of the same operations in the same order.
+//
+// With external modulation, r1 points to the next input. Start its
+// conversion while finishing the previous sample, only after checking
+// that the next input exists. r14 keeps the operator, r9 the offset.
+#define FM1_R3_STEP(finish) \
+    "r13 = utof(r6)  #\n\t" \
+    "r0 = [r1++=4]\n\t" \
+    "r8 = r12 + r8  #\n\t" \
+    "r3 = [r4+4]\n\t" \
+    "r6 = r0 + r9 (f)  #\n\t" \
+    "r0 = [r4+0]\n\t" \
+    "r3 = r3 * r13 (f)\n\t" \
+    "r6 = ftou(r6) (trunc)\n\t" \
+    "r3 = r3 + r0 (f)\n\t" \
+    "r6 <<= 6\n\t" \
+    finish("r6 = r6 + r8\n\t" "r7_r6 <<= 9\n\t" \
+           "r4 <= insert(r7, p:3, l:9)\n\t") \
+    FM1_R3_ADVANCE0 FM1_R3_STORE("r3") "\n\t"
+#define FM1_R3_WRITE(between) \
+    "r3 = r3 * r10 (f)\n\t" \
+    between
+#define FM1_R3_MIX(between) \
+    "r3 = r3 * r10 (f)  #\n\t" \
+    "r0 = [r2+0]\n\t" \
+    between \
+    "r3 = r3 + r0 (f)\n\t"
+// The first sample gets its phase before the loop and the last one is
+// finished behind it. Of the 23 steps between them, one is separate. It is
+// also the loop for unusual sizes.
+#define FM1_R3_MODULATED(finish) \
     "r15 = r2 + r6  #\n\t" \
     "r3 = b[r7+%[input]] (u)\n\t" \
-    "r7 = r7  #\n\t" \
+    "r14 = r0  #\n\t" \
     "r4 = [r5+%[pairs]]\n\t" \
     "r1 = [r5+r3<<2]\n\t" \
-    "r9 = " FM1_R3_OFFSET "\n\t" \
-    "r7 = r7  #\n\t" \
-    "r6 = [r1++=4]\n\t" \
-    "if (r2 > r15) goto 2f\n\t" \
-    "1:\n\t" \
-    FM1_R3_FIRST(FM1_R3_IDLE, "") sample \
-    FM1_R3_11(FM1_R3_FIRST(FM1_R3_ADVANCE0, FM1_R3_STORE("r7")) sample) \
-    FM1_R3_ADVANCE0 FM1_R3_STORE("r7") "\n\t" \
-    "if (r2 <= r15) goto 1b\n\t" \
-    "2:\n\t" \
-    "r15 = r15 + %[group]\n\t" \
-    "if (r2 != r15) goto 3f\n\t" \
-    "4:\n\t" \
-    FM1_R3_NEXT_1 "\n" \
+    "r15 = r15 + %[group] - 4\n\t" \
+    "r9 = " FM1_R3_OFFSET "  #\n\t" \
+    "r0 = [r1++=4]\n\t" \
+    "r7 = r7\n\t" \
+    "r6 = r0 + r9 (f)\n\t" \
+    "r6 = ftou(r6) (trunc)\n\t" \
+    "r6 <<= 6\n\t" \
+    "r6 = r6 + r8\n\t" \
+    "r7_r6 <<= 9\n\t" \
+    "r4 <= insert(r7, p:3, l:9)\n\t" \
+    "if (r2 == r15) goto 4f\n\t" \
     "3:\n\t" \
-    FM1_R3_FIRST(FM1_R3_IDLE, "") sample \
-    FM1_R3_ADVANCE0 FM1_R3_STORE("r7") "\n\t" \
-    "if (r2 != r15) goto 3b\n\t" \
-    "goto 4b"
+    FM1_R3_STEP(finish) \
+    "r3 = r15 - r2\n\t" \
+    "if (r3 != %[steps]) goto 5f\n\t" \
+    "1:\n\t" \
+    FM1_R3_11(FM1_R3_STEP(finish)) \
+    "if (r2 != r15) goto 1b\n\t" \
+    "4:\n\t" \
+    "r13 = utof(r6)  #\n\t" \
+    "r3 = [r4+4]\n\t" \
+    "r8 = r12 + r8  #\n\t" \
+    "r7 = [r4+0]\n\t" \
+    "r3 = r3 * r13 (f)\n\t" \
+    "r3 = r3 + r7 (f)\n\t" \
+    finish(FM1_R3_ADVANCE0 "\n\t") \
+    "r0 = r14" FM1_R3_STORE("r3") "\n\t" \
+    FM1_R3_NEXT_1 "\n" \
+    "5:\n\t" \
+    "if (r3 == 0) goto 4b\n\t" \
+    "goto 3b"
 
-// Without modulation. r9 and r8 are the phase, r13 and r12 its increment.
+// Without modulation. r9 and r8 are the phase of the next sample, r13 and r12
+// its increment. r14, r4 and r7 are the fraction of a sample, its table entry
+// and the value found there.
+#define FM1_R3_FREE_STEP(finish) \
+    "r8 = r12 + r8  #\n\t" \
+    "r3 = [r4+4]\n\t" \
+    "r9 = r9 + r13 + c\n\t" \
+    FM1_R3_FREE_NEXT \
+    "r3 = r3 * r14 (f)\n\t" \
+    finish \
+    "r14 = utof(r8)  #\n\t" \
+    "r7 = [r4+0]\n\t" \
+    FM1_R3_ADVANCE0 FM1_R3_STORE("r3") "\n\t"
 #define FM1_R3_FREE_WRITE \
-    FM1_R3_FREE_LOOKUP \
-    "r7 = r3 + r7 (f)\n\t" \
-    "r7 = r7 * r10 (f)\n\t" \
-    FM1_R3_FREE_NEXT \
-    FM1_R3_ADVANCE0 FM1_R3_STORE("r7") "\n\t"
-#define FM1_R3_FREE_MIX(a, d) \
-    "r7 = r3 + r7 (f)" FM1_R3_LOAD_BUS "\n\t" \
-    "r7 = r7 * " a " (f)\n\t" \
-    "r7 = r3 + r7 (f)\n\t" \
-    FM1_R3_FREE_NEXT \
-    FM1_R3_ADVANCE(a, d) FM1_R3_STORE("r7") "\n\t"
-#define FM1_R3_FREE(sample) \
+    "r3 = r3 + r7 (f)\n\t" \
+    "r3 = r3 * r10 (f)\n\t"
+#define FM1_R3_FREE_MIX \
+    "r3 = r3 + r7 (f)  #\n\t" \
+    "r6 = [r2+0]\n\t" \
+    "r3 = r3 * r10 (f)\n\t" \
+    "r3 = r3 + r6 (f)\n\t"
+#define FM1_R3_FREE(finish) \
     "r15 = r2 + r6  #\n\t" \
     "r4 = [r5+%[pairs]]\n\t" \
     "r9_r8 <<= 9\n\t" \
-    "r13_r12 <<= 9\n\t" \
     FM1_R3_FREE_NEXT \
+    "r13_r12 <<= 9\n\t" \
+    "r14 = utof(r8)  #\n\t" \
+    "r7 = [r4+0]\n\t" \
     "if (r2 > r15) goto 2f\n\t" \
     "1:\n\t" \
-    sample FM1_R3_11(sample) \
+    FM1_R3_FREE_STEP(finish) FM1_R3_11(FM1_R3_FREE_STEP(finish)) \
     "if (r2 <= r15) goto 1b\n\t" \
     "2:\n\t" \
     "r15 = r15 + %[group]\n\t" \
@@ -367,16 +400,11 @@ __attribute__((always_inline)) inline void RenderCalls(
     "r13_r12 >>= 9\n\t" \
     FM1_R3_NEXT_1 "\n" \
     "3:\n\t" \
-    sample \
+    FM1_R3_FREE_STEP(finish) \
     "if (r2 != r15) goto 3b\n\t" \
     "goto 4b"
 
 // A second operator: phase r14, increment r15, amplitude r0.
-#define FM1_R3_SECOND(offset) \
-    "r7 = r3 + r7 (f)\n\t" \
-    "r7 = r7 * r10 (f)\n\t" \
-    FM1_R3_MODULATE("r7", offset, "r14", "") \
-    FM1_R3_LOOKUP("r14", "r15", FM1_R3_ADVANCE0)
 // Load it. The increment of its amplitude is in r13 or r1.
 #define FM1_R3_LOAD_SECOND(d, filler) \
     "r8 = r8  #\n\t" \
@@ -472,7 +500,7 @@ FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -2, false>) {
 }
 
 FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -2, true>) {
-  __asm__(FM1_R3_MODULATED(FM1_R3_MIX("r10")) :: FM1_R3_LAYOUT);
+  __asm__(FM1_R3_MODULATED(FM1_R3_MIX) :: FM1_R3_LAYOUT);
 }
 
 FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -1, false>) {
@@ -480,8 +508,7 @@ FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -1, false>) {
 }
 
 FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -1, true>) {
-  __asm__(FM1_R3_FREE(FM1_R3_FREE_LOOKUP FM1_R3_FREE_MIX("r10", "r11"))
-      :: FM1_R3_LAYOUT);
+  __asm__(FM1_R3_FREE(FM1_R3_FREE_MIX) :: FM1_R3_LAYOUT);
 }
 
 // Without feedback this is the renderer above, which goes on to the call
@@ -536,49 +563,133 @@ FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, 0, true>) {
       :: FM1_R3_LAYOUT);
 }
 
+// The second operator finishes a sample while the first one starts the next.
+// r5 is the fraction and r3 also the next modulation.
 FM1_R3_RENDERER(, RenderOperatorBlock<2, -2, true>) {
-#define FM1_R3_S(filler, pair) \
-    FM1_R3_FIRST(filler, pair) FM1_R3_SECOND("r9") FM1_R3_MIX("r0")
-#define FM1_R3_NEXT FM1_R3_ADVANCE("r0", "r13")
+// The first operator, from its modulation in r3 to its table entry.
+#define FM1_R3_A(base, slope, mul, add) \
+    "r6 = r3 + r9 (f)" base "\n\t" \
+    "r6 = ftou(r6) (trunc)" slope "\n\t" \
+    "r6 <<= 6\n\t" \
+    mul \
+    "r6 = r6 + r8\n\t" \
+    add \
+    "r7_r6 <<= 9\n\t" \
+    "r4 <= insert(r7, p:3, l:9)\n\t"
+// The end of a sample of the second operator, between two parts of the
+// first one.
+#define FM1_R3_B(fraction, phase) \
+    "r3 = r3 * r0 (f)  #\n\t" \
+    "r7 = [r2+0]\n\t" \
+    fraction "\n\t" \
+    "r3 = r3 + r7 (f)\n\t" \
+    phase "\n\t" \
+    FM1_R3_ADVANCE("r0", "r13") FM1_R3_STORE("r3") "\n\t"
+#define FM1_R3_FRACTION "r5 = utof(r6)"
+#define FM1_R3_PHASE "r8 = r12 + r8  #\n\tr7 = [r4+4]"
+// The end of a sample of the first one, up to the second one's table entry.
+// Keep the end in r5 until we know there is another modulation to read.
+#define FM1_R3_C(phase) \
+    phase "  #\n\t" \
+    "r3 = [r4+0]\n\t" \
+    "r7 = r7 * r5 (f)\n\t" \
+    "r3 = r3 + r7 (f)\n\t" \
+    "r3 = r3 * r10 (f)\n\t" \
+    "r6 = r3 + r9 (f)  #\n\t" \
+    "r5 = [sp+8]\n\t" \
+    "r6 = ftou(r6) (trunc)\n\t" \
+    "r6 <<= 6\n\t" \
+    "r6 = r6 + r14\n\t" \
+    "r7_r6 <<= 9\n\t" \
+    "r4 <= insert(r7, p:3, l:9)\n\t"
+#define FM1_R3_S \
+    FM1_R3_ADVANCE0 "  #\n\t" \
+    "r3 = [r1++=4]\n\t" \
+    FM1_R3_FRACTION "\n\t" \
+    FM1_R3_A("  #\n\tr7 = [r4+0]", "  #\n\tr3 = [r4+4]", \
+             "r3 = r3 * r5 (f)\n\t", "r3 = r3 + r7 (f)\n\t") \
+    FM1_R3_B(FM1_R3_FRACTION, FM1_R3_PHASE) \
+    FM1_R3_C("r14 = r15 + r14")
   __asm__(
       "sp += -12\n\t"
       "r6 = r2 + r6  #\n\t"
       "r3 = b[r7+%[input]] (u)\n\t"
-      "r7 = r7  #\n\t"
+      "r6 = r6 + %[group] - 4  #\n\t"
       "[sp+0] = r5\n\t"
       "r9 = " FM1_R3_OFFSET "  #\n\t"
       "[sp+4] = r0\n\t"
       "r3 = [r5+r3<<2]\n\t"
       FM1_R3_LOAD_SECOND("r13", "r10 = r10")
-      "r5 = r6\n\t"
-      "r1 = r3\n\t"
-      "r13 = r13 * r7 (f)\n\t"
-      "r7 = r7  #\n\t"
-      "r6 = [r1++=4]\n\t"
-      "if (r2 > r5) goto 2f\n\t"
-      "1:\n\t"
-      FM1_R3_S(FM1_R3_IDLE, "")
-      FM1_R3_11(FM1_R3_S(FM1_R3_NEXT, FM1_R3_STORE("r7")))
-      FM1_R3_NEXT FM1_R3_STORE("r7") "\n\t"
-      "if (r2 <= r5) goto 1b\n\t"
-      "2:\n\t"
-      "r5 = r5 + %[group]\n\t"
-      "if (r2 != r5) goto 3f\n\t"
-      "4:\n\t"
-      FM1_R3_NEXT_2 "\n"
+      "r1 = r3  #\n\t"
+      "[sp+8] = r6\n\t"
+      "r13 = r13 * r7 (f)  #\n\t"
+      "r3 = [r1++=4]\n\t"
+      "r7 = r7\n\t"
+      FM1_R3_A("", "", "", "")
+      FM1_R3_FRACTION "\n\t"
+      FM1_R3_PHASE "\n\t"
+      FM1_R3_C("r6 = r6")
+      "if (r2 == r5) goto 4f\n\t"
       "3:\n\t"
-      FM1_R3_S(FM1_R3_IDLE, "")
-      FM1_R3_NEXT FM1_R3_STORE("r7") "\n\t"
-      "if (r2 != r5) goto 3b\n\t"
-      "goto 4b"
+      FM1_R3_S
+      "r7 = r5 - r2\n\t"
+      "if (r7 != %[steps]) goto 5f\n\t"
+      "1:\n\t"
+      FM1_R3_11(FM1_R3_S)
+      "if (r2 != r5) goto 1b\n\t"
+      "4:\n\t"
+      "r5 = utof(r6)  #\n\t"
+      "r7 = [r4+0]\n\t"
+      "r14 = r15 + r14  #\n\t"
+      "r3 = [r4+4]\n\t"
+      FM1_R3_ADVANCE0 "\n\t"
+      "r3 = r3 * r5 (f)\n\t"
+      "r3 = r3 + r7 (f)\n\t"
+      FM1_R3_B("r6 = r6", "r6 = r6")
+      FM1_R3_NEXT_2 "\n"
+      "5:\n\t"
+      "if (r7 == 0) goto 4b\n\t"
+      "goto 3b"
       :: FM1_R3_LAYOUT);
 #undef FM1_R3_S
-#undef FM1_R3_NEXT
+#undef FM1_R3_A
+#undef FM1_R3_B
+#undef FM1_R3_C
+#undef FM1_R3_FRACTION
+#undef FM1_R3_PHASE
 }
 
+// r4 and r7 are the next table entry of the first operator and its slope. Each
+// step leaves the start of the last group in r6.
 FM1_R3_RENDERER(, RenderOperatorBlock<2, -1, true>) {
 #define FM1_R3_S \
-    FM1_R3_FREE_LOOKUP FM1_R3_SECOND("r5") FM1_R3_FREE_MIX("r0", "r1")
+    "r6 = utof(r8)  #\n\t" \
+    "r3 = [r4+0]\n\t" \
+    "r7 = r7 * r6 (f)\n\t" \
+    "r3 = r3 + r7 (f)\n\t" \
+    "r3 = r3 * r10 (f)\n\t" \
+    "r6 = r3 + r5 (f)\n\t" \
+    "r6 = ftou(r6) (trunc)\n\t" \
+    "r6 <<= 6\n\t" \
+    "r6 = r6 + r14\n\t" \
+    "r7_r6 <<= 9\n\t" \
+    "r4 <= insert(r7, p:3, l:9)\n\t" \
+    "r6 = utof(r6)\n\t" \
+    FM1_R3_ADVANCE0 "\n\t" \
+    "r14 = r15 + r14  #\n\t" \
+    "r3 = [r4+4]\n\t" \
+    "r8 = r12 + r8  #\n\t" \
+    "r7 = [r4+0]\n\t" \
+    "r9 = r9 + r13 + c\n\t" \
+    FM1_R3_FREE_NEXT \
+    "r3 = r3 * r6 (f)\n\t" \
+    "r3 = r3 + r7 (f)  #\n\t" \
+    "r7 = [r2+0]\n\t" \
+    "r3 = r3 * r0 (f)  #\n\t" \
+    "r6 = [sp+8]\n\t" \
+    "r3 = r3 + r7 (f)  #\n\t" \
+    "r7 = [r4+4]\n\t" \
+    FM1_R3_ADVANCE("r0", "r1") FM1_R3_STORE("r3") "\n\t"
   __asm__(
       "sp += -12\n\t"
       "r6 = r2 + r6  #\n\t"
@@ -590,12 +701,13 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -1, true>) {
       FM1_R3_LOAD_SECOND("r1", "r10 = r10")
       "r5 = " FM1_R3_OFFSET "  #\n\t"
       "[sp+8] = r3\n\t"
-      "r1 = r1 * r7 (f)\n\t"
       FM1_R3_FREE_NEXT
+      "r1 = r1 * r7 (f)\n\t"
+      "r3 = r3  #\n\t"
+      "r7 = [r4+4]\n\t"
       "if (r2 > r6) goto 2f\n\t"
       "1:\n\t"
       FM1_R3_S FM1_R3_11(FM1_R3_S)
-      "r6 = [sp+8]\n\t"
       "if (r2 <= r6) goto 1b\n\t"
       "2:\n\t"
       "r6 = r6 + %[group]\n\t"
@@ -606,7 +718,6 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -1, true>) {
       FM1_R3_NEXT_2 "\n"
       "3:\n\t"
       FM1_R3_S
-      "r6 = [sp+8]\n\t"
       "r6 = r6 + %[group]\n\t"
       "if (r2 != r6) goto 3b\n\t"
       "goto 4b"
@@ -725,11 +836,9 @@ FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<3, 2, true>) {
 #undef FM1_R3_ADVANCE
 #undef FM1_R3_ADVANCE0
 #undef FM1_R3_IDLE
-#undef FM1_R3_FREE_LOOKUP
 #undef FM1_R3_FREE_NEXT
 #undef FM1_R3_MODULATE
 #undef FM1_R3_OFFSET
-#undef FM1_R3_READ
 #undef FM1_R3_STORE
 #undef FM1_R3_LOAD_BUS
 #undef FM1_R3_2
@@ -739,14 +848,14 @@ FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<3, 2, true>) {
 #undef FM1_R3_LAYOUT
 #undef FM1_R3_NEXT_1
 #undef FM1_R3_NEXT_2
-#undef FM1_R3_FIRST
+#undef FM1_R3_STEP
 #undef FM1_R3_WRITE
 #undef FM1_R3_MIX
 #undef FM1_R3_MODULATED
+#undef FM1_R3_FREE_STEP
 #undef FM1_R3_FREE_WRITE
 #undef FM1_R3_FREE_MIX
 #undef FM1_R3_FREE
-#undef FM1_R3_SECOND
 #undef FM1_R3_LOAD_SECOND
 #undef FM1_R3_FEEDBACK
 #undef FM1_R3_FEEDBACK_WRITE

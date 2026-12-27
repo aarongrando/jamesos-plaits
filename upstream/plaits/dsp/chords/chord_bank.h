@@ -74,6 +74,55 @@ class ChordBank {
     chord_index_quantizer_.Process(parameter * 1.02f);
   }
   
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  // Smooth morph and timbre by a tenth, like ONE_POLE, and set the chord.
+  // The controls are timbre, morph and harmonics, and lp holds morph and
+  // timbre. Return whether any of the three has changed.
+  __attribute__((always_inline)) inline bool SmoothAndSet(
+      const float* controls, float* lp) {
+    register uint32_t from __asm__("r0") = reinterpret_cast<uintptr_t>(controls);
+    register float* to __asm__("r1") = lp;
+    register void* quantizer __asm__("r2") = &chord_index_quantizer_;
+    register uint32_t changed __asm__("r4");
+    register float tenth __asm__("r8") = 0.1f;
+    register float range __asm__("r11") = 1.02f;
+    register float half __asm__("r12") = 0.5f;
+    __asm__ volatile(
+        "r3 = [r0+4]\n"
+        "r4 = [r1+0]\n"
+        "r5 = [r0+0]\n"
+        "r9 = r3 - r4 (f) #\nr6 = [r1+4]\n"
+        "r9 = r9 * r8 (f) #\nr7 = [r0+8]\n"
+        "r10 = r5 - r6 (f) #\nr3 = [r2+8]\n"
+        "r10 = r10 * r8 (f) #\nr0 = [r2+12]\n"
+        "r5 = r4 + r9 (f)\n"
+        "r9 = r6 + r10 (f)\n"
+        "r4 = r4 ^ r5 #\n[r1+0] = r5\n"
+        "r5 = r9\n"
+        "r6 = r6 ^ r9 #\n[r1+4] = r5\n"
+        "r4 = r4 | r6 #\nr5 = [r2+16]\n"
+        "r7 = r7 * r11 (f) #\nr6 = [r2+4]\n"
+        "r7 = r7 * r3 (f)\n"
+        "r9 = itof(r5)\n"
+        "r7 = r7 + r0 (f) #\nr0 = [r2+0]\n"
+        "r10 = r6 ^ 0x80000000\n"
+        "iff (r7 > r9) %{\nr6 = r10\n%}\n"
+        "r7 = r7 + r6 (f)\n"
+        "r7 = r7 + r12 (f)\n"
+        "r0 = r0 + -1\n"
+        "r7 = ftoi(r7) (trunc)\n"
+        "r3 = 0\n"
+        "r7 = smin(r7, r0)\n"
+        "r7 = smax(r7, r3)\n"
+        "r5 = r5 ^ r7 #\n[r2+16] = r7\n"
+        "r4 = r4 | r5\n"
+        : "+r"(from), "=r"(changed)
+        : "r"(to), "r"(quantizer), "r"(tenth), "r"(range), "r"(half)
+        : "r3", "r5", "r6", "r7", "r9", "r10", "cc", "memory");
+    return changed != 0;
+  }
+#endif
+
   inline int chord_index() const {
     return chord_index_quantizer_.quantized_value();
   }

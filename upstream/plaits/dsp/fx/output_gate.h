@@ -162,7 +162,11 @@ class OutputGate {
       const float* in, const float* aux, int16_t* out, size_t size, int32_t aux_mix) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     if (!moving) {
-      Steady<main_only>(in, aux, out, size, aux_mix);
+      if (main_only || !aux_mix) {
+        Steady<true>(in, aux, out, size, 0);
+      } else {
+        Steady<false>(in, aux, out, size, aux_mix);
+      }
       return;
     }
 #endif
@@ -188,7 +192,7 @@ class OutputGate {
                   "R3 gate coefficients");
     float a = channel_[0].s1, b = channel_[0].s2;
     float c = channel_[1].s1, d = channel_[1].s2;
-    const int32_t weight = mix ? 32767 - mix : 32768;
+    const int32_t weight = 32767 - mix;
 
     // Keep the SVF operations in order. Pairing coefficient loads with
     // arithmetic leaves room for both states and the clipped OUT sample.
@@ -225,17 +229,18 @@ class OutputGate {
         "r6 = %[g] * r6 (f)\n" \
         "%[c] = %[c] + r6 (f)\n" \
         "r5 = %[g] * %[c] (f)\n"
+    // The clipped samples and both weights fit signed halves. The weights
+    // sum to 32767, so even two full-scale samples fit the accumulator.
 #define FM1_GATE_MIX \
-        FM1_GATE_PAIR("r4 *= %[weight]\n") \
+        FM1_GATE_PAIR("r4 = r4.l * %[weight].l (ssat)\n") \
         "%[c] = r6 + %[c] (f)\n" \
         "%[d] = %[d] + r5 (f)\n" \
         "r6 = ftoi(%[d]) (trunc)\n" \
         "%[d] = r5 + %[d] (f)\n" \
         "r6 = r6 + 1\n" \
-        "r6 = sat16(r6) (s)\n" \
-        "r6 *= %[mix]\n"
+        "r6 = sat16(r6) (s)\n"
 #define FM1_GATE_MIX_END(next, gain) \
-        "r4 += r6" gain "\n" \
+        "r4 += r6.l * %[mix].l (ssat)" gain "\n" \
         "r4 = r4 >> 15" next "\n"
 #define FM1_GATE_MAIN FM1_GATE_PAIR("")
 #define FM1_GATE_MAIN_END(next, gain) \

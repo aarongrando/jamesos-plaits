@@ -160,9 +160,16 @@ __attribute__((always_inline)) inline void VirtualAnalogVCFEngine::Filter(
 #define PLAITS_VCF_LIMIT(v, store) \
       v " = smin(" v ", %[plus])" store "\n" \
       v " = umin(" v ", %[minus])\n"
+#define PLAITS_VCF_LOAD(I, W) \
+      W " = %[t] * %[a] (f) #\n" I " = [%[out]+0]\n"
 #define PLAITS_VCF_FRAME(I, W, G, R, END) \
-      W " = %[t] * %[a] (f) #\n" I " = [%[out]+0]\n" \
+      PLAITS_VCF_STAGES(I, W) \
       PLAITS_VCF_LIMIT(I, "") \
+      PLAITS_VCF_CLIP(I, "", " #\n%[z] = [%[k]+24]") \
+      I " = " I " - %[y] (f) #\n%[t] = [%[k]+" G "]\n" \
+      I " = %[z] * " I " (f) #\n%[z] = [%[k]+" R "]\n" \
+      END
+#define PLAITS_VCF_STAGES(I, W) \
       PLAITS_VCF_CLIP(I, "", " #\n%[t] = [%[k]+0]") \
       I " = " I " - %[y] (f) #\n%[y] = [%[k]+8]\n" \
       I " = " I " - " W " (f)\n" \
@@ -193,14 +200,15 @@ __attribute__((always_inline)) inline void VirtualAnalogVCFEngine::Filter(
       "%[t] = %[t] * %[c] (f)\n" \
       "%[c] = %[z] + %[c] (f)\n" \
       I " = %[t] + %[d] (f)\n" \
-      "%[d] = %[t] + " I " (f)\n" \
-      PLAITS_VCF_LIMIT(I, "") \
-      PLAITS_VCF_CLIP(I, "", " #\n%[z] = [%[k]+24]") \
-      I " = " I " - %[y] (f) #\n%[t] = [%[k]+" G "]\n" \
-      I " = %[z] * " I " (f) #\n%[z] = [%[k]+" R "]\n" \
+      "%[d] = %[t] + " I " (f)\n"
+#define PLAITS_VCF_STORE(I) \
       I " = %[y] + " I " (f)\n" \
-      "%[y] = %[z] * %[a] (f) #\n[%[out]++=4] = " I "\n" \
-      END
+      "%[y] = %[z] * %[a] (f) #\n[%[out]++=4] = " I "\n"
+// Between two frames of one pass, load the next sample a cycle before use.
+#define PLAITS_VCF_NEXT(I, W) \
+      W " = %[t] * %[a] (f)\n" \
+      "%[t] = %[y] + " I " (f) #\n" I " = [%[out]+4]\n" \
+      "%[y] = %[z] * %[a] (f) #\n[%[out]++=4] = %[t]\n"
 
 // Filter with its own coefficients for every frame.
 __attribute__((noinline)) void VirtualAnalogVCFEngine::FilterMoving(
@@ -223,13 +231,46 @@ __attribute__((noinline)) void VirtualAnalogVCFEngine::FilterMoving(
       "%[z] = [%[k]+4]\n"
       "%[y] = %[z] * %[a] (f)\n"
       ".Lvcf_moving%=:\n"
+      PLAITS_VCF_LOAD("%[x]", "%[w]")
       PLAITS_VCF_FRAME("%[x]", "%[w]", "32", "36",
-          "%[k] = %[k] + 32\n")
+          PLAITS_VCF_STORE("%[x]") "%[k] = %[k] + 32\n")
       "if (%[out] != %[end]) goto .Lvcf_moving%=\n"
       : [out] "+&w"(out), [aux] "+&w"(aux), [k] "+&w"(c), [a] "+&r"(a),
         [b] "+&r"(b), [c] "+&r"(u), [d] "+&r"(v), [x] "=&w"(x),
         [y] "=&w"(y), [z] "=&w"(z), [t] "=&w"(t), [w] "=&w"(w)
       : [end] "r"(end), [plus] "r"(3.0f), [minus] "r"(-3.0f),
+        [base] "r"(27.0f)
+      : "cc", "memory");
+  stage_[0].state_1 = a; stage_[0].state_2 = b;
+  stage_[1].state_1 = u; stage_[1].state_2 = v;
+}
+#endif
+
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+// The held filter without its second stage in the mix. The gain of zero
+// still scales the stage's output, for the sign of a zero sum.
+__attribute__((noinline)) void VirtualAnalogVCFEngine::FilterFirst(
+    const Coefficients* c, float* out, float* aux, size_t size) {
+  float a = stage_[0].state_1, b = stage_[0].state_2;
+  float u = stage_[1].state_1, v = stage_[1].state_2;
+  float x, y, z, t, w;
+  float* const end = out + size;
+  __asm__ volatile(
+      "%[z] = [%[k]+4]\n"
+      "%[t] = [%[k]+0]\n"
+      "%[y] = %[z] * %[a] (f)\n"
+      ".Lvcf_first%=:\n"
+      PLAITS_VCF_LOAD("%[x]", "%[w]")
+      PLAITS_VCF_STAGES("%[x]", "%[w]")
+      "%[z] = [%[k]+24]\n"
+      "%[t] = [%[k]+0]\n"
+      "%[x] = %[z] * %[x] (f) #\n%[z] = [%[k]+4]\n"
+      PLAITS_VCF_STORE("%[x]")
+      "if (%[out] != %[end]) goto .Lvcf_first%=\n"
+      : [out] "+&w"(out), [aux] "+&w"(aux), [a] "+&r"(a),
+        [b] "+&r"(b), [c] "+&r"(u), [d] "+&r"(v), [x] "=&w"(x),
+        [y] "=&w"(y), [z] "=&w"(z), [t] "=&w"(t), [w] "=&w"(w)
+      : [k] "w"(c), [end] "r"(end), [plus] "r"(3.0f), [minus] "r"(-3.0f),
         [base] "r"(27.0f)
       : "cc", "memory");
   stage_[0].state_1 = a; stage_[0].state_2 = b;
@@ -303,42 +344,67 @@ __attribute__((noinline)) bool VirtualAnalogVCFEngine::Prepare(
   ParameterInterpolator gain_modulation(&self->previous_gain_, gain, size);
   
   // A ramp whose first rounded addition stays at its stored value will
-  // produce that value throughout the block.
-  const bool held =
+  // produce that value throughout the block. A sweep that ends at zero keeps
+  // moving for several more blocks, by less and less. Track such a tail
+  // exactly, without treating the whole filter as moving.
+  const bool sub_holds =
+      sub_gain_modulation.subsample(1.0f) == self->previous_sub_gain_;
+  const bool q_holds = q_modulation.subsample(1.0f) == self->previous_q_;
+  // The filter only sees q through sums with 0.5, which absorb a q this small.
+  const bool fixed =
       cutoff_modulation.subsample(1.0f) == self->previous_cutoff_ &&
-      q_modulation.subsample(1.0f) == self->previous_q_ &&
+      (q_holds || (__builtin_fabsf(self->previous_q_) < 1e-8f &&
+                   __builtin_fabsf(q) < 1e-8f));
+  const bool held = fixed &&
       gain_modulation.subsample(1.0f) == self->previous_gain_ &&
-      sub_gain_modulation.subsample(1.0f) == self->previous_sub_gain_ &&
       stage2_gain_modulation.subsample(1.0f) == self->previous_stage2_gain_;
-  // The filter writes AUX after the oscillators, so the held mix can
-  // use it for scratch. With a moving filter both oscillators write
-  // at unity gain directly into their respective buffers.
-  float* const temp = aux;
   if (held) {
     gain = gain_modulation.Next();
     c->gain = gain;
     c->stage2_gain = stage2_gain_modulation.Next();
-    SetCoefficients(cutoff_modulation.Next(), q_modulation.Next(), c);
-    RenderOscillator(&self->oscillator_, f0, pw, shape, RUN_WRITE, sub_mode == RUN_SKIP ? gain : 1.0f, temp,
-                     out, size);
-    RenderOscillator(&self->sub_oscillator_, f0 * 0.501f, 0.5f, 1.0f, sub_mode,
-                     sub_gain_modulation.Next(), temp, out, size);
-    if (sub_mode != RUN_SKIP) {
-#pragma clang loop unroll_count(4)
-      for (size_t i = 0; i < size; ++i) out[i] *= gain;
-    }
-    return true;
   }
-  RenderOscillator(&self->oscillator_, f0, pw, shape, RUN_WRITE, 1.0f, temp,
-                   out, size);
+  // The filter writes AUX after the oscillators, so the mix can use it for
+  // scratch.
+  RenderOscillator(&self->oscillator_, f0, pw, shape, RUN_WRITE,
+                   held && sub_mode == RUN_SKIP ? gain : 1.0f, aux, out, size);
   // A silent sub adds zeros, and the oscillator never writes a negative zero.
+  // Under a moving gain it renders at unity into AUX.
   RenderOscillator(&self->sub_oscillator_, f0 * 0.501f, 0.5f, 1.0f,
-                   sub_mode == RUN_SKIP ? RUN_SKIP : RUN_WRITE,
-                   1.0f, temp, aux, size);
-  if (sub_mode != RUN_SKIP) {
+                   sub_holds ? sub_mode : RUN_WRITE,
+                   sub_holds ? sub_gain_modulation.Next() : 1.0f, aux,
+                   sub_holds ? out : aux, size);
+  if (!sub_holds) {
+#pragma clang loop unroll_count(4)
     for (size_t i = 0; i < size; ++i) {
       out[i] += aux[i] * sub_gain_modulation.Next();
     }
+  }
+  if (held) {
+    if (sub_mode != RUN_SKIP) {
+      float* x = out;
+      for (size_t n = size >> 2; n; --n) {
+        // Read all four first, so that products and stores overlap.
+        float a = x[0], b = x[1], c = x[2], d = x[3];
+        __asm__("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d));
+        x[0] = a * gain; x[1] = b * gain; x[2] = c * gain; x[3] = d * gain;
+        x += 4;
+      }
+#pragma clang loop unroll(disable)
+      for (size_t n = size & 3; n; --n) *x++ *= gain;
+    }
+    SetCoefficients(cutoff_modulation.Next(), q_modulation.Next(), c);
+    if (!q_holds) {
+#pragma clang loop unroll_count(4)
+      for (size_t i = 1; i < size; ++i) q_modulation.Next();
+    }
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    if (c->stage2_gain == 0.0f) {
+      c->nine = 9.0f;
+      self->FilterFirst(c, out, aux, size);
+      return false;
+    }
+#endif
+    return true;
   }
   // Half a block at a time, to keep the stack below other models' peak.
   const size_t kMovingFrames = 6;
@@ -348,11 +414,19 @@ __attribute__((noinline)) bool VirtualAnalogVCFEngine::Prepare(
 #else
   Coefficients moving[kMovingFrames];
 #endif
+  Coefficients k;
+  bool stale = true;
   do {
     const size_t n = size < kMovingFrames ? size : kMovingFrames;
     for (size_t i = 0; i < n; ++i) {
       Coefficients* const m = &moving[i];
-      SetCoefficients(cutoff_modulation.Next(), q_modulation.Next(), m);
+      const float cutoff = cutoff_modulation.Next();
+      const float q = q_modulation.Next();
+      if (stale) {
+        SetCoefficients(cutoff, q, &k);
+        stale = !fixed;
+      }
+      *m = k;
       m->gain = gain_modulation.Next();
       m->stage2_gain = stage2_gain_modulation.Next();
       m->nine = 9.0f;
@@ -397,13 +471,16 @@ void VirtualAnalogVCFEngine::Render(
   __asm__ volatile(
       "%[t] = [%[k]+0]\n"
       "%[z] = [%[k]+4]\n"
-      "%[x] = %[end] - %[out]\n"
       "%[y] = %[z] * %[a] (f)\n"
-      "if ((%[x] & 4) != 0) goto .Lvcf_second%=\n"
+      "%[z] = %[end] - %[out]\n"
+      PLAITS_VCF_LOAD("%[x]", "%[w]")
+      "if ((%[z] & 4) != 0) goto .Lvcf_second%=\n"
       ".Lvcf%=:\n"
-      PLAITS_VCF_FRAME("%[x]", "%[w]", "0", "4", "")
+      PLAITS_VCF_LOAD("%[x]", "%[w]")
+      PLAITS_VCF_FRAME("%[x]", "%[w]", "0", "4",
+          PLAITS_VCF_NEXT("%[x]", "%[w]"))
       ".Lvcf_second%=:\n"
-      PLAITS_VCF_FRAME("%[x]", "%[w]", "0", "4", "")
+      PLAITS_VCF_FRAME("%[x]", "%[w]", "0", "4", PLAITS_VCF_STORE("%[x]"))
       "if (%[out] != %[end]) goto .Lvcf%=\n"
       : [out] "+&w"(out), [aux] "+&w"(aux), [a] "+&r"(a), [b] "+&r"(b),
         [c] "+&r"(u), [d] "+&r"(v), [x] "=&w"(x), [y] "=&w"(y),

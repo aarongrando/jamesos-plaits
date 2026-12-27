@@ -116,7 +116,7 @@ PLAITS_MODAL_SMALL void ModalVoice::Render(
 #if PLAITS_RESONATOR_BLOCK_KERNELS
   // The resonator renders the click with whole control intervals.
   ResonatorSvf<1>* exciter = &excitation_filter_;
-  if (aux || !size || size % kBlockSize) {
+  if (aux || !size || size % kBlockSize || size > kMaxRunSize) {
 #pragma clang loop unroll(disable)
     for (size_t i = 0; i < size; ++i) {
       temp[i] = 0.0f;

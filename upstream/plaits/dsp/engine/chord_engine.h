@@ -126,18 +126,19 @@ class ChordWavetableVoice {
     float wave_step;
     float one;
     float period;
-    uint32_t unused[2];
+    float highest;
+    uint32_t changed;  // Set once a ramp still moves.
     float frames;
     float amp;
     float wave;
     float lowest;
     float gain_scale;
     const float* ratio;
-    const float* gain;
+    // The gain of a note follows ten places after its ratio.
+    uint32_t mask;  // One bit per note that goes to aux, and a last one.
     // Where the voice started this block.
     float from_f0;
     float from_amp;
-    // A load beside arithmetic only reaches the fields above.
     float note;
     float detune;
     ChordWavetableVoice* voice;
@@ -208,6 +209,8 @@ class ChordWavetableVoice {
       period = float(kTableSize);
       frames = static_cast<float>(n);
       lowest = 0.0000001f;
+      highest = kMaxFrequency;
+      changed = 0;
       gain_scale = 131072.0f;
       note = f0;
       detune = 1.004f;
@@ -258,81 +261,77 @@ class ChordWavetableVoice {
   // for the same targets. A longer call takes smaller steps and rests as
   // well. A shorter one may still move.
   static __attribute__((always_inline)) inline bool RenderChord(
-      Waves* waves, int count, int aux_mask, const int16_t* const* wavetable) {
+      Waves* waves, const int16_t* const* wavetable) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
 #endif
-    bool settled = true;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Notes that start at the same wave share the frames and follow each other
+    // without coming back here.
+    uint32_t next = 0;
+    // The first pass only starts the notes. Hide that, to have one copy.
+    __asm__("" : "+r"(next));
 #pragma clang loop unroll(disable)
-#endif
     do {
+      uint32_t ready = 0;
+      if (next) {
+#else
+    do {
+      waves->voice->PrepareSteps(waves);
+#endif
       ChordWavetableVoice* voice = waves->voice;
-      voice->PrepareSteps(waves);
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      // The pitch reaches its target in one block and then rests.
-      if (voice->frequency_ + waves->f0_step == voice->frequency_) {
-        waves->f0_step = 0.0f;
-      }
-#endif
       const float wave = voice->waveform_;
-      waves->wave = wave;
       const size_t size = waves->size;
-      float* const to = aux_mask & 1 ? waves->aux : waves->out;
-      aux_mask >>= 1;
-      uint32_t from;
-      __builtin_memcpy(&from, &voice->waveform_, sizeof(from));
-      bool smooth = from == waves->from_wave;
-      if (!smooth) {
-        const float wave_step = (waves->target - wave) / waves->frames;
+      const float wave_step = (waves->target - wave) / waves->frames;
+      waves->from_wave = ~0u;  // This step no longer fits that wave.
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+      // Between two interior points in the same table cell only the
+      // fraction changes. At wave indices below 15, the accumulated
+      // rounding error in 12 steps stays below 0.0001. Convert every index
+      // near an endpoint. A resting wave can lie anywhere. Less than one
+      // whole step touches at most two cells.
+      const float move = waves->target - wave;
+      if (__builtin_expect(waves->cache && size && !(size & 3) &&
+                           size <= kBlockSize, 1) &&
+          move < 0.999f && move > -0.999f) {
+        ready = 1;
         waves->wave_step = wave_step;
-        waves->from_wave = ~0u;  // This step no longer fits that wave.
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-        // Between two interior points in the same table cell only the
-        // fraction changes. At wave indices below 15, the accumulated
-        // rounding error in 12 steps stays below 0.0001. Convert every index
-        // near an endpoint. A resting wave can lie anywhere. Less than one
-        // whole step touches at most two cells. Notes often start at the
-        // same wave and share the frames.
-        const float move = waves->target - wave;
-        if (__builtin_expect(waves->cache && size && !(size & 3) &&
-                             size <= kBlockSize, 1) &&
-            move < 0.999f && move > -0.999f) {
-          smooth = true;
-          waves->from_wave = from;
-          const int index = static_cast<int>(wave);
-          const float low = float(index);
-          const float distance = waves->target - low;
-          if (wave_step == 0.0f ||
-              (distance >= 0.0001f && distance <= 0.9999f)) {
-            waves->Prepare(wave, wave_step, low,
-                           waves->cache->Read(index, wavetable), size >> 2);
-          } else {
-            waves->PrepareCrossing(wave, wavetable);
-          }
+        __builtin_memcpy(&waves->from_wave, &voice->waveform_, sizeof(float));
+        const int index = static_cast<int>(wave);
+        const float low = float(index);
+        const float distance = waves->target - low;
+        if (wave_step == 0.0f ||
+            (distance >= 0.0001f && distance <= 0.9999f)) {
+          waves->Prepare(wave, wave_step, low,
+                         waves->cache->Read(index, wavetable), size >> 2);
+        } else {
+          waves->PrepareCrossing(wave, wavetable);
         }
-#endif
-      }
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-      if (__builtin_expect(smooth, 1)) {
-        RenderMovingWaves(waves, to);
-        voice = waves->voice;
+        if (wave != waves->end_wave) waves->changed = 1;
       } else
 #endif
       {
-        voice->RenderRamps(waves->f0_step, waves->amp_step, waves->wave_step,
-                           wavetable, to, size);
+        voice->RenderRamps(
+            waves->f0_step, waves->amp_step, wave_step, wavetable,
+            waves->mask & 1 ? waves->aux : waves->out, size);
+        // A constant increment moves monotonically until it stops rounding
+        // to a new value.
+        if (waves->from_amp != voice->amplitude_ ||
+            waves->from_f0 != voice->frequency_ || wave != voice->waveform_) {
+          waves->changed = 1;
+        }
+        waves->voice = voice + 1;
+        waves->mask >>= 1;
       }
-      // A constant increment moves monotonically until it stops rounding
-      // to a new value.
-      if (settled) {
-        settled = waves->from_amp == voice->amplitude_ &&
-            waves->from_f0 == voice->frequency_ &&
-            wave == voice->waveform_;
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+        if (waves->mask == 1) break;
       }
-      waves->voice = voice + 1;
-    } while (--count);
-    return settled;
+      next = RenderMovingWaves(waves, ready);
+    } while (next);
+#else
+    } while (waves->mask != 1);
+#endif
+    return !waves->changed;
   }
 
  private:
@@ -341,49 +340,11 @@ class ChordWavetableVoice {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
 #endif
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // The portable code below in the same order. Each constant is loaded
-    // beside the arithmetic of an earlier step.
-    static_assert(sizeof(ChordWavetableVoice) == 28 &&
-                  offsetof(Waves, frames) == 28 && offsetof(Waves, amp) == 32 &&
-                  offsetof(Waves, lowest) == 40 &&
-                  offsetof(Waves, gain_scale) == 44 &&
-                  offsetof(Waves, ratio) == 48 && offsetof(Waves, gain) == 52 &&
-                  offsetof(Waves, from_f0) == 56 &&
-                  offsetof(Waves, from_amp) == 60 &&
-                  offsetof(Waves, note) == 64 && offsetof(Waves, detune) == 68,
-                  "R3 step layout");
-    float p, q, r, s, u, frequency, amplitude;
-    __asm__ volatile(
-        "%0 = [%8+48]\n"
-        "%2 = [%8+52]\n"
-        "%3 = [%8+64]\n"
-        "%1 = [%0++=4]\n"
-        "%4 = [%8+68]\n"
-        "%5 = %1 * %3 (f) #\n%1 = [%8+40]\n"
-        "%5 = %5 * %4 (f) #\n%3 = [%2++=4]\n"
-        "%5 = fmax(%5, %1) #\n%1 = [%8+44]\n"
-        "%5 = fmin(%5, %9) #\n[%8+48] = %0\n"
-        "%6 = %5 + %5 (f) #\n%0 = [%8+12]\n"
-        "%1 = %5 * %1 (f) #\n[%8+52] = %2\n"
-        "%6 = %0 - %6 (f) #\n%4 = [%8+16]\n"
-        "%1 = %0 / %1 (f) #\n%2 = [%7+4]\n"
-        "%6 = %3 * %6 (f) #\n%0 = [%7+8]\n"
-        "%6 = %6 * %1 (f) #\n%3 = [%8+28]\n"
-        "%5 = %5 * %4 (f) #\n[%8+32] = %0\n"
-        "%5 = %5 - %2 (f) #\n[%8+56] = %2\n"
-        "%6 = %6 - %0 (f) #\n[%8+60] = %0\n"
-        "%1 = %5 / %3 (f)\n"
-        "%2 = %6 / %3 (f) #\n[%8+0] = %1\n"
-        "[%8+4] = %2\n"
-        : "=&w"(p), "=&w"(q), "=&w"(r), "=&w"(s), "=&w"(u),
-          "=&r"(frequency), "=&r"(amplitude)
-        : "w"(this), "w"(waves), "r"(kMaxFrequency) : "cc", "memory");
-#else
+    const float gain = waves->ratio[2 * 5];
     float frequency = *waves->ratio++ * waves->note;
     frequency = FiniteClamp(
-        frequency * waves->detune, waves->lowest, kMaxFrequency);
-    float amplitude = *waves->gain++ * (waves->one - 2.0f * frequency);
+        frequency * waves->detune, waves->lowest, waves->highest);
+    float amplitude = gain * (waves->one - 2.0f * frequency);
     amplitude *= waves->one / (frequency * waves->gain_scale);
     // Phase and frequency are in table samples. Scaling by 128 is exact
     // and removes two multiplications from each iteration.
@@ -391,7 +352,6 @@ class ChordWavetableVoice {
     waves->from_amp = waves->amp = amplitude_;
     waves->f0_step = (frequency * waves->period - frequency_) / waves->frames;
     waves->amp_step = (amplitude - amplitude_) / waves->frames;
-#endif
   }
 
   static inline float InterpolateWave(
@@ -482,24 +442,42 @@ class ChordWavetableVoice {
   // The waves on both sides of a moving fraction. At a resting pitch the
   // phase advances early for the next frame, so the last frame of a group
   // saves it first. A frame without waves ends the block.
-  static __attribute__((always_inline)) inline void RenderMovingWaves(
-      Waves* waves, float* __restrict out) {
+  //
+  // The next note follows as PrepareSteps would start it, as long as the
+  // frames fit its wave. Return 1 before one that needs frames of its own, and
+  // then resume with those ready. Return 0 after the last note.
+  static __attribute__((always_inline)) inline uint32_t RenderMovingWaves(
+      Waves* waves, uint32_t ready) {
     float f0, lp, d_lp, d_prev;
     // The voice, then the frames.
-    ChordWavetableVoice* v = waves->voice;
+    ChordWavetableVoice* v;
+    float* out;
+    // Short loads reach all fields from here.
+    float* center = &waves->note;
     static_assert(sizeof(ChordWavetableVoice) == 28 &&
-                  offsetof(Waves, amp) == 32 && offsetof(Waves, wave) == 36 &&
+                  offsetof(Waves, highest) == 20 &&
+                  offsetof(Waves, changed) == 24 &&
+                  offsetof(Waves, frames) == 28 && offsetof(Waves, amp) == 32 &&
+                  offsetof(Waves, wave) == 36 &&
+                  offsetof(Waves, lowest) == 40 &&
+                  offsetof(Waves, gain_scale) == 44 &&
+                  offsetof(Waves, ratio) == 48 && offsetof(Waves, mask) == 52 &&
+                  offsetof(Waves, from_f0) == 56 &&
+                  offsetof(Waves, from_amp) == 60 &&
+                  offsetof(Waves, note) == 64 && offsetof(Waves, detune) == 68 &&
                   offsetof(Waves, voice) == 72 &&
+                  offsetof(Waves, from_wave) == 80 &&
+                  offsetof(Waves, out) == 92 && offsetof(Waves, aux) == 96 &&
                   offsetof(Waves, end_wave) == 100 &&
                   offsetof(Waves, blend) == 104,
                   "R3 wave layout");
-    float p, q, r, s, u, phase, t, cutoff, period;
+    float q, r, s, u, phase, t, cutoff, period;
 #define PLAITS_WAVE_NEXT(next) \
         "%6 = %6 + %7 (f) #\n%4 = [%2+8]\n" \
         "%3 = %3 * " next " (f) #\n%0 = [%2+4]\n"
 #define PLAITS_WAVE_SAVE(next) \
         "%0 = %6 #\n%4 = [%2+8]\n" \
-        "%3 = %3 * " next " (f) #\n[%14+36] = %0\n" \
+        "%3 = %3 * " next " (f) #\n[%14+-28] = %0\n" \
         "%6 = %6 + %7 (f) #\n%0 = [%2+4]\n"
 #define PLAITS_WAVE_FRAME(n, prev, next, store, advance, peek) \
         "iff (%6 >= %15) goto .Lwave_wrap" n "%=\n" \
@@ -519,19 +497,19 @@ class ChordWavetableVoice {
         "%0 = ftoi(%6) (trunc)\n" \
         "%0 = %0 << 4 #\n%1 = [%5++=4]\n" \
         "%2 = %2 + %0\n" \
-        next " = ftof(%6) (trunc) #\n%0 = [%14+12]\n" \
+        next " = ftof(%6) (trunc) #\n%0 = [%14+-52]\n" \
         next " = %6 - " next " (f) #\n%3 = [%2+12]\n" \
         "%12 = fmin(%7, %0) #\n%4 = [%2+8]\n" \
         "%3 = %3 * " next " (f) #\n%0 = [%2+4]\n" \
-        PLAITS_WAVE_MIX(prev, next, " #\n%3 = [%14+0]\n", peek)
+        PLAITS_WAVE_MIX(prev, next, " #\n%3 = [%14+-64]\n", peek)
 #define PLAITS_WAVE_MIX(prev, next, step, peek) \
         "%4 = %4 + %3 (f) #\n%2 = [%2+0]\n" \
-        "%0 = %0 * " next " (f) #\n%3 = [%14+4]\n" \
-        "%0 = %2 + %0 (f) #\n%2 = [%14+32]\n" \
+        "%0 = %0 * " next " (f) #\n%3 = [%14+-60]\n" \
+        "%0 = %2 + %0 (f) #\n%2 = [%14+-32]\n" \
         "%4 = %4 - %0 (f)\n" \
         "%2 = %2 + %3 (f)\n" \
         "%4 = %4 * %1 (f)\n" \
-        next " = %0 + %4 (f) #\n[%14+32] = %2\n" \
+        next " = %0 + %4 (f) #\n[%14+-32] = %2\n" \
         prev " = " next " - " prev " (f)\n" \
         prev " = " prev " - %9 (f)\n" \
         prev " = " prev " * %12 (f)\n" \
@@ -543,16 +521,48 @@ class ChordWavetableVoice {
         "%4 = %4 + %2 (f)\n"
 #define PLAITS_WAVE_STORE " #\n[%13++=4] = %4\n"
     __asm__ volatile(
+        "%5 = [%14+8]\n"
+        "%2 = [%14+-16]\n"
+        "if (%0 == 0) goto .Lwave_note%=\n"
         "%0 = [%5+0]\n"
-        "%1 = [%5+4]\n"
-        "%6 = %0 #\n%2 = [%5+16]\n"
+        "goto .Lwave_run%=\n"
+        ".Lwave_note%=:\n"
+        "%0 = [%14+0]\n"
+        "%1 = [%2++=4]\n"
+        "%3 = [%14+4]\n"
+        "%6 = %1 * %0 (f) #\n%4 = [%14+-24]\n"
+        "%6 = %6 * %3 (f) #\n%0 = [%14+-44]\n"
+        "%6 = fmax(%6, %4) #\n%1 = [%2+36]\n"
+        "%6 = fmin(%6, %0) #\n%13 = [%14+-52]\n"
+        "%7 = %6 + %6 (f) #\n%3 = [%14+-20]\n"
+        "%7 = %13 - %7 (f) #\n[%14+-16] = %2\n"
+        "%3 = %6 * %3 (f) #\n%4 = [%5+4]\n"
+        "%3 = %13 / %3 (f) #\n%0 = [%5+8]\n"
+        "%7 = %1 * %7 (f) #\n%1 = [%14+-48]\n"
+        "%7 = %7 * %3 (f) #\n%2 = [%14+-36]\n"
+        "%6 = %6 * %1 (f) #\n[%14+-8] = %4\n"
+        "%6 = %6 - %4 (f) #\n[%14+-4] = %0\n"
+        "%7 = %7 - %0 (f) #\n[%14+-32] = %0\n"
+        "%6 = %6 / %2 (f) #\n%1 = [%5+12]\n"
+        "%7 = %7 / %2 (f) #\n%3 = [%14+16]\n"
+        "%8 = %4 + %6 (f) #\n%0 = [%5+0]\n"
+        "if (%8 == %4) %{\n%6 = 0\n%}\n"
+        "%2 = %6\n"
+        "%13 = %7 #\n[%14+-64] = %2\n"
+        "[%14+-60] = %13\n"
+        "if (%1 != %3) goto .Lwave_miss%=\n"
+        ".Lwave_run%=:\n"
+        "%6 = %0 #\n%1 = [%5+4]\n"
+        "%2 = [%5+16]\n"
         "%7 = %1 #\n%3 = [%5+20]\n"
         "%8 = %2 #\n%0 = [%5+24]\n"
-        "%9 = %3 #\n%4 = [%14+12]\n"
-        "%10 = %0 #\n%1 = [%14+16]\n"
-        "%12 = fmin(%7, %4) #\n%3 = [%14+0]\n"
-        "%15 = %1\n"
-        "%5 = %14 + 104\n"
+        "%9 = %3 #\n%4 = [%14+-52]\n"
+        "%10 = %0 #\n%1 = [%14+-48]\n"
+        "%12 = fmin(%7, %4) #\n%3 = [%14+-12]\n"
+        "%15 = %1 #\n%13 = [%14+28]\n"
+        "%11 = %3 #\n%0 = [%14+32]\n"
+        "%5 = %14 + 40 #\n%3 = [%14+-64]\n"
+        "if ((%11 & 1) != 0) %{\n%13 = %0\n%}\n"
         "if (%3 != 0) goto .Lwave_glide%=\n"
         "%6 = %6 + %7 (f)\n"
         ".Lwave_group%=:\n"
@@ -573,7 +583,7 @@ class ChordWavetableVoice {
         "[%13++=4] = %4\n"
         "if (%1 != 0) goto .Lwave_glide%=\n"
         "%2 = %6\n"
-        "[%14+36] = %2\n"
+        "[%14+-28] = %2\n"
         "goto .Lwave_end%=\n"
         ".Lwave_wrap4%=:\n"
         "%6 = %6 - %15 (f)\n"
@@ -594,20 +604,34 @@ class ChordWavetableVoice {
         "%6 = %6 - %15 (f)\n"
         "goto .Lwave_phase3%=\n"
         ".Lwave_end%=:\n"
-        "%5 = [%14+72]\n"
-        "%0 = %8 #\n%2 = [%14+36]\n"
-        "%1 = %9 #\n%3 = [%14+32]\n"
-        "%4 = %10 #\n[%5+0] = %2\n"
-        "%2 = %7 #\n[%5+8] = %3\n"
+        "%5 = [%14+8]\n"
+        "%0 = %8 #\n%2 = [%14+-28]\n"
+        "%1 = %9 #\n%3 = [%14+-32]\n"
+        "%4 = %10 #\n%13 = [%14+-8]\n"
+        "%2 = %7 #\n[%5+0] = %2\n"
+        "%7 = %7 ^ %13 #\n[%5+8] = %3\n"
+        "%11 = %3 #\n%13 = [%14+-4]\n"
         "[%5+4] = %2\n"
-        "%2 = [%14+100]\n"
-        "[%5+12] = %2\n"
-        "[%5+16] = %0\n"
-        "[%5+20] = %1\n"
-        "[%5+24] = %4\n"
-        : "=&w"(p), "=&w"(q), "=&w"(r), "=&w"(s), "=&w"(u), "+&w"(v),
+        "%11 = %11 ^ %13 #\n%13 = [%14+-40]\n"
+        "%7 = %7 | %11 #\n[%5+16] = %0\n"
+        "%7 = %7 | %13 #\n%0 = [%14+-12]\n"
+        "%3 = %7 #\n%2 = [%14+36]\n"
+        "%0 = %0 >> 1 #\n[%5+20] = %1\n"
+        "%5 = %5 + 28 #\n[%5+24] = %4\n"
+        "[%5+-16] = %2\n"
+        "[%14+-40] = %3\n"
+        "[%14+8] = %5\n"
+        "[%14+-12] = %0\n"
+        "%2 = [%14+-16]\n"
+        "if (%0 != 1) goto .Lwave_note%=\n"
+        "%0 = 0\n"
+        "goto .Lwave_out%=\n"
+        ".Lwave_miss%=:\n"
+        "%0 = 1\n"
+        ".Lwave_out%=:\n"
+        : "+&w"(ready), "=&w"(q), "=&w"(r), "=&w"(s), "=&w"(u), "=&w"(v),
           "=&r"(phase), "=&r"(f0), "=&r"(lp), "=&r"(d_lp), "=&r"(d_prev),
-          "=&r"(t), "=&r"(cutoff), "+&w"(out), "+&w"(waves), "=&r"(period)
+          "=&r"(t), "=&r"(cutoff), "=&w"(out), "+&w"(center), "=&r"(period)
         : : "cc", "memory");
 #undef PLAITS_WAVE_STORE
 #undef PLAITS_WAVE_FRAME
@@ -615,6 +639,7 @@ class ChordWavetableVoice {
 #undef PLAITS_WAVE_MIX
 #undef PLAITS_WAVE_SAVE
 #undef PLAITS_WAVE_NEXT
+    return ready;
   }
 
   // The same two waves with all ramps at rest.
@@ -805,6 +830,7 @@ class ChordEngine : public Engine {
   uint8_t settled_divide_;
   float note_;
   float f0_;
+  // SmoothAndSet takes these two together.
   float morph_lp_;
   float timbre_lp_;
   

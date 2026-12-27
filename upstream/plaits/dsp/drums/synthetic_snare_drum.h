@@ -177,10 +177,9 @@ class SyntheticSnareDrum {
     float quarter = 0.25f, fold = 1.3f * 0.25f, threshold = 0.03f;
     float gain_a = 0.60f * 2.0f, gain_b = 0.25f * 2.0f;
     float lp_g = drum_lp_.g, lp_gi = drum_lp_.gi;
-    KeepValue(reset_step, first_reset, fm_gain, ratio, one, offset);
-    KeepValue(quarter, fold, threshold, gain_a, gain_b, lp_g, lp_gi);
-    KeepValue(f0, drum_decay, snare_decay, fm_decay);
-    KeepValue(drum_level, snare_level);
+    KeepValue(fold, f0, lp_g, reset_step, offset, fm_decay, ratio, quarter,
+        gain_b, one, lp_gi, drum_decay, threshold, gain_a, drum_level,
+        first_reset, snare_level, fm_gain, snare_decay);
     float phase_a = phase_[0], phase_b = phase_[1];
     float drum_amplitude = drum_amplitude_;
     float snare_amplitude = snare_amplitude_;
@@ -208,16 +207,35 @@ class SyntheticSnareDrum {
         ResetPhases(reset_noise_amount > 0.1f, reset_step, previous_a,
             previous_b, &phase_a, &phase_b);
       }
-      const float a = FiniteMin(phase_a, one - phase_a) - fold;
-      const float b = FiniteMin(phase_b, one - phase_b) - fold;
-      float drum = a / (quarter + __builtin_fabsf(a)) * gain_a - offset;
-      drum += b / (quarter + __builtin_fabsf(b)) * gain_b;
-      drum *= drum_amplitude * drum_level;
-      const float lp = (lp_g * drum + low) * lp_gi;
-      low = lp_g * (drum - lp) + lp;
+      float a = one - phase_a;
+      float b = one - phase_b;
+      a = FiniteMin(phase_a, a);
+      b = FiniteMin(phase_b, b);
+      a -= fold;
+      float da = quarter + __builtin_fabsf(a);
+      b -= fold;
+      float db = quarter + __builtin_fabsf(b);
+      a /= da;
+      b /= db;
+      a *= gain_a;
+      b *= gain_b;
+      a -= offset;
+      float level = drum_amplitude * drum_level;
+      a += b;
+      a *= level;
+      float lp = lp_g * a;
+      lp += low;
+      lp *= lp_gi;
+      low = a - lp;
+      low *= lp_g;
+      low += lp;
       // It's a snare, it's a drum, it's a snare drum.
-      *out = *out * (snare_amplitude + fm) * snare_level + lp;
-      ++out;
+      float open = snare_amplitude + fm;
+      float noise = *out;
+      noise *= open;
+      noise *= snare_level;
+      noise += lp;
+      *out++ = noise;
     };
     // Below the threshold the drum decays on every other sample, counted
     // from the end of the call. While the snare is held it decays by one.

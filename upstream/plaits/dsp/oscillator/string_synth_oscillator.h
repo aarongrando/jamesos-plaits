@@ -169,6 +169,25 @@ class StringSynthOscillator {
   }
 #endif
 
+  // An empty channel, before the first note.
+  static __attribute__((noinline)) void Clear(float* to, size_t n) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    for (; n >= 2 * kRampSize; n -= 2 * kRampSize) {
+#pragma clang loop unroll(full)
+      for (size_t i = 0; i < 2 * kRampSize; ++i) to[i] = 0.0f;
+      to += 2 * kRampSize;
+    }
+    if (n >= kRampSize) {
+#pragma clang loop unroll(full)
+      for (size_t i = 0; i < kRampSize; ++i) to[i] = 0.0f;
+      to += kRampSize;
+      n -= kRampSize;
+    }
+#pragma clang loop unroll(disable)
+#endif
+    for (; n; --n) *to++ = 0.0f;
+  }
+
   __attribute__((noinline)) void RenderSettled(
       float* out, size_t size, bool first = false) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
@@ -186,13 +205,7 @@ class StringSynthOscillator {
       if (saws == 4 && !(size & 3) && c_ != 0.0f && d_ != 0.0f) {
         saws = 5;
       } else {
-        float* p = out;
-        size_t n = size;
-        for (; n >= kRampSize; n -= kRampSize) {
-#pragma clang loop unroll(full)
-          for (size_t i = 0; i < kRampSize; ++i) *p++ = 0.0f;
-        }
-        for (; n; --n) *p++ = 0.0f;
+        Clear(out, size);
       }
     }
     if (__builtin_expect(saws != 0, 1)) {
@@ -1134,110 +1147,21 @@ class StringSynthOscillator {
         "[--sp] = {%[end]}\n"
         "[--sp] = {%[g]}\n"
         "%[four] = 0x3F000000\n"
-        "%[k] = %[rest]\n"
-        ".Lstring_note%=:\n"
-        "%[rest] = %[k] #\n%[z] = [%[k]+0]\n"
-        "%[x] = [%[g]+28]\n"
-        "%[f] = %[z] #\n%[w] = [%[k]+4]\n"
-        "iff (%[z] > %[four]) goto .Lstring_shift%=\n"
-        "%[df] = %[w] ^ %[x] #\n%[u] = [%[k]+8]\n"
-        "if (%[df] != 0) goto .Lstring_miss%=\n"
-        "%[now] = [%[u]+12]\n"
-        "%[z] = [%[g]+32]\n"
-        "%[x] = [%[u]+16]\n"
-        "%[df] = %[now] ^ %[z] #\n%[w] = [%[g]+36]\n"
-        "%[now] = [%[u]+20]\n"
-        "%[y] = %[x] ^ %[w] #\n%[z] = [%[g]+40]\n"
-        "%[df] = %[df] | %[y] #\n%[x] = [%[u]+24]\n"
-        "%[y] = %[now] ^ %[z] #\n%[w] = [%[g]+44]\n"
-        "%[df] = %[df] | %[y]\n"
-        "%[y] = %[x] ^ %[w]\n"
-        "%[df] = %[df] | %[y]\n"
-        "if (%[df] != 0) goto .Lstring_other%=\n"
-        ".Lstring_ready%=:\n"
-        "%[y] = %[f] #\n%[w] = [%[u]+8]\n"
-        "%[df] = 0 #\n%[x] = [%[g]+48]\n"
-        "%[f] = %[w] #\n%[z] = [%[u]+0]\n"
-        "if (%[y] != %[w]) %{\n"
-        "%[y] = %[y] - %[w] (f)\n"
-        "%[four] = 0x41400000\n"
-        "%[df] = %[y] / %[four] (f)\n"
-        "%[y] = %[f] + %[df] (f)\n"
-        "%}\n"
-        "if (%[y] == %[f]) %{\n%[df] = 0\n%}\n"
-        "%[phase] = %[z] #\n%[k] = [sp+8]\n"
-        "%[z] = ftoi(%[z]) (trunc) #\n%[now] = [%[u]+4]\n"
-        "%[out] = %[rest] #\n[sp+0] = %[u]\n"
-        "%[four] = 0x40800000\n"
-        "%[z] = %[z] << 4 #\n%[out] = [%[out]+12]\n"
-        "%[k] = %[k] + %[z]\n"
-        "%[now] = %[now] + %[now] (f)\n"
-        "%[g] = %[g] + 52 #\n%[w] = [%[k]+12]\n"
-        "%[end] = %[out] + 48\n"
-        "%[edge] = %[w]\n"
-        "if (%[x] != 4) goto .Lstring_faded%=\n"
-        "if (%[df] == 0) goto .Lstring_GAIN_top%=\n"
-        PLAITS_STRING_LOOP4(GLIDE)
-        // Every gain left out must stay too small to matter.
-        ".Lstring_faded%=:\n"
-        "if (%[x] == 0) goto .Lstring_plain%=\n"
-        "%[y] = 0x25000000 #\n%[z] = [sp+0]\n"
-        "%[w] = [%[z]+12]\n"
-        "%[z] = [%[z]+4]\n"
-        "ifs (%[w] <= 0) goto .Lstring_plain%=\n"
-        "%[z] = %[z] << 1\n"
-        "if (%[z] < %[y]) goto .Lstring_plain%=\n"
-        "if (%[x] == 3) goto .Lstring_three%=\n"
-        "if (%[df] != 0) goto .Lstring_GLIDE2_top%=\n"
-        PLAITS_STRING_LOOP4(PAIR)
-        ".Lstring_PAIR_edge%=:\n"
-        PLAITS_STRING_PAIR_EDGE
-        "if (%[df] != 0) goto .Lstring_GLIDE2_rejoin%=\n"
-        PLAITS_STRING_REJOIN4(PAIR, "z")
-        PLAITS_STRING_PAIR_BLEP
-        PLAITS_STRING_LOOP2(GLIDE2)
-        PLAITS_STRING_REJOIN2(GLIDE2, "z")
-        ".Lstring_three%=:\n"
-        "if (%[df] != 0) goto .Lstring_GLIDE3_top%=\n"
-        PLAITS_STRING_LOOP4(TRIO)
-        ".Lstring_TRIO_edge%=:\n"
-        PLAITS_STRING_TRIO_EDGE
-        "if (%[df] != 0) goto .Lstring_GLIDE3_rejoin%=\n"
-        PLAITS_STRING_REJOIN4(TRIO, "u")
-        PLAITS_STRING_LOOP2(GLIDE3)
-        PLAITS_STRING_REJOIN2(GLIDE3, "u")
+        "goto .Lstring_first%=\n"
+        // The jump table only reaches forward.
         ".Lstring_GAIN_edge%=:\n"
         PLAITS_STRING_GAIN_EDGE
         "if (%[df] != 0) goto .Lstring_GLIDE_rejoin%=\n"
         PLAITS_STRING_REJOIN12(GAIN, "u", 9002)
         ".Lstring_GLIDE_rejoin%=:\n"
         PLAITS_STRING_REJOIN4(GLIDE, "u")
-        PLAITS_STRING_LOOP12(GAIN)
-        // The four gains to save follow the ramp, or the part of it in use.
-        ".Lstring_done%=:\n"
-        "%[four] = 0x3F000000 #\n%[u] = [%[g]+0]\n"
-        "%[now] = %[now] * %[four] (f) #\n%[z] = [%[g]+4]\n"
-        "%[y] = 0 #\n%[x] = [sp+0]\n"
-        "%[now] = %[now] + %[y] (f) #\n%[w] = [%[g]+8]\n"
-        "%[k] = %[rest] #\n[%[x]+12] = %[u]\n"
-        "%[k] = %[k] + 16 #\n%[u] = [%[g]+12]\n"
-        "%[z] = %[phase] #\n[%[x]+16] = %[z]\n"
-        "%[w] = %[f] #\n[%[x]+20] = %[w]\n"
-        "[%[x]+0] = %[z]\n"
-        "[%[x]+4] = %[now]\n"
-        "%[y] = %[df] #\n%[z] = [sp+12]\n"
-        "[%[x]+8] = %[w]\n"
-        "%[z] = %[z] | %[y] #\n%[g] = [sp+16]\n"
-        "[%[x]+24] = %[u]\n"
-        "%[y] = %[k] #\n%[w] = [sp+4]\n"
-        "[sp+12] = %[z]\n"
-        "if (%[y] != %[w]) goto .Lstring_note%=\n"
-        "%[u] = 0\n"
-        "goto .Lstring_quit%=\n"
-        // The same gain from another start, or another gain.
-        ".Lstring_other%=:\n"
+        // The first note always lays out a ramp.
+        ".Lstring_first%=:\n"
         "%[k] = %[rest]\n"
+        "%[z] = [%[k]+0]\n"
         "%[w] = [%[k]+4]\n"
+        "%[f] = %[z] #\n%[u] = [%[k]+8]\n"
+        "iff (%[z] > %[four]) goto .Lstring_shift%=\n"
         ".Lstring_miss%=:\n"
         "[--sp] = {%[rest]}\n"
         "[--sp] = {%[u]}\n"
@@ -1296,13 +1220,115 @@ class StringSynthOscillator {
         "%[y] = %[y] | %[u] #\n[%[z]+8] = %[k]\n"
         "%[x] = %[x] ^ %[w] #\n[%[z]+12] = %[w]\n"
         "%[y] = %[y] | %[x] #\n%[x] = [sp+20]\n"
-        // A first gain that ends at zero could change the sign of a zero sum.
-        "if (%[df] == 4) goto .Lramp_moved%=\n"
-        "ifs (%[now] <= 0) goto .Lramp_small%=\n"
+        "if (%[df] != 4) goto .Lramp_few%=\n"
         ".Lramp_moved%=:\n"
         "%[x] = %[x] | %[y]\n"
         "[sp+20] = %[x]\n"
-        "goto .Lramp_end%=\n"
+        ".Lramp_end%=:\n"
+        "%[x] = %[df]\n"
+        "{%[u]} = [sp++]\n"
+        "{%[rest]} = [sp++]\n"
+        "%[k] = %[rest] #\n[%[g]+48] = %[x]\n"
+        "[sp+0] = %[u]\n"
+        "%[z] = [%[u]+0]\n"
+        "%[w] = [%[u]+8]\n"
+        ".Lstring_ready%=:\n"
+        "%[y] = %[f] #\n%[out] = [%[k]+12]\n"
+        "%[df] = 0 #\n%[k] = [sp+8]\n"
+        "%[f] = %[w] #\n%[x] = [%[g]+48]\n"
+        "if (%[y] != %[w]) %{\n"
+        "%[y] = %[y] - %[w] (f)\n"
+        "%[four] = 0x41400000\n"
+        "%[df] = %[y] / %[four] (f)\n"
+        "%[y] = %[f] + %[df] (f)\n"
+        "%}\n"
+        "%[phase] = %[z] #\n%[now] = [%[u]+4]\n"
+        "%[z] = ftoi(%[z]) (trunc)\n"
+        "%[end] = %[out] + 48\n"
+        "%[four] = 0x40800000\n"
+        "%[z] = %[z] << 4\n"
+        "%[k] = %[k] + %[z]\n"
+        "%[now] = %[now] + %[now] (f) #\n%[w] = [%[k]+12]\n"
+        "%[g] = %[g] + 52\n"
+        "%[edge] = %[w]\n"
+        "if (%[x] != 4) goto .Lstring_faded%=\n"
+        "if (%[y] != %[f]) goto .Lstring_GLIDE_top%=\n"
+        // The step can still be too small to change the pitch.
+        "%[df] = 0\n"
+        PLAITS_STRING_LOOP12(GAIN)
+        // The four gains to save follow the ramp, or the part of it in use.
+        ".Lstring_done%=:\n"
+        "%[four] = 0x3F000000 #\n%[u] = [%[g]+0]\n"
+        "%[now] = %[now] * %[four] (f) #\n%[z] = [%[g]+4]\n"
+        "%[y] = 0 #\n%[x] = [sp+0]\n"
+        "%[now] = %[now] + %[y] (f) #\n%[w] = [%[g]+8]\n"
+        "%[k] = %[rest] #\n[%[x]+12] = %[u]\n"
+        "%[z] = %[phase] #\n[%[x]+16] = %[z]\n"
+        "%[w] = %[f] #\n[%[x]+20] = %[w]\n"
+        "%[k] = %[k] + 16 #\n[%[x]+0] = %[z]\n"
+        "%[rest] = %[k] #\n[%[x]+8] = %[w]\n"
+        "%[u] = [%[g]+12]\n"
+        "%[w] = [sp+4]\n"
+        "if (%[df] != 0) %{\n[sp+12] = %[x]\n%}\n"
+        "if (%[k] == %[w]) goto .Lstring_last%=\n"
+        // The next note. The last two values are saved on the way.
+        "%[z] = [%[k]+0]\n"
+        "%[g] = [sp+16]\n"
+        "%[f] = %[z] #\n[%[x]+4] = %[now]\n"
+        "%[w] = [%[k]+4]\n"
+        "[%[x]+24] = %[u]\n"
+        "%[x] = [%[g]+28]\n"
+        "iff (%[z] > %[four]) goto .Lstring_shift%=\n"
+        "%[df] = %[w] ^ %[x] #\n%[u] = [%[k]+8]\n"
+        "if (%[df] != 0) goto .Lstring_miss%=\n"
+        "%[now] = [%[u]+12]\n"
+        "%[z] = [%[g]+32]\n"
+        "%[x] = [%[u]+16]\n"
+        "%[df] = %[now] ^ %[z] #\n%[w] = [%[g]+36]\n"
+        "%[now] = [%[u]+20]\n"
+        "%[y] = %[x] ^ %[w] #\n%[z] = [%[g]+40]\n"
+        "%[df] = %[df] | %[y] #\n%[x] = [%[u]+24]\n"
+        "%[y] = %[now] ^ %[z] #\n%[w] = [%[g]+44]\n"
+        "%[df] = %[df] | %[y] #\n[sp+0] = %[u]\n"
+        "%[y] = %[x] ^ %[w] #\n%[z] = [%[u]+0]\n"
+        "%[df] = %[df] | %[y] #\n%[w] = [%[u]+8]\n"
+        "if (%[df] == 0) goto .Lstring_ready%=\n"
+        // The same gain from another start.
+        "%[w] = [%[k]+4]\n"
+        "goto .Lstring_miss%=\n"
+        PLAITS_STRING_LOOP4(GLIDE)
+        // Every gain left out must stay too small to matter.
+        ".Lstring_faded%=:\n"
+        "if (%[y] == %[f]) %{\n%[df] = 0\n%}\n"
+        "if (%[x] == 0) goto .Lstring_plain%=\n"
+        "%[y] = 0x25000000 #\n%[z] = [sp+0]\n"
+        "%[w] = [%[z]+12]\n"
+        "%[z] = [%[z]+4]\n"
+        "ifs (%[w] <= 0) goto .Lstring_plain%=\n"
+        "%[z] = %[z] << 1\n"
+        "if (%[z] < %[y]) goto .Lstring_plain%=\n"
+        "if (%[x] == 3) goto .Lstring_three%=\n"
+        "if (%[df] != 0) goto .Lstring_GLIDE2_top%=\n"
+        PLAITS_STRING_LOOP4(PAIR)
+        ".Lstring_PAIR_edge%=:\n"
+        PLAITS_STRING_PAIR_EDGE
+        "if (%[df] != 0) goto .Lstring_GLIDE2_rejoin%=\n"
+        PLAITS_STRING_REJOIN4(PAIR, "z")
+        PLAITS_STRING_PAIR_BLEP
+        PLAITS_STRING_LOOP2(GLIDE2)
+        PLAITS_STRING_REJOIN2(GLIDE2, "z")
+        ".Lstring_three%=:\n"
+        "if (%[df] != 0) goto .Lstring_GLIDE3_top%=\n"
+        PLAITS_STRING_LOOP4(TRIO)
+        ".Lstring_TRIO_edge%=:\n"
+        PLAITS_STRING_TRIO_EDGE
+        "if (%[df] != 0) goto .Lstring_GLIDE3_rejoin%=\n"
+        PLAITS_STRING_REJOIN4(TRIO, "u")
+        PLAITS_STRING_LOOP2(GLIDE3)
+        PLAITS_STRING_REJOIN2(GLIDE3, "u")
+        // A first gain that ends at zero could change the sign of a zero sum.
+        ".Lramp_few%=:\n"
+        "ifs (%[now] > 0) goto .Lramp_moved%=\n"
         ".Lramp_small%=:\n"
         "%[df] = 0\n"
         "goto .Lramp_end%=\n"
@@ -1367,12 +1393,6 @@ class StringSynthOscillator {
         "if (%[x] == 4) goto .Lramp_ready4%=\n"
         "if (%[x] == 3) goto .Lramp_ready3%=\n"
         "goto .Lramp_ready2%=\n"
-        ".Lramp_end%=:\n"
-        "%[x] = %[df]\n"
-        "{%[u]} = [sp++]\n"
-        "{%[rest]} = [sp++]\n"
-        "[%[g]+48] = %[x]\n"
-        "goto .Lstring_ready%=\n"
         // Move down by octaves. These levels are for this note alone.
         ".Lstring_shift%=:\n"
         "%[z] = %[g] + 16 #\n%[x] = [%[g]+0]\n"
@@ -1405,6 +1425,11 @@ class StringSynthOscillator {
         "goto .Lstring_quit%=\n"
         ".Lstring_TRIO_zero%=:\n"
         "%[u] = 3\n"
+        "goto .Lstring_quit%=\n"
+        ".Lstring_last%=:\n"
+        "[%[x]+4] = %[now]\n"
+        "[%[x]+24] = %[u]\n"
+        "%[u] = 0\n"
         "goto .Lstring_quit%=\n"
         ".Lstring_plain%=:\n"
         "%[u] = 1\n"
