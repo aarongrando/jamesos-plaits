@@ -10887,7 +10887,7 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR void CenterWave(int64_t* x) {
 
 // Remove the mean of the source wave, scale its peak to 1024, sum it, then
 // center the result and round it.
-static FM1_PLAITS_RESOURCE_INIT_ATTR void IntegrateWave(
+static FM1_PLAITS_RESOURCE_INIT_ATTR bool IntegrateWave(
     int64_t* x, int16_t* out) {
   CenterWave(x);
   int64_t peak = 0;
@@ -10899,22 +10899,27 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR void IntegrateWave(
     x[n] = sum += v;
   }
   CenterWave(x);
+  // Drop the same low bits from numerator and divisor for a 32-bit divide.
+  // A 17-bit divisor and a 15-bit result fit. Truncating the divisor can
+  // only raise the quotient, and by at most one. Check the full product.
+  const int64_t unit = peak * 2;
+  uint32_t high = static_cast<uint32_t>(unit >> 16);
+  if (!high) return false;
+  uint32_t shift = 0;
+  for (; high > 1; high >>= 1) ++shift;
+  const uint32_t divisor = static_cast<uint32_t>(unit >> shift);
   for (uint32_t n = 0; n < 128u; ++n) {
     const int64_t v = x[n];
     // The original rounds one near tie down that the float32 sine table
     // places just above the middle. Raise the threshold by 1/8192.
-    int64_t rest = (Negative(v) ? -v : v) * 2048 + peak - (peak >> 12);
-    int32_t value = 0;
-    for (uint32_t bit = 15; bit-- > 0;) {
-      const int64_t next = rest - (peak << (bit + 1u));
-      value *= 2;
-      if (!Negative(next)) {
-        rest = next;
-        ++value;
-      }
-    }
+    const int64_t rest = (Negative(v) ? -v : v) * 2048 + peak - (peak >> 12);
+    const uint32_t top =
+        static_cast<uint32_t>(static_cast<uint64_t>(rest) >> shift);
+    int32_t value = static_cast<int32_t>(top / divisor);
+    if (Negative(rest - unit * value)) --value;
     out[(n + 4u) & 127u] = Negative(v) ? -value : value;
   }
+  return true;
 }
 #endif  // FM1_PLAITS_PACK_WAVES
 
@@ -10923,7 +10928,6 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR void IntegrateWave(
 #if FM1_PLAITS_PACK_WAVES
 extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
     uint32_t *crc32_out) {
-  using fm1_plaits_wavepack::crc32_sample;
   int16_t* const waves = plaits::wav_integrated_waves;
 #if FM1_PLAITS_PACK_SINE
   // The recalculated waves read the finished sine table.
@@ -10965,15 +10969,12 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
             source[(k << fast) & mask]) * (1 << 24);
       }
       if (row < 176u) plaits::AddWaveFormula(x, row);
-      plaits::IntegrateWave(x, dst);
+      if (!plaits::IntegrateWave(x, dst)) return 0;
     }
     for (uint32_t k = 0; k < 4u; ++k) dst[128 + k] = dst[k];
   }
-  uint32_t crc = 0xffffffffu;
-  for (uint32_t i = 0; i < FM1_PLAITS_WAVE_SAMPLE_COUNT; ++i) {
-    crc = crc32_sample(crc, waves[i]);
-  }
-  crc ^= 0xffffffffu;
+  const uint32_t crc = fm1_plaits_wavepack::wave_crc32(
+      waves, FM1_PLAITS_WAVE_SAMPLE_COUNT);
   if (crc32_out) *crc32_out = crc;
   if (crc != FM1_PLAITS_WAVES_PACKED_CRC32) return 0;
 #if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE

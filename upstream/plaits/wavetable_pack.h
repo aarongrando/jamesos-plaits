@@ -227,17 +227,25 @@ static inline FM1_PLAITS_RESOURCE_INIT_ATTR bool decode_waves(
   return !reader.remaining && !reader.bits;
 }
 
-static inline FM1_PLAITS_RESOURCE_INIT_ATTR uint32_t crc32_sample(
-    uint32_t crc, int16_t sample) {
-  const uint16_t bits = (uint16_t)sample;
-  const uint8_t bytes[2] = {(uint8_t)bits, (uint8_t)(bits >> 8)};
-  for (uint32_t b = 0; b < 2u; ++b) {
-    crc ^= bytes[b];
-    for (uint32_t bit = 0; bit < 8u; ++bit) {
-      crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+// Construct the byte table after the last wave, so the compiler can
+// reuse its scratch space. The sample order is always low byte first.
+static inline __attribute__((always_inline)) uint32_t wave_crc32(
+    const int16_t* samples, uint32_t count) {
+  uint32_t table[256];
+  for (uint32_t i = 0; i < 256; ++i) {
+    uint32_t v = i;
+    for (uint32_t bit = 0; bit < 8; ++bit) {
+      v = (v >> 1) ^ (0xedb88320u & (0u - (v & 1u)));
     }
+    table[i] = v;
   }
-  return crc;
+  uint32_t crc = 0xffffffffu;
+  for (uint32_t i = 0; i < count; ++i) {
+    crc ^= static_cast<uint16_t>(samples[i]);
+    crc = (crc >> 8) ^ table[crc & 255u];
+    crc = (crc >> 8) ^ table[crc & 255u];
+  }
+  return crc ^ 0xffffffffu;
 }
 
 }  // namespace fm1_plaits_wavepack

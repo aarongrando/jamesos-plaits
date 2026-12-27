@@ -239,6 +239,9 @@ def normalize(x: list[int]) -> list[int]:
     mean = sum(x) >> 7
     x = [v - mean for v in x]
     peak = max(map(abs, x))
+    # The boot divider takes the upper 17 bits of twice the peak.
+    if not 2**16 <= peak * 2 < 2**48:
+        raise ValueError("wave peak outside the boot divider range")
     y, total = [], 0
     for v in x:
         total += v
