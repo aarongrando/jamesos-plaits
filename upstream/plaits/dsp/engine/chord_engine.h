@@ -479,16 +479,45 @@ class ChordWavetableVoice {
         "%0 = %6 #\n%4 = [%2+8]\n" \
         "%3 = %3 * " next " (f) #\n[%14+-28] = %0\n" \
         "%6 = %6 + %7 (f) #\n%0 = [%2+4]\n"
-#define PLAITS_WAVE_FRAME(n, prev, next, store, advance, peek) \
+// Each frame looks up the cell of the next one while its filters run, so that
+// no load waits for its address.
+#define PLAITS_WAVE_LOOK(n, first, second, third) \
         "iff (%6 >= %15) goto .Lwave_wrap" n "%=\n" \
         ".Lwave_phase" n "%=:\n" \
+        first \
         "%0 = ftoi(%6) (trunc) #\n%2 = [%5++=4]\n" \
-        "%0 = %0 << 4" store \
-        "%2 = %2 + %0 #\n%1 = [%5++=4]\n" \
-        next " = ftof(%6) (trunc)\n" \
+        second \
+        "%0 = %0 << 4\n" \
+        third \
+        "%2 = %2 + %0\n"
+#define PLAITS_WAVE_READ(prev, next, store, advance) \
+        next " = ftof(%6) (trunc)" store \
         next " = %6 - " next " (f) #\n%3 = [%2+12]\n" \
         advance(next) \
-        PLAITS_WAVE_MIX(prev, next, "\n", peek)
+        "%4 = %4 + %3 (f) #\n%2 = [%2+0]\n" \
+        "%0 = %0 * " next " (f) #\n%3 = [%14+-60]\n" \
+        "%0 = %2 + %0 (f) #\n%2 = [%14+-32]\n" \
+        "%4 = %4 - %0 (f) #\n%1 = [%5++=4]\n" \
+        "%3 = %2 + %3 (f)\n" \
+        "%4 = %4 * %1 (f)\n" \
+        next " = %0 + %4 (f) #\n[%14+-32] = %3\n"
+#define PLAITS_WAVE_A(prev, next) prev " = " next " - " prev " (f)\n"
+#define PLAITS_WAVE_B(prev, next) prev " = " prev " - %9 (f)\n"
+#define PLAITS_WAVE_C(prev, next) prev " = " prev " * %12 (f)\n"
+#define PLAITS_WAVE_FILTER(prev, next) \
+        "%9 = %9 + " prev " (f)\n" \
+        prev " = %9 - %8 (f) #\n%4 = [%13+0]\n" \
+        prev " = " prev " * %12 (f)\n" \
+        "%8 = %8 + " prev " (f)\n" \
+        "%3 = %3 * %8 (f)\n" \
+        "%4 = %4 + %3 (f)\n"
+#define PLAITS_WAVE_REST(n, prev, next) \
+        PLAITS_WAVE_LOOK(n, PLAITS_WAVE_A(prev, next), \
+                         PLAITS_WAVE_B(prev, next), PLAITS_WAVE_C(prev, next)) \
+        PLAITS_WAVE_FILTER(prev, next)
+#define PLAITS_WAVE_FRAME(n, prev, next, store) \
+        PLAITS_WAVE_READ(prev, next, store, PLAITS_WAVE_NEXT) \
+        PLAITS_WAVE_REST(n, prev, next)
 #define PLAITS_WAVE_GLIDE(n, prev, next, store, peek) \
         "%7 = %7 + %3 (f)" store \
         "%6 = %6 + %7 (f) #\n%2 = [%5++=4]\n" \
@@ -565,17 +594,17 @@ class ChordWavetableVoice {
         "if ((%11 & 1) != 0) %{\n%13 = %0\n%}\n"
         "if (%3 != 0) goto .Lwave_glide%=\n"
         "%6 = %6 + %7 (f)\n"
+        PLAITS_WAVE_LOOK("0", "", "", "")
         ".Lwave_group%=:\n"
-        PLAITS_WAVE_FRAME("0", "%10", "%11", "\n", PLAITS_WAVE_NEXT, "\n")
-        PLAITS_WAVE_FRAME("1", "%11", "%10", PLAITS_WAVE_STORE,
-                          PLAITS_WAVE_NEXT, "\n")
-        PLAITS_WAVE_FRAME("2", "%10", "%11", PLAITS_WAVE_STORE,
-                          PLAITS_WAVE_NEXT, "\n")
-        PLAITS_WAVE_FRAME("3", "%11", "%10", PLAITS_WAVE_STORE,
-                          PLAITS_WAVE_SAVE, " #\n%1 = [%5+0]\n")
+        PLAITS_WAVE_FRAME("1", "%10", "%11", "\n")
+        PLAITS_WAVE_FRAME("2", "%11", "%10", PLAITS_WAVE_STORE)
+        PLAITS_WAVE_FRAME("3", "%10", "%11", PLAITS_WAVE_STORE)
+        PLAITS_WAVE_READ("%11", "%10", PLAITS_WAVE_STORE, PLAITS_WAVE_SAVE)
+        "%1 = [%5+0]\n"
+        "if (%1 == 0) goto .Lwave_last%=\n"
+        PLAITS_WAVE_REST("6", "%11", "%10")
         "[%13++=4] = %4\n"
-        "if (%1 != 0) goto .Lwave_group%=\n"
-        "goto .Lwave_end%=\n"
+        "goto .Lwave_group%=\n"
         ".Lwave_glide%=:\n"
         PLAITS_WAVE_GLIDE("4", "%10", "%11", "\n", "\n")
         PLAITS_WAVE_GLIDE("5", "%11", "%10", PLAITS_WAVE_STORE,
@@ -594,6 +623,9 @@ class ChordWavetableVoice {
         ".Lwave_wrap0%=:\n"
         "%6 = %6 - %15 (f)\n"
         "goto .Lwave_phase0%=\n"
+        ".Lwave_wrap6%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase6%=\n"
         ".Lwave_wrap1%=:\n"
         "%6 = %6 - %15 (f)\n"
         "goto .Lwave_phase1%=\n"
@@ -603,6 +635,10 @@ class ChordWavetableVoice {
         ".Lwave_wrap3%=:\n"
         "%6 = %6 - %15 (f)\n"
         "goto .Lwave_phase3%=\n"
+        ".Lwave_last%=:\n"
+        PLAITS_WAVE_A("%11", "%10") PLAITS_WAVE_B("%11", "%10")
+        PLAITS_WAVE_C("%11", "%10") PLAITS_WAVE_FILTER("%11", "%10")
+        "[%13++=4] = %4\n"
         ".Lwave_end%=:\n"
         "%5 = [%14+8]\n"
         "%0 = %8 #\n%2 = [%14+-28]\n"
@@ -617,8 +653,8 @@ class ChordWavetableVoice {
         "%7 = %7 | %13 #\n%0 = [%14+-12]\n"
         "%3 = %7 #\n%2 = [%14+36]\n"
         "%0 = %0 >> 1 #\n[%5+20] = %1\n"
+        "[%5+12] = %2\n"
         "%5 = %5 + 28 #\n[%5+24] = %4\n"
-        "[%5+-16] = %2\n"
         "[%14+-40] = %3\n"
         "[%14+8] = %5\n"
         "[%14+-12] = %0\n"
@@ -635,6 +671,13 @@ class ChordWavetableVoice {
         : : "cc", "memory");
 #undef PLAITS_WAVE_STORE
 #undef PLAITS_WAVE_FRAME
+#undef PLAITS_WAVE_REST
+#undef PLAITS_WAVE_FILTER
+#undef PLAITS_WAVE_C
+#undef PLAITS_WAVE_B
+#undef PLAITS_WAVE_A
+#undef PLAITS_WAVE_READ
+#undef PLAITS_WAVE_LOOK
 #undef PLAITS_WAVE_GLIDE
 #undef PLAITS_WAVE_MIX
 #undef PLAITS_WAVE_SAVE
@@ -724,27 +767,34 @@ class ChordWavetableVoice {
     float lp = lp_, d_lp = diff_lp_, d_prev = diff_previous_;
     size /= kFirstWaveFrames;
     float p, r, u, next, t;
+// The cell of the following frame is found while the filters run, so that no
+// load waits for its address.
 #define PLAITS_WAVE_FRAME(n, phase, following, prev, next, store) \
-        "iff (" phase " >= %14) goto .Lfirst_wrap" n "%=\n" \
-        ".Lfirst_phase" n "%=:\n" \
-        "%0 = ftoi(" phase ") (trunc)" store \
-        "%0 = %0 << 4\n" \
-        "%1 = %13 + %0\n" \
         next " = ftof(" phase ") (trunc) #\n%0 = [%1+0]\n" \
         next " = " phase " - " next " (f) #\n%1 = [%1+4]\n" \
-        following " = " phase " + %11 (f)\n" \
+        following " = " phase " + %11 (f)" store \
         "%1 = %1 * " next " (f)\n" \
         next " = %0 + %1 (f)\n" \
+        "iff (" following " >= %14) goto .Lfirst_wrap" n "%=\n" \
+        ".Lfirst_phase" n "%=:\n" \
         prev " = " next " - " prev " (f)\n" \
+        "%0 = ftoi(" following ") (trunc)\n" \
         prev " = " prev " - %7 (f)\n" \
+        "%0 = %0 << 4\n" \
         prev " = " prev " * %12 (f)\n" \
+        "%1 = %13 + %0\n" \
         "%7 = %7 + " prev " (f)\n" \
         prev " = %7 - %6 (f)\n" \
         prev " = " prev " * %12 (f) #\n%2 = [%9+0]\n" \
         "%6 = %6 + " prev " (f)\n" \
-        "%0 = %15 * %6 (f)\n" \
-        "%2 = %2 + %0 (f)\n"
+        prev " = %15 * %6 (f)\n" \
+        "%2 = %2 + " prev " (f)\n"
     __asm__ volatile(
+        "iff (%5 >= %14) goto .Lfirst_wrap4%=\n"
+        ".Lfirst_phase4%=:\n"
+        "%0 = ftoi(%5) (trunc)\n"
+        "%0 = %0 << 4\n"
+        "%1 = %13 + %0\n"
         ".Lfirst_run%=:\n"
         PLAITS_WAVE_FRAME("0", "%5", "%3", "%8", "%4", "\n")
         PLAITS_WAVE_FRAME("1", "%3", "%5", "%4", "%8", " #\n[%9++=4] = %2\n")
@@ -754,17 +804,20 @@ class ChordWavetableVoice {
         "if (%10 != 0) goto .Lfirst_run%=\n"
         "goto .Lfirst_end%=\n"
         ".Lfirst_wrap0%=:\n"
-        "%5 = %5 - %14 (f)\n"
+        "%3 = %3 - %14 (f)\n"
         "goto .Lfirst_phase0%=\n"
         ".Lfirst_wrap1%=:\n"
-        "%3 = %3 - %14 (f)\n"
+        "%5 = %5 - %14 (f)\n"
         "goto .Lfirst_phase1%=\n"
         ".Lfirst_wrap2%=:\n"
-        "%5 = %5 - %14 (f)\n"
+        "%3 = %3 - %14 (f)\n"
         "goto .Lfirst_phase2%=\n"
         ".Lfirst_wrap3%=:\n"
-        "%3 = %3 - %14 (f)\n"
+        "%5 = %5 - %14 (f)\n"
         "goto .Lfirst_phase3%=\n"
+        ".Lfirst_wrap4%=:\n"
+        "%5 = %5 - %14 (f)\n"
+        "goto .Lfirst_phase4%=\n"
         ".Lfirst_end%=:\n"
         : "=&w"(p), "=&w"(r), "=&w"(u), "=&r"(next), "=&r"(t),
           "+&r"(phase), "+&r"(lp), "+&r"(d_lp), "+&r"(d_prev),

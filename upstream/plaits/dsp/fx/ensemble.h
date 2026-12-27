@@ -146,8 +146,7 @@ class Ensemble {
     float fast_depth;
     float centre;
     float slow_depth;
-    uint32_t size;
-    uint32_t previous;
+    uint32_t spare[2];
     float* buffer;
     uint32_t fast_step;
     uint32_t slow_step;
@@ -176,31 +175,31 @@ class Ensemble {
     // swap registers. Loads and stores share packets with unrelated
     // arithmetic. The first channel reads one sample ahead, which
     // stays inside the delay.
+    // The address of a tap is ready several instructions before its first
+    // load, which would wait for it otherwise.
     previous *= sizeof(float);
-    taps_->size = size;
-    taps_->previous = previous;
     const float* a;
     const float* b;
     uint32_t run;
     float x, next_x, y, next_y, sum, fraction;
     Taps* tap = taps_;
 #define PLAITS_TAP_FIRST(x, nx, y, ny) \
-        "%4 = %4 * %6 (f) #\n" ny " = [%8++=4]\n" \
+        "%4 = %4 * %6 (f) #\n" ny " = [%7++=4]\n" \
         "%4 = " nx " + %4 (f)\n" \
         x " = %4 * %14 (f)\n" \
         "%4 = " y " - " ny " (f) #\n[%9++=4] = " x "\n" \
-        "%4 = %4 * %6 (f) #\n" x " = [%7++=4]\n" \
+        "%4 = %4 * %6 (f) #\n" x " = [%8++=4]\n" \
         "%4 = " ny " + %4 (f)\n" \
         y " = %4 * %14 (f)\n" \
         "%4 = " nx " - " x " (f) #\n[%10++=4] = " y "\n"
 #define PLAITS_TAP_NEXT(x, nx, y, ny) \
         "%4 = %4 * %6 (f) #\n" x " = [%9+0]\n" \
-        "%4 = " nx " + %4 (f) #\n" ny " = [%8++=4]\n" \
+        "%4 = " nx " + %4 (f) #\n" ny " = [%7++=4]\n" \
         "%4 = %4 * %14 (f)\n" \
         x " = " x " + %4 (f)\n" \
         "%4 = " y " - " ny " (f) #\n[%9++=4] = " x "\n" \
         "%4 = %4 * %6 (f) #\n" y " = [%10+0]\n" \
-        "%4 = " ny " + %4 (f) #\n" x " = [%7++=4]\n" \
+        "%4 = " ny " + %4 (f) #\n" x " = [%8++=4]\n" \
         "%4 = %4 * %14 (f)\n" \
         y " = " y " + %4 (f)\n" \
         "%4 = " nx " - " x " (f) #\n[%10++=4] = " y "\n"
@@ -208,53 +207,54 @@ class Ensemble {
 #define PLAITS_TAP_ODD(FRAME) FRAME("%1", "%0", "%3", "%2")
 // Go on with the cell a tap stands in, or start with a new one.
 #define PLAITS_TAP_START(name) \
-        "%7 = %11\n" \
-        "%8 = %15 #\n%1 = [%7+8]\n" \
-        "%5 = [%7+0]\n" \
-        "%6 = %1 #\n%3 = [%7+4]\n" \
-        "if (%5 != 0) goto .L" name "_run%=\n"
+        "%5 = %1 #\n%2 = [%7+4]\n" \
+        "if (%1 == 0) goto .L" name "_more%=\n" \
+        "%4 = %12 - %2 #\n%3 = [%8+52]\n" \
+        "%0 = %4 + %17 #\n%1 = [%7+8]\n" \
+        "%0 = umin(%0, %4)\n" \
+        "%8 = %3 + %0\n" \
+        "%6 = %1\n" \
+        "goto .L" name "_run%=\n"
 // The next fast cell and its frames. A cell that outlasts the block leaves the
 // size below zero.
 #define PLAITS_TAP_RUN(FRAME, name, TABLE) \
         ".L" name "_more%=:\n" \
-        "%7 = %11\n" \
-        "%8 = %15 #\n%2 = [%7+12]\n" \
         "%0 = [%7+16]\n" \
-        "if (%2 == 0) goto .Ltap_slow%=\n" \
         ".L" name "_fast%=:\n" \
-        "%5 = %0 ^ -1 #\n%1 = [%8+28]\n" \
-        "%3 = %0 >> 23\n" \
+        "%5 = %0 ^ -1 #\n%2 = [%7+12]\n" \
+        "%3 = %0 >> 23 #\n%1 = [%8+28]\n" \
+        "if (%2 == 0) goto .Ltap_slow%=\n" \
         "%5 = uextra(%5, p:0, l:23)\n" \
+        "%5 = %5 * %16\n" \
         "%3 = [%1+%3<<2]\n" \
-        "%5 = %5 * %16 #\n%1 = [%8+32]\n" \
+        "%5 = %5 >> 28 #\n%1 = [%8+32]\n" \
         "%3 = %3 * %1 (f) #\n%1 = [%7+20]\n" \
-        "%5 = %5 >> 28\n" \
-        "%3 = %3 + %1 (f) #\n%1 = [%8+36]\n" \
         "%5 = %5 + 1\n" \
-        "%3 = %3 + %1 (f) #\n%1 = [%8+56]\n" \
+        "%3 = %3 + %1 (f) #\n%1 = [%8+36]\n" \
         "%5 = umin(%5, %2)\n" \
-        "%1 = %1 * %5\n" \
+        "%3 = %3 + %1 (f) #\n%1 = [%8+56]\n" \
         "%2 = %2 - %5\n" \
+        "%1 = %1 * %5\n" \
         "%0 = %0 + %1 #\n[%7+12] = %2\n" \
         "%2 = ftoi(%3) (trunc) #\n[%7+16] = %0\n" \
         "%1 = ftof(%3) (trunc)\n" \
-        "%1 = %3 - %1 (f)\n" \
-        "%3 = %2 << 2 #\n[%7+8] = %1\n" \
-        "%6 = %1 #\n[%7+4] = %3\n" \
-        /* Up to %5 frames with the delay in %3. */ \
-        ".L" name "_run%=:\n" \
-        "%1 = umin(%5, %13) #\n%2 = [%8+52]\n" \
-        "%4 = %12 - %3\n" \
-        "%3 = %1 << 2\n" \
+        "%2 = %2 << 2\n" \
+        "%1 = %3 - %1 (f) #\n[%7+4] = %2\n" \
+        "%4 = %12 - %2 #\n%3 = [%8+52]\n" \
         "%0 = %4 + %17\n" \
-        "%12 = %12 + %3\n" \
         "%0 = umin(%0, %4)\n" \
-        "%7 = %2 + %0\n" \
-        "%8 = %7 + %19 #\n%0 = [%7++=4]\n" \
-        "%13 = %13 - %5 #\n%1 = [%7++=4]\n" \
-        "%5 = %3 >> 1 #\n%3 = [%8+0]\n" \
-        "%4 = %0 - %1 (f) #\n%2 = [%8++=4]\n" \
-        "%0 = %1\n" \
+        "%8 = %3 + %0\n" \
+        "%6 = %1 #\n[%7+8] = %1\n" \
+        /* Up to %5 frames of the left channel from %8 on. */ \
+        ".L" name "_run%=:\n" \
+        "%7 = %8 + %19\n" \
+        "%1 = umin(%5, %13)\n" \
+        "%13 = %13 - %5\n" \
+        "%5 = %1 << 2\n" \
+        "%12 = %12 + %5 #\n%0 = [%8++=4]\n" \
+        "%5 = %5 >> 1 #\n%1 = [%8++=4]\n" \
+        "%4 = %0 - %1 (f) #\n%3 = [%7+0]\n" \
+        "%0 = %1 #\n%2 = [%7++=4]\n" \
         "tbh [%5] ;\n" \
         ".Ljts" #TABLE "%=:\n" \
         ".short (.L" name "15_%=-.Ljts" #TABLE "%=)/2\n" \
@@ -289,27 +289,29 @@ class Ensemble {
         ".L" name "3_%=:\n" PLAITS_TAP_ODD(FRAME) \
         ".L" name "2_%=:\n" PLAITS_TAP_EVEN(FRAME) \
         ".L" name "1_%=:\n" PLAITS_TAP_ODD(FRAME) \
+        "%7 = %11\n" \
+        "%8 = %15\n" \
         "ifs (%13 > 0) goto .L" name "_more%=\n"
     __asm__ volatile(
+        "%7 = %11\n"
+        "%8 = %15\n"
+        "[--sp] = {%13}\n"
+        "%1 = [%7+0]\n"
         PLAITS_TAP_START("first")
         PLAITS_TAP_RUN(PLAITS_TAP_FIRST, "first", 9021)
-        "%7 = %11\n"
         "%1 = 0 - %13\n"
         ".Ltap_next%=:\n"
         "%11 = %11 + 64 #\n[%7+0] = %1\n"
-        "%7 = %15\n"
-        "%1 = [%7+44]\n"
-        "%2 = [%7+48]\n"
-        "%13 = %1\n"
-        "%1 = %1 << 2\n"
-        "%12 = %2\n"
-        "%9 = %9 - %1\n"
-        "%10 = %10 - %1\n"
+        "%7 = %11 #\n%2 = [sp+0]\n"
+        "%13 = %2\n"
+        "%2 = %2 << 2\n"
+        "%9 = %9 - %2\n"
+        "%10 = %10 - %2\n"
+        "%12 = %12 - %2 #\n%1 = [%7+0]\n"
         PLAITS_TAP_START("next")
         PLAITS_TAP_RUN(PLAITS_TAP_NEXT, "next", 9022)
         // The third tap reads the opposite channel.
         "%0 = %11 - %15\n"
-        "%7 = %11\n"
         "%1 = 0 - %13\n"
         "%2 = %9\n"
         "%9 = %10\n"
@@ -331,9 +333,11 @@ class Ensemble {
         "%1 = %1 * %5\n"
         "%3 = %3 + %1 #\n[%7+20] = %2\n"
         "%2 = %5 #\n[%7+24] = %3\n"
+        "[%7+12] = %2\n"
         "if (%11 == %15) goto .Lfirst_fast%=\n"
         "goto .Lnext_fast%=\n"
         ".Ltap_done%=:\n"
+        "{%0} = [sp++]\n"
         : "=&w"(x), "=&w"(next_x), "=&w"(y), "=&w"(next_y),
           "=&r"(sum), "=&r"(run), "=&r"(fraction), "=&w"(a), "=&w"(b),
           "+&w"(l), "+&w"(r), "+&r"(tap), "+&r"(previous), "+&r"(size)

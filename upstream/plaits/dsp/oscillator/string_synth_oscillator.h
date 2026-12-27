@@ -315,6 +315,7 @@ class StringSynthOscillator {
   PLAITS_STRING_STORE(PLAITS_STRING_WRITE_SUM, PLAITS_STRING_HELD_NEXT)
 #define PLAITS_STRING_WRITE_LAST \
   PLAITS_STRING_STORE(PLAITS_STRING_WRITE_SUM, "")
+// The byte offset into the jump table is ready well before the jump.
 #define PLAITS_STRING_HELD_EDGE \
   "%[y] = %[phase] - %[edge] (f)\n" \
   "%[x] = ftoi(%[edge]) (trunc)\n" \
@@ -344,8 +345,11 @@ class StringSynthOscillator {
   "%[x] = %[x] * %[z] (f)\n" \
   "%[y] = %[w] * %[w] (f)\n" \
   "%[now] = %[now] - %[x] (f)\n" \
+  "%[w] = %[end] - %[out]\n" \
   "%[x] = %[y] * %[z] (f)\n" \
+  "%[w] = %[w] & 28\n" \
   "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+4]\n" \
+  "%[w] = %[w] >> 1\n" \
   "%[y] = %[y] * %[a] (f)\n" \
   "%[y] = %[y] + %[x] (f) #\n%[x] = [%[k]+0]\n"
 #define PLAITS_STRING_QUIET_MOVE \
@@ -491,7 +495,6 @@ class StringSynthOscillator {
   "if ((%[x] & 3) == 0) goto .Lstring_LOW_blep%=\n" \
   "%[x] = 0\n" \
   ".Lstring_LOW_join%=:\n" \
-  "%[edge] = [%[k]+12]\n" \
   "%[y] = %[phase] - %[four] (f) #\n%[w] = [%[out]+0]\n" \
   "%[y] = %[y] * %[a] (f)\n" \
   "%[z] = [%[k]+0]\n" \
@@ -578,7 +581,9 @@ class StringSynthOscillator {
   "%[x] = %[y] * %[z] (f) #\n%[u] = [%[g]++=4]\n" \
   "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+0]\n" \
   "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n" \
+  "%[u] = %[end] - %[out]\n" \
   "%[y] = %[y] + %[x] (f)\n" \
+  "%[u] = %[u] >> 1\n" \
   "%[x] = %[phase] - %[z] (f) #\n%[z] = [%[k]+4]\n"
 #define PLAITS_STRING_PAIR_NEXT \
   "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n"
@@ -817,8 +822,6 @@ class StringSynthOscillator {
 // Return to the mix of the current sample. The first entry is never used.
 // The bare semicolon prints the jump the way r3_schedule.py checks it.
 #define PLAITS_STRING_REJOIN12(MODE, LEFT, TABLE) \
-  "%[" LEFT "] = %[end] - %[out]\n" \
-  "%[" LEFT "] = %[" LEFT "] >> 1\n" \
   "tbh [%[" LEFT "]] ;\n" \
   ".Ljts" #TABLE "%=:\n" \
   ".short (.Lstring_" #MODE "_mix12_%=-.Ljts" #TABLE "%=)/2\n" \
@@ -835,10 +838,7 @@ class StringSynthOscillator {
   ".short (.Lstring_" #MODE "_mix11_%=-.Ljts" #TABLE "%=)/2\n" \
   ".short (.Lstring_" #MODE "_mix12_%=-.Ljts" #TABLE "%=)/2\n" \
   ".p2align 1, 0x0\n"
-#define PLAITS_STRING_REJOIN8(MODE, LEFT, TABLE) \
-  "%[" LEFT "] = %[end] - %[out]\n" \
-  "%[" LEFT "] = %[" LEFT "] & 28\n" \
-  "%[" LEFT "] = %[" LEFT "] >> 1\n" \
+#define PLAITS_STRING_BACK8(MODE, LEFT, TABLE) \
   "tbh [%[" LEFT "]] ;\n" \
   ".Ljts" #TABLE "%=:\n" \
   ".short (.Lstring_" #MODE "_mix8_%=-.Ljts" #TABLE "%=)/2\n" \
@@ -1000,7 +1000,7 @@ class StringSynthOscillator {
         PLAITS_STRING_ENTER8(HELD, "z", 9003)
         ".Lstring_HELD_edge%=:\n"
         PLAITS_STRING_HELD_EDGE
-        PLAITS_STRING_REJOIN8(HELD, "w", 9001)
+        PLAITS_STRING_BACK8(HELD, "w", 9001)
         PLAITS_STRING_LOOP8(HELD)
         // Only the shorter loops stop at a zero sum.
         "%[x] = 1\n"
@@ -1011,7 +1011,7 @@ class StringSynthOscillator {
         "goto .Lstring_WRITE_run4_%=\n"
         ".Lstring_WRITE_edge%=:\n"
         PLAITS_STRING_HELD_EDGE
-        PLAITS_STRING_REJOIN8(WRITE, "w", 9012)
+        PLAITS_STRING_BACK8(WRITE, "w", 9012)
         PLAITS_STRING_LOOP8(WRITE)
         "%[x] = 1\n"
         "goto .Lstring_quit%=\n"
@@ -1035,7 +1035,11 @@ class StringSynthOscillator {
         PLAITS_STRING_LOW_BLEP
         ".Lstring_LOW_edge%=:\n"
         PLAITS_STRING_LOW_EDGE
-        PLAITS_STRING_REJOIN8(LOW, "z", 9005)
+        "%[z] = %[end] - %[out]\n"
+        "%[z] = %[z] & 28\n"
+        "%[z] = %[z] >> 1\n"
+        "%[edge] = [%[k]+12]\n"
+        PLAITS_STRING_BACK8(LOW, "z", 9005)
         PLAITS_STRING_LOOP8(LOW)
         ".Lstring_done%=:\n"
         "%[x] = %[now]\n"
@@ -1146,6 +1150,7 @@ class StringSynthOscillator {
         "[--sp] = {%[k]}\n"
         "[--sp] = {%[end]}\n"
         "[--sp] = {%[g]}\n"
+        "%[k] = %[rest]\n"
         "%[four] = 0x3F000000\n"
         "goto .Lstring_first%=\n"
         // The jump table only reaches forward.
@@ -1157,7 +1162,6 @@ class StringSynthOscillator {
         PLAITS_STRING_REJOIN4(GLIDE, "u")
         // The first note always lays out a ramp.
         ".Lstring_first%=:\n"
-        "%[k] = %[rest]\n"
         "%[z] = [%[k]+0]\n"
         "%[w] = [%[k]+4]\n"
         "%[f] = %[z] #\n%[u] = [%[k]+8]\n"
@@ -1167,7 +1171,7 @@ class StringSynthOscillator {
         "[--sp] = {%[u]}\n"
         "%[rest] = %[w] #\n[%[g]+28] = %[w]\n"
         "%[z] = %[g] #\n%[now] = [%[u]+12]\n"
-        "%[x] = [%[z]+0]\n"
+        "%[x] = [%[g]+0]\n"
         ".Lramp_start%=:\n"
         "%[y] = 0x42400000\n"
         "%[phase] = %[x] * %[rest] (f) #\n%[out] = [%[u]+16]\n"
@@ -1245,11 +1249,11 @@ class StringSynthOscillator {
         "%[phase] = %[z] #\n%[now] = [%[u]+4]\n"
         "%[z] = ftoi(%[z]) (trunc)\n"
         "%[end] = %[out] + 48\n"
-        "%[four] = 0x40800000\n"
         "%[z] = %[z] << 4\n"
         "%[k] = %[k] + %[z]\n"
-        "%[now] = %[now] + %[now] (f) #\n%[w] = [%[k]+12]\n"
-        "%[g] = %[g] + 52\n"
+        "%[now] = %[now] + %[now] (f)\n"
+        "%[four] = 0x40800000\n"
+        "%[g] = %[g] + 52 #\n%[w] = [%[k]+12]\n"
         "%[edge] = %[w]\n"
         "if (%[x] != 4) goto .Lstring_faded%=\n"
         "if (%[y] != %[f]) goto .Lstring_GLIDE_top%=\n"
@@ -1258,9 +1262,9 @@ class StringSynthOscillator {
         PLAITS_STRING_LOOP12(GAIN)
         // The four gains to save follow the ramp, or the part of it in use.
         ".Lstring_done%=:\n"
-        "%[four] = 0x3F000000 #\n%[u] = [%[g]+0]\n"
-        "%[now] = %[now] * %[four] (f) #\n%[z] = [%[g]+4]\n"
-        "%[y] = 0 #\n%[x] = [sp+0]\n"
+        "%[four] = 0x3F000000 #\n%[x] = [sp+0]\n"
+        "%[now] = %[now] * %[four] (f) #\n%[u] = [%[g]+0]\n"
+        "%[y] = 0 #\n%[z] = [%[g]+4]\n"
         "%[now] = %[now] + %[y] (f) #\n%[w] = [%[g]+8]\n"
         "%[k] = %[rest] #\n[%[x]+12] = %[u]\n"
         "%[z] = %[phase] #\n[%[x]+16] = %[z]\n"
@@ -1281,8 +1285,8 @@ class StringSynthOscillator {
         "iff (%[z] > %[four]) goto .Lstring_shift%=\n"
         "%[df] = %[w] ^ %[x] #\n%[u] = [%[k]+8]\n"
         "if (%[df] != 0) goto .Lstring_miss%=\n"
-        "%[now] = [%[u]+12]\n"
         "%[z] = [%[g]+32]\n"
+        "%[now] = [%[u]+12]\n"
         "%[x] = [%[u]+16]\n"
         "%[df] = %[now] ^ %[z] #\n%[w] = [%[g]+36]\n"
         "%[now] = [%[u]+20]\n"
@@ -1672,7 +1676,7 @@ class StringSynthOscillator {
 #undef PLAITS_STRING_REJOIN12
 #undef PLAITS_STRING_REJOIN2
 #undef PLAITS_STRING_REJOIN4
-#undef PLAITS_STRING_REJOIN8
+#undef PLAITS_STRING_BACK8
 #undef PLAITS_STRING_RUN4
 #undef PLAITS_STRING_STEP
 #undef PLAITS_STRING_THREE_EDGE

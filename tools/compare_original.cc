@@ -224,7 +224,9 @@ void CheckEngine(int model, int scene, Outputs outputs, Comparison& result) {
 // the last 12-frame block need the new mix, but the old synthesis controls.
 constexpr int kSwitchMix = -1;
 constexpr int kVaryMixAndVelocity = -2;
-enum Exercise { kNormal, kExtremes, kRetrigger, kRevisit, kChangeBank, kRamp };
+enum Exercise {
+  kNormal, kExtremes, kRetrigger, kRevisit, kChangeBank, kRamp, kSplit
+};
 struct VoiceCase {
   int pattern;
   int frames;
@@ -238,7 +240,8 @@ constexpr VoiceCase voices[] = {
   {3, 12, kVaryMixAndVelocity}, {3, 37, kVaryMixAndVelocity},
   {1, 5, kVaryMixAndVelocity}, {0, 256, 16384, kExtremes},
   {0, 37, kSwitchMix, kRetrigger}, {0, 37, kSwitchMix, kRevisit},
-  {1, 37, kSwitchMix, kChangeBank}, {4, 37, 32767, kRamp}
+  {1, 37, kSwitchMix, kChangeBank}, {4, 37, 32767, kRamp},
+  {1, 0, kVaryMixAndVelocity, kSplit}
 };
 
 // First visit the eight knob corners at a fixed pitch, then exercise
@@ -267,7 +270,7 @@ void CheckVoice(int model, int scene, Comparison& result) {
   const VoiceCase& v = voices[scene];
   if (v.exercise == kChangeBank && (model < 2 || model > 4)) return;
   if (v.exercise == kRamp && model != 5 && model != 21) return;
-  const int frames = v.frames;
+  int frames = v.frames;
   std::memset(storage, 0, sizeof(storage));
 #ifdef PLAITS_ORIGINAL
   static_assert(sizeof(Voice) <= sizeof(storage), "voice storage");
@@ -291,10 +294,19 @@ void CheckVoice(int model, int scene, Comparison& result) {
 #endif
   EngineParameters p = {};
   uint32_t rng = 1023;
-  for (int t = 0; t + frames <= kJumpSamples; t += frames) {
-    const int request = t / frames;
+  int velocity = 102;
+  for (int t = 0, request = 0; t < kJumpSamples; t += frames, ++request) {
+    if (v.exercise == kSplit) {
+      // Cross the 12-frame boundaries with short and long requests.
+      // Read some of each queued tail under a different mix.
+      const int sizes[] = {
+        1, 11, 12, 13, 47, 48, 49, 256, 5, 60, 73, 128, 95, 193, 2, 255, 37
+      };
+      frames = sizes[request % Length(sizes)];
+    }
+    if (t + frames > kJumpSamples) break;
     const bool retrigger = v.exercise == kRetrigger || v.exercise == kRevisit ||
-        v.exercise == kRamp;
+        v.exercise == kRamp || v.exercise == kSplit;
     const int phase = request % (retrigger ? 24 : 12);
     const bool on = !phase || (retrigger && (phase == 6 || phase == 9));
     const bool off = phase == (retrigger ? 14 : 3);
@@ -335,6 +347,15 @@ void CheckVoice(int model, int scene, Comparison& result) {
     } else if (pattern < 2) {
       Controls(model, pattern, t / kBlockSize, rng, p);
       if (v.exercise == kExtremes) Extremes(model, (request / 12) % 16, p);
+      if (v.exercise == kSplit && model == 15) {
+        // Sweep through phonemes and words in order. Returning to phonemes
+        // mid-word can index past the end of the original phoneme table.
+        p.harmonics = static_cast<float>(t) / kJumpSamples;
+      }
+      if (v.exercise == kSplit && model == 18) {
+        // Alternate dense clusters of impulses with long, quiet runs.
+        p.timbre = (request / 8) & 1 ? 1.0f : 0.0f;
+      }
     } else if (on) {
       Controls(model, pattern, (request / 12) * 512, rng, p);
     }
@@ -343,12 +364,12 @@ void CheckVoice(int model, int scene, Comparison& result) {
     const int morph = int(p.morph * 32767.0f);
     const int harmonics = int(p.harmonics * 32767.0f);
     int mix = v.mix;
-    int velocity = 102;
     if (v.mix == kSwitchMix) {
       const int mixes[] = {0, 32767, 16384};
       mix = mixes[(request / 7) % 3];
     } else if (v.mix == kVaryMixAndVelocity) {
-      velocity = 1 + (request / 12 * 41) % 127;
+      // The voice adapter receives velocity on note-on only.
+      if (on) velocity = 1 + (request / 12 * 41) % 127;
       mix = (request * 1327) % 32768;
       if (request % 9 == 0) mix = 0;
       if (request % 9 == 1) mix = 32767;

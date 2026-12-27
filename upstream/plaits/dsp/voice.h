@@ -339,6 +339,8 @@ class Voice {
   };
   void PrepareDirect(const PostProcessingSettings& settings, bool enveloped,
                      size_t size);
+  void RenderParticleRun(const EngineParameters& p, int16_t* out,
+                         int32_t aux_mix);
   void WriteDirect(int16_t* out, size_t position, size_t size,
                    int32_t aux_mix);
   void LimitDirect(uint8_t outputs, size_t size);
@@ -351,7 +353,7 @@ class Voice {
   uint8_t trigger_history_;   // bit k: the trigger k chunks ago
   uint16_t raw_position_;      // the queued frames of the raw buffers
   uint16_t raw_end_;
-  uint8_t held_chunks_;       // rendered with the present controls, up to 2
+  uint8_t held_chunks_;       // 2 once the engine can group control steps
   bool chunk_enveloped_;
   bool chunk_moving_;         // a gate gain moves during the chunk
   bool chunk_twin_;           // the engine wrote the same signal to both

@@ -808,6 +808,24 @@ inline __attribute__((always_inline)) void Voice::WriteDirect(
   }
 }
 
+// The delay line occupies the whole arena in Particles. Consume complete
+// runs here while the persistent queue is empty. The ordinary path keeps
+// both channels of any partial last block for the next request.
+static constexpr size_t kParticleRun = 4 * kBlockSize;
+__attribute__((noinline)) void Voice::RenderParticleRun(
+    const EngineParameters& p, int16_t* out, int32_t aux_mix) {
+  static_assert(kParticleRun <= sizeof(short_buffer_) / sizeof(float),
+                "the main output must fit in the empty queue");
+  float* const main = short_buffer_;
+  float aux[kParticleRun];
+  bool enveloped = false;
+  auto& engine = engine_storage_.particle;
+  engine.ParticleEngine::Render(p, main, aux, kParticleRun, &enveloped);
+  out_post_processor_.Limit(
+      -engine.post_processing_settings.out_gain, main, kParticleRun);
+  output_gate_.Process<false>(main, aux, out, kParticleRun, aux_mix);
+}
+
 uint32_t Voice::RenderDirect(
     const DirectRequest& request,
     int16_t* out,
@@ -830,7 +848,7 @@ uint32_t Voice::RenderDirect(
   uint32_t trigger = request.low_first ? 0 : gate;
   uint32_t history = trigger_history_;
   uint32_t chunks = 0;
-  uint32_t held = 0;  // prior chunks with the same controls and outputs
+  uint32_t held = 0;  // 2 once controls allow a run
   // The trigger, the outputs and the output stage repeat the last chunk.
   bool settled = false;
   // The first pass writes the frames left from the last request.
@@ -875,6 +893,13 @@ uint32_t Voice::RenderDirect(
         reload_user_data_ = false;
         held = 0;
       }
+      // These engines take each 12-frame control step inside a run, even
+      // with new controls. The trigger and output gate must still settle.
+      constexpr uint32_t kBlockControls =
+          (1u << 2) | (1u << 3) | (1u << 4) |  // six-operator FM
+          (1u << 18) | (1u << 20) |            // Particles and Modal
+          (1u << 22) | (1u << 23);             // Snare and Hi-hat
+      if ((kBlockControls >> request.engine) & 1u) held = 2;
       // The speech engine takes its first chunk by itself, see below.
       settled = direct_state_ != DIRECT_CHANGED && trigger == gate &&
           trigger_state_ == request.gate && TriggerRests(history, gate) &&
@@ -920,6 +945,17 @@ uint32_t Voice::RenderDirect(
       // The delay and output stage are settled for the rest of this request.
       // Engines may still need short calls to finish their control ramps.
       p.trigger = gate ? TRIGGER_HIGH : TRIGGER_LOW;
+      if (__builtin_expect(request.engine == 18 && !end && size == kBlockSize &&
+                           held + chunks > 1 && n >= kParticleRun, 0)) {
+        p.in_blocks = true;
+        do {
+          RenderParticleRun(p, out, aux_mix);
+          ++chunks;
+          out += kParticleRun;
+          n -= kParticleRun;
+        } while (n >= kParticleRun);
+        if (!n) break;
+      }
       do {
         size_t run = size;
         if (e->steady && size == kBlockSize && held + chunks > 1) {
