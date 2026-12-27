@@ -10,10 +10,7 @@
  *   FM1_DRUM_PROFILE                    0, or 1 with fm1_drum_profile_* hooks
  *   BR_AUDIO_FAILURE_JOB_MODEL_SUBSTAGE_PROFILE_DIAG
  *                                       0, or 1 with br_audio_model_substage_*
- *   FM1_FAST_CONST                      placement of read-mostly audio tables
- * and, when FM1_PATTERN_DEVICE is 1 on a device, the linker symbol
- * br_ps_target_arena (at least 7,756 bytes, free while the waves are unpacked
- * at start-up). */
+ *   FM1_FAST_CONST                      placement of read-mostly audio tables */
 #ifndef PLAITS_PORT_DEFAULT_H_
 #define PLAITS_PORT_DEFAULT_H_
 

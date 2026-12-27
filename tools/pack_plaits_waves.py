@@ -14,8 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "upstream/plaits/resources.cc"
 OUTPUT = ROOT / "upstream/plaits/wav_integrated_waves_packed.inc"
 SAMPLES = 25344
-CHUNK = 3840
-MAX_DELTA_BYTES = 7756
+STORED = 16 * 128 + 56 * 64 + 8 * 128 + 4 * 64
 
 
 def read_samples() -> list[int]:
@@ -104,8 +103,8 @@ def choose_predictor(samples: list[int]):
 
 
 def encode_delta(samples: list[int]) -> bytes:
-    if len(samples) % RUN or not 0 < len(samples) <= CHUNK:
-        raise ValueError("wrong sample block size")
+    if len(samples) != STORED:
+        raise ValueError("wrong sample count")
     data = bytearray()
     bits = have = 0
 
@@ -142,8 +141,8 @@ def encode_delta(samples: list[int]) -> bytes:
 
 
 def decode_delta(src: bytes, count: int) -> list[int]:
-    if count % RUN or not 0 < count <= CHUNK:
-        raise ValueError("wrong sample block size")
+    if count != STORED:
+        raise ValueError("wrong sample count")
     pos = bits = have = 0
 
     def get(width: int):
@@ -187,145 +186,246 @@ def decode_delta(src: bytes, count: int) -> list[int]:
     return out
 
 
-def fold(samples: list[int]) -> tuple[list[int], list[int]]:
-    """Keep one half only when a whole period mirrors exactly about a gap."""
-    keys, data = [], []
-    for pos in range(0, SAMPLES, 132):
-        row = samples[pos:pos + 132]
-        if len(row) != 132 or row[128:] != row[:4]:
-            raise ValueError(f"unexpected wave guard at sample {pos}")
-        for start in range(1, 65):
-            right = row[start:start + 64]
-            left = [row[(start - 1 - k) % 128] for k in range(64)]
-            if left == right:
-                keys.append(start)
-                break
-            if all(x == -y for x, y in zip(left, right)):
-                keys.append(-start)
-                break
-        else:
-            keys.append(0)
-            right = row[:128]
-        data.extend(right)
-    return keys, data
+# The bank holds 192 waves of 128 samples, each followed by its first four
+# samples. Every wave is the running sum of a source wave with its mean
+# removed and its peak scaled to 1024, centred and rounded.
+#
+# Rows 0-95 and 112-119 have simple sources (sines, organ mixtures, saws,
+# triangles, bursts and pulses) and are recalculated at boot. Rows 176-183
+# start from 8-bit waves. Four of rows 184-191 read the same waves twice as
+# fast, and the other four have 64 steps of their own.
+# The remaining rows are sampled. They keep the packed samples themselves.
+SAMPLED_FULL = range(96, 112)
+SAMPLED_HALF = range(120, 176)  # mirrored about the gap before sample 4
+EIGHT_BIT = range(176, 184)
+EIGHT_BIT_SHORT = (184, 185, 186, 188)
+
+PARTIALS = (1, 3, 2, 4, 6, 8, 10, 12, 16)
+FORMULA = [
+    # Sines, in half cycles per wave.
+    2, 4, 6, 8, 10, 12, 14, 16, 4, 6, 8, 12, 16, 24, 32, 48,
+    # The lowest of four odd harmonics.
+    10, 14, 18, 26, 34, 50, 66, 98,
+    # The number of equal harmonics.
+    2, 3, 5, 8, 13, 21, 34, 55,
+    # The number of rising harmonics.
+    2, 4, 6, 8, 10, 12, 14, 16,
+    # Triangles from the low nibble to the sum of both.
+    0x01, 0x31, 0x52, 0x72, 0x93, 0xb4, 0xd4, 0xf5,
+    # Pitch of the second wave of a triangle and saw pair.
+    2, 3, 4, 6, 8, 9, 10, 16,
+    # Bursts and fading sines, in half cycles per wave.
+    4, 5, 6, 8, 10, 16, 32, 64, 6, 9, 12, 18, 24, 27, 30, 48,
+    # Widths of the bursts, then of the pulses.
+    92, 82, 75, 65, 59, 47, 33, 23, 65, 53, 44, 33, 27, 17, 9, 5,
+]
+DRAWBARS = (
+    "344300000", "343020000", "333403000", "655550600", "665560060",
+    "688500888", "330000444", "030000023", "867000006", "888876788",
+    "668744354", "448644054", "327645222", "204675300", "002478500",
+    "002050321",
+)
 
 
-def unfold(keys: list[int], data: list[int]) -> list[int]:
+def read_sines() -> list[int]:
+    # The boot code converts the finished 512-step float table to Q30.
+    body = re.search(r"const float lut_sine\[\][^{;]*\{(.*?)\};", SOURCE.read_text(), re.S)
+    return [int(struct.unpack("<f", struct.pack("<f", float(x)))[0] * 2**30)
+            for x in body.group(1).split(",") if x.strip()][:512]
+
+
+def normalize(x: list[int]) -> list[int]:
+    """Remove the mean, scale the peak to 1024, sum, centre and round."""
+    mean = sum(x) >> 7
+    x = [v - mean for v in x]
+    peak = max(map(abs, x))
+    y, total = [], 0
+    for v in x:
+        total += v
+        y.append(total)
+    mean = sum(y) >> 7
+    row = [0] * 128
+    for n, v in enumerate(y):
+        v -= mean
+        # The original rounds one near tie down that a float32 sine table
+        # places just above the middle. Raise the threshold by 1/8192.
+        q = (abs(v) * 2048 + peak - (peak >> 12)) // (2 * peak)
+        if q >= 32768:
+            raise ValueError("wave overflow")
+        row[(n + 4) & 127] = q if v >= 0 else -q
+    return row
+
+
+def calculate(row: int, sines: list[int]) -> list[int]:
+    x = [0] * 128
+    group, i = row >> 3, row & 7
+
+    def sine(pitch, weight):
+        for n in range(128):
+            x[n] += sines[2 * pitch * n & 511] * weight >> 16
+
+    def series(pitch, power, weight, limit=128):
+        k = 1
+        while pitch * k < limit:
+            sine(pitch * k, (weight << 24) // k**power)
+            k += power
+
+    if group < 6:
+        a = FORMULA[row]
+    elif group < 8:
+        a = 0
+    elif group < 10:
+        a = FORMULA[48 + i]
+    else:
+        a = FORMULA[56 + row - 80] if group < 12 else 0
+
+    if group < 2 or group in (10, 11):
+        sine(a, 1 << 16)
+    elif group == 2:
+        for k in range(4):
+            sine(a + 4 * k, (2 - (k & 1)) << 16)
+    elif group in (3, 4):
+        for k in range(1, a + 1):
+            sine(2 * k, (1 if group == 3 else 4 * k - 2) << 16)
+            if group == 4:
+                sine(8 * k, (2 * k - 1) << 16)
+    elif group == 5:
+        for k in range(a & 15, (a & 15) + (a >> 4) + 1):
+            series(2 * k, 2, 1, 128 if i else 100)
+    elif group < 8:
+        for partial, level in zip(PARTIALS, DRAWBARS[row - 48]):
+            sine(2 * partial, int(level) << 16)
+    elif group == 8:
+        series(2, 2, 2 if i else 8)
+        series(a, 1, 1)
+    elif group == 9:
+        series(2, 1, 1 if i else 2)
+        series(a, 2, 2 if i else 1)
+    if group in (10, 14):
+        width = FORMULA[72 + i + (8 if group == 14 else 0)]
+        for n in range(128):
+            if group == 14:
+                x[n] = 1 << 24
+            if (n + 1) & 127 >= width:
+                x[n] = 0
+    elif group == 11:
+        x = [v * (128 - n) for n, v in enumerate(x)]
+    return normalize(x)
+
+
+def read_rows() -> list[list[int]]:
+    samples = read_samples()
+    rows = [samples[pos:pos + 132] for pos in range(0, SAMPLES, 132)]
+    if any(row[128:] != row[:4] for row in rows):
+        raise ValueError("unexpected wave guard")
+    return [row[:128] for row in rows]
+
+
+def eight_bit_source(row: list[int]) -> list[int]:
+    # Undo the sum, then look for the peak level that makes every step an
+    # integer. The mean is lost, so a few offsets are tried as well.
+    steps = [row[(n + 4) & 127] - row[(n + 3) & 127] for n in range(128)]
+    for peak in range(400, 520):
+        for offset in range(16):
+            x = [round(v * peak / 4096 + offset / 16) for v in steps]
+            if normalize([v << 24 for v in x]) == row:
+                return x
+    raise ValueError("no 8-bit source")
+
+
+def fold(rows: list[list[int]]) -> list[int]:
+    data = []
+    for r in SAMPLED_FULL:
+        data.extend(rows[r])
+    for r in SAMPLED_HALF:
+        half = rows[r][4:68]
+        if half != [rows[r][(3 - k) & 127] for k in range(64)]:
+            raise ValueError(f"row {r} is not mirrored")
+        data.extend(half)
+    for r in EIGHT_BIT:
+        data.extend(eight_bit_source(rows[r]))
+    for r in EIGHT_BIT_SHORT:
+        source = eight_bit_source(rows[r])
+        if source[:64] != source[64:]:
+            raise ValueError(f"row {r} does not repeat")
+        data.extend(source[:64])
+    return data
+
+
+def unfold(data: list[int]) -> list[int]:
+    sines = read_sines()
     samples = []
-    pos = 0
-    for key in keys:
-        start = abs(key)
-        width = 64 if start else 128
-        if start > 64 or pos + width > len(data):
-            raise ValueError("invalid wave reflection or truncated data")
-        row = [0] * 128
-        for i in range(width):
-            x = data[pos + i]
-            row[start + i] = x
-            if start:
-                row[(start - 1 - i) % 128] = x if key > 0 else -x
+    for r in range(192):
+        if r in SAMPLED_FULL:
+            row = data[(r - 96) * 128:][:128]
+        elif r in SAMPLED_HALF:
+            half = data[2048 + (r - 120) * 64:][:64]
+            row = half[3::-1] + half + half[:3:-1]
+        elif r >= 176:
+            if r in EIGHT_BIT_SHORT:
+                source = 2 * data[6656 + EIGHT_BIT_SHORT.index(r) * 64:][:64]
+            else:
+                source = data[5632 + (r & 7) * 128:][:128]
+                if r >= 184:
+                    source = 2 * source[::2]
+            row = normalize([v << 24 for v in source])
+        else:
+            row = calculate(r, sines)
         samples.extend(row + row[:4])
-        pos += width
-    if pos != len(data) or len(samples) != SAMPLES:
-        raise ValueError("invalid wave geometry")
     return samples
 
 
-def get_blocks(include: str | None = None):
-    text = include if include is not None else OUTPUT.read_text()
-    sizes_match = re.search(r"fm1_waves_block_sizes\[[^]]*\].*?=\s*\{(.*?)\};", text, re.S)
-    packed_match = re.search(r"fm1_waves_packed\[[^]]*\].*?=\s*\{(.*?)\};", text, re.S)
-    crc_match = re.search(r"FM1_PLAITS_WAVES_PACKED_CRC32\s+UINT32_C\(0x([0-9a-fA-F]+)\)", text)
-    max_match = re.search(r"FM1_PLAITS_WAVES_MAX_DELTA_BYTES\s+(\d+)u", text)
-    if not (sizes_match and packed_match and crc_match and max_match):
-        raise ValueError("packed include is missing generated metadata")
-    sizes = [int(x) for x in re.findall(r"\d+", sizes_match.group(1))]
-    packed = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", packed_match.group(1)))
-    return sizes, packed, int(crc_match.group(1), 16), int(max_match.group(1))
+def crc(samples: list[int]) -> int:
+    return zlib.crc32(struct.pack(f"<{len(samples)}h", *samples))
 
 
-def verify() -> tuple[int, int, int]:
-    samples = read_samples()
-    include = OUTPUT.read_text()
-    sizes, packed, expected_crc, declared_max = get_blocks(include)
-    table = re.search(r"fm1_waves_reflections\[\]\s*=\s*\{(.*?)\};", include, re.S)
-    count = re.search(r"FM1_PLAITS_WAVES_STORED_SAMPLES\s+(\d+)u", include)
-    if not table or not count:
-        raise ValueError("missing reflection metadata")
-    keys = [int(x) for x in re.findall(r"-?\d+", table.group(1))]
-    stored = int(count.group(1))
-    offset = 0
-    reconstructed = []
-    max_delta_size = 0
-    for block_index, compressed_size in enumerate(sizes):
-        compressed = packed[offset : offset + compressed_size]
-        if len(compressed) != compressed_size:
-            raise ValueError(f"block {block_index}: truncated packed source")
-        offset += compressed_size
-        expected_samples = min(CHUNK, stored - len(reconstructed))
-        if 2 * expected_samples > declared_max or declared_max > MAX_DELTA_BYTES:
-            raise ValueError("delta exceeds bounded workspace")
-        max_delta_size = max(max_delta_size, 2 * expected_samples)
-        reconstructed.extend(decode_delta(compressed, expected_samples))
-    if offset != len(packed) or len(reconstructed) != stored:
-        raise ValueError("packed stream has extra bytes or wrong sample count")
-    reconstructed = unfold(keys, reconstructed)
-    source_crc = zlib.crc32(b"".join(struct.pack("<h", x) for x in samples)) & 0xFFFFFFFF
-    packed_crc = zlib.crc32(b"".join(struct.pack("<h", x) for x in reconstructed)) & 0xFFFFFFFF
-    if reconstructed != samples:
-        mismatch = next(i for i, (a, b) in enumerate(zip(samples, reconstructed)) if a != b)
-        raise ValueError(f"sample mismatch at {mismatch}: source={samples[mismatch]}, packed={reconstructed[mismatch]}")
-    if packed_crc != expected_crc or source_crc != expected_crc:
-        raise ValueError(f"CRC mismatch: source={source_crc:08x} packed={packed_crc:08x} expected={expected_crc:08x}")
-    if max_delta_size != declared_max:
-        raise ValueError(f"declared max delta size {declared_max} != measured {max_delta_size}")
-    return len(packed), max_delta_size, packed_crc
-
-
-def generate() -> tuple[int, int, int]:
-    samples = read_samples()
-    keys, data = fold(samples)
-    blocks: list[bytes] = []
-    max_delta_size = 0
-    for start in range(0, len(data), CHUNK):
-        block = data[start:start + CHUNK]
-        max_delta_size = max(max_delta_size, 2 * len(block))
-        if max_delta_size > MAX_DELTA_BYTES:
-            raise SystemExit("delta block exceeds bounded decoder buffer")
-        blocks.append(encode_delta(block))
-    crc = zlib.crc32(b"".join(struct.pack("<h", x) for x in samples)) & 0xFFFFFFFF
-    lines = [
+def include(packed: bytes, checksum: int) -> str:
+    def rows(values, form="{}"):
+        return ["  " + ", ".join(form.format(x) for x in values[i:i + 16]) + ","
+                for i in range(0, len(values), 16)]
+    levels = [sum(int(c) << 4 * i for i, c in enumerate(bars[:8])) for bars in DRAWBARS]
+    return "\n".join([
         "/* Generated by tools/pack_plaits_waves.py; do not edit by hand. */",
-        f"#define FM1_PLAITS_WAVES_PACKED_CRC32 UINT32_C(0x{crc:08x})",
-        f"#define FM1_PLAITS_WAVES_PACKED_SIZE {sum(map(len, blocks))}u",
-        f"#define FM1_PLAITS_WAVES_MAX_DELTA_BYTES {max_delta_size}u",
-        f"#define FM1_PLAITS_WAVES_STORED_SAMPLES {len(data)}u",
-        "static const int8_t fm1_waves_reflections[] = {",
-        *["  " + ", ".join(map(str, keys[i:i + 16])) + "," for i in range(0, len(keys), 16)],
-        "};",
-        "static const uint16_t fm1_waves_block_sizes[FM1_PLAITS_WAVE_BLOCK_COUNT] = {",
-        "  " + ", ".join(str(len(b)) for b in blocks),
-        "};",
-        "static const uint8_t fm1_waves_packed[FM1_PLAITS_WAVES_PACKED_SIZE] = {",
-    ]
-    for block in blocks:
-        lines.append("  /* block */")
-        for i in range(0, len(block), 16):
-            lines.append("  " + ", ".join(f"0x{x:02x}" for x in block[i : i + 16]) + ",")
-    lines.append("};")
-    OUTPUT.write_text("\n".join(lines) + "\n")
+        f"#define FM1_PLAITS_WAVES_PACKED_CRC32 UINT32_C(0x{checksum:08x})",
+        f"#define FM1_PLAITS_WAVES_STORED_SAMPLES {STORED}u",
+        "static const uint8_t fm1_waves_formula[] = {", *rows(FORMULA), "};",
+        "static const uint32_t fm1_waves_drawbars[] = {", *rows(levels, "0x{:08x}"), "};",
+        "static const uint8_t fm1_waves_top_drawbar[] = {",
+        *rows([int(bars[8]) for bars in DRAWBARS]), "};",
+        "static const uint8_t fm1_waves_packed[] = {", *rows(packed, "0x{:02x}"), "};",
+    ]) + "\n"
+
+
+def verify() -> tuple[int, int]:
+    text = OUTPUT.read_text()
+    body = re.search(r"fm1_waves_packed\[\] = \{(.*?)\};", text, re.S)
+    if not body:
+        raise ValueError("missing packed waves")
+    packed = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})", body[1]))
+    samples = read_samples()
+    if text != include(packed, crc(samples)):
+        raise ValueError("stale tables. Regenerate with --generate")
+    actual = unfold(decode_delta(packed, STORED))
+    if actual != samples:
+        at = next(i for i, (a, b) in enumerate(zip(samples, actual)) if a != b)
+        raise ValueError(f"row {at // 132} sample {at % 132}: {samples[at]} became {actual[at]}")
+    return len(packed), crc(samples)
+
+
+def generate() -> tuple[int, int]:
+    OUTPUT.write_text(include(encode_delta(fold(read_rows())), crc(read_samples())))
     return verify()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--generate", action="store_true", help="regenerate packed include using bounded Rice codes")
+    parser.add_argument("--generate", action="store_true", help="regenerate the packed include")
     args = parser.parse_args()
     try:
-        size, scratch, crc = generate() if args.generate else verify()
+        size, checksum = generate() if args.generate else verify()
     except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
-    print(f"verified {SAMPLES} samples, packed={size} bytes, max_delta={scratch}, crc32={crc:08x}")
+    print(f"verified {SAMPLES} samples, packed={size} bytes, crc32={checksum:08x}")
 
 
 if __name__ == "__main__":

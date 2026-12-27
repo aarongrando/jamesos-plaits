@@ -4307,21 +4307,6 @@ int16_t wav_integrated_waves[FM1_PLAITS_WAVE_SAMPLE_COUNT]
     FM1_PLAITS_WAVE_POOL_ATTR;
 #include "plaits/wav_integrated_waves_packed.inc"
 
-#if !FM1_PLAITS_WAVES_STACK_SCRATCH
-#if FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS
-#if defined(FM1_PATTERN_DEVICE) && FM1_PATTERN_DEVICE
-extern "C" uint8_t br_ps_target_arena[];
-#define fm1_waves_delta_scratch br_ps_target_arena
-static_assert(FM1_PLAITS_WAVES_MAX_DELTA_BYTES <= 7756u, "boot workspace too small");
-#else
-static uint8_t fm1_waves_delta_scratch[FM1_PLAITS_WAVES_MAX_DELTA_BYTES]
-    __attribute__((aligned(4), used));
-#endif
-#else
-static uint8_t fm1_waves_delta_scratch[FM1_PLAITS_WAVES_MAX_DELTA_BYTES]
-    FM1_PLAITS_WAVE_POOL_ATTR;
-#endif
-#endif
 #else
 const int16_t wav_integrated_waves[] FM1_FAST_CONST = {
   -20556, -20706, -20806, -20857,
@@ -10819,98 +10804,172 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR bool fm1_plaits_syx_init() {
 }
 #endif  // FM1_PLAITS_PACK_SYX
 
+#if FM1_PLAITS_PACK_WAVES
+// Most integrated waves are recalculated at boot by integer arithmetic, so
+// they do not depend on the compiler's floating-point settings.
+//
+// Add one sine to a source wave. The pitch counts half cycles per wave.
+static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveSine(
+    int64_t* x, uint32_t pitch, uint32_t weight) {
+  for (uint32_t n = 0; n < 128u; ++n) {
+    const int32_t sine = static_cast<int32_t>(
+        lut_sine[(2u * pitch * n) & 511u] * 1073741824.0f);
+    x[n] += (static_cast<int64_t>(sine) * weight) >> 16;
+  }
+}
+
+// A saw has every harmonic k at 1/k (power 1). A triangle has the odd ones
+// at 1/k^2 (power 2), here all with the same sign.
+static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveSeries(
+    int64_t* x, uint32_t pitch, uint32_t power, uint32_t weight,
+    uint32_t limit) {
+  for (uint32_t k = 1; pitch * k < limit; k += power) {
+    AddWaveSine(x, pitch * k, (weight << 24) / (power == 2 ? k * k : k));
+  }
+}
+
+static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveFormula(
+    int64_t* x, uint32_t row) {
+  static const uint8_t partials[] = {2, 6, 4, 8, 12, 16, 20, 24, 32};
+  const uint8_t* const formula = fm1_waves_formula;
+  const uint32_t group = row >> 3;
+  const uint32_t i = row & 7u;
+  if (group == 6 || group == 7) {
+    uint32_t levels = fm1_waves_drawbars[row - 48u];
+    for (uint32_t k = 0; k < 9; ++k, levels >>= 4) {
+      const uint32_t level = k == 8 ? fm1_waves_top_drawbar[row - 48u]
+                                    : levels & 15u;
+      AddWaveSine(x, partials[k], level << 16);
+    }
+  } else if (group == 8 || group == 9) {
+    // A triangle with a saw on top, then the other way around.
+    const uint32_t power = 10u - group;
+    const uint32_t first = group == 8 ? (i ? 2 : 8) : (i ? 1 : 2);
+    AddWaveSeries(x, 2, power, first, 128);
+    AddWaveSeries(x, formula[48u + i], 3u - power,
+                  group == 9 && i ? 2 : 1, 128);
+  } else if (group < 14) {
+    const uint32_t a = formula[group < 6 ? row : row - 24u];
+    if (group == 5) {
+      for (uint32_t k = a & 15u; k <= (a & 15u) + (a >> 4); ++k) {
+        AddWaveSeries(x, 2 * k, 2, 1, i ? 128 : 100);
+      }
+    } else if (group == 3 || group == 4) {
+      for (uint32_t k = 1; k <= a; ++k) {
+        const uint32_t weight = group == 3 ? 1u : 4u * k - 2u;
+        AddWaveSine(x, 2 * k, weight << 16);
+        if (group == 4) AddWaveSine(x, 8 * k, weight << 15);
+      }
+    } else {
+      for (uint32_t k = 0; k < (group == 2 ? 4u : 1u); ++k) {
+        AddWaveSine(x, a + 4 * k, 0x20000u >> ((k & 1u) | (group != 2)));
+      }
+    }
+  }
+  for (uint32_t n = 0; n < 128u; ++n) {
+    if (group == 11) x[n] *= 128u - n;
+    if (group == 14) x[n] = 1 << 24;
+    if ((group == 10 && ((n + 1u) & 127u) >= formula[72u + i]) ||
+        (group == 14 && ((n + 1u) & 127u) >= formula[80u + i])) x[n] = 0;
+  }
+}
+
+// Test the sign word only: shorter than a 64-bit comparison on both targets.
+static inline bool Negative(int64_t x) {
+  return static_cast<int32_t>(x >> 32) < 0;
+}
+
+static FM1_PLAITS_RESOURCE_INIT_ATTR void CenterWave(int64_t* x) {
+  int64_t sum = 0;
+  for (uint32_t n = 0; n < 128u; ++n) sum += x[n];
+  for (uint32_t n = 0; n < 128u; ++n) x[n] -= sum >> 7;
+}
+
+// Remove the mean of the source wave, scale its peak to 1024, sum it, then
+// center the result and round it.
+static FM1_PLAITS_RESOURCE_INIT_ATTR void IntegrateWave(
+    int64_t* x, int16_t* out) {
+  CenterWave(x);
+  int64_t peak = 0;
+  int64_t sum = 0;
+  for (uint32_t n = 0; n < 128u; ++n) {
+    const int64_t v = x[n];
+    if (Negative(peak - v)) peak = v;
+    if (Negative(peak + v)) peak = -v;
+    x[n] = sum += v;
+  }
+  CenterWave(x);
+  for (uint32_t n = 0; n < 128u; ++n) {
+    const int64_t v = x[n];
+    // The original rounds one near tie down that the float32 sine table
+    // places just above the middle. Raise the threshold by 1/8192.
+    int64_t rest = (Negative(v) ? -v : v) * 2048 + peak - (peak >> 12);
+    int32_t value = 0;
+    for (uint32_t bit = 15; bit-- > 0;) {
+      const int64_t next = rest - (peak << (bit + 1u));
+      value *= 2;
+      if (!Negative(next)) {
+        rest = next;
+        ++value;
+      }
+    }
+    out[(n + 4u) & 127u] = Negative(v) ? -value : value;
+  }
+}
+#endif  // FM1_PLAITS_PACK_WAVES
+
 }  // namespace plaits
 
 #if FM1_PLAITS_PACK_WAVES
 extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
     uint32_t *crc32_out) {
-#if defined(FM1_PATTERN_DEVICE) && FM1_PATTERN_DEVICE && FM1_PLAITS_WAVES_BOOT_SCRATCH_BSS && !FM1_PLAITS_WAVES_STACK_SCRATCH
-  /* Scratch aliases the pattern bank after boot. Never touch it twice. */
-  static uint8_t scratch_consumed;
-  if (scratch_consumed) return 0;
-  scratch_consumed = 1;
-#endif
   using fm1_plaits_wavepack::crc32_sample;
-  using fm1_plaits_wavepack::decode_wave_block;
-
-#if FM1_PLAITS_WAVES_STACK_SCRATCH
-  static_assert(FM1_PLAITS_WAVES_MAX_DELTA_BYTES <= 8192u,
-                "wave decoder stack scratch exceeds the bounded boot frame");
-  struct WaveScratchWithCanaries {
-    uint32_t before;
-    uint8_t bytes[FM1_PLAITS_WAVES_MAX_DELTA_BYTES];
-    uint32_t after;
-  } wave_scratch;
-  static_assert(sizeof(WaveScratchWithCanaries) <= 8200u,
-                "wave decoder scratch and canaries exceed the boot bound");
-  wave_scratch.before = 0x46a8d15bu;
-  wave_scratch.after = 0xb9572ea4u;
-  uint8_t *const delta_scratch = wave_scratch.bytes;
-#else
-  uint8_t *const delta_scratch = plaits::fm1_waves_delta_scratch;
-#endif
-
-  uint32_t packed_offset = 0;
-  uint32_t sample_offset = 0;
-  uint32_t crc = 0xffffffffu;
-  bool valid = true;
-  for (uint32_t block = 0; block < FM1_PLAITS_WAVE_BLOCK_COUNT; ++block) {
-    const uint32_t compressed_size = plaits::fm1_waves_block_sizes[block];
-    const uint32_t sample_count =
-        (FM1_PLAITS_WAVES_STORED_SAMPLES - sample_offset < FM1_PLAITS_WAVE_BLOCK_SAMPLES)
-            ? FM1_PLAITS_WAVES_STORED_SAMPLES - sample_offset
-            : FM1_PLAITS_WAVE_BLOCK_SAMPLES;
-    if (compressed_size > FM1_PLAITS_WAVES_PACKED_SIZE - packed_offset ||
-        !decode_wave_block(
-            plaits::fm1_waves_packed + packed_offset, compressed_size,
-            delta_scratch, FM1_PLAITS_WAVES_MAX_DELTA_BYTES,
-            plaits::wav_integrated_waves + sample_offset, sample_count)) {
-      valid = false;
-      break;
-    }
-    packed_offset += compressed_size;
-    sample_offset += sample_count;
-  }
-#if FM1_PLAITS_WAVES_STACK_SCRATCH
-  if (wave_scratch.before != 0x46a8d15bu ||
-      wave_scratch.after != 0xb9572ea4u) {
-    return 0;
-  }
-#endif
-  if (!valid || packed_offset != FM1_PLAITS_WAVES_PACKED_SIZE ||
-      sample_offset != FM1_PLAITS_WAVES_STORED_SAMPLES) {
-    return 0;
-  }
-
-  // Expand in place from the last wave. Every earlier row has at most 128
-  // stored samples and occupies 132 samples after restoring its guards.
-  // The signed offset selects a reflected (+) or inverted reflected (-)
-  // half-wave. A zero offset carries a full period.
-  static_assert(sizeof(plaits::fm1_waves_reflections) * 132u ==
-                FM1_PLAITS_WAVE_SAMPLE_COUNT, "wave reflection table");
-  static_assert(FM1_PLAITS_WAVES_STORED_SAMPLES <= FM1_PLAITS_WAVE_SAMPLE_COUNT,
-                "encoded waves exceed destination");
   int16_t* const waves = plaits::wav_integrated_waves;
-  for (uint32_t row = sizeof(plaits::fm1_waves_reflections); row-- > 0;) {
-    const int key = plaits::fm1_waves_reflections[row];
-    const uint32_t start = key < 0 ? -key : key;
-    const uint32_t count = start ? 64u : 128u;
-    if (start > 64u || sample_offset < count) return 0;
-    sample_offset -= count;
-    if (sample_offset > row * 132u) return 0;
+#if FM1_PLAITS_PACK_SINE
+  // The recalculated waves read the finished sine table.
+  if (!plaits::fm1_lut_sine_init()) return 0;
+#endif
+  // Unpack the stored samples to the start of the bank. Every row made from
+  // them lies behind them, and the last rows are written first.
+  static_assert(FM1_PLAITS_WAVES_STORED_SAMPLES <= 96u * 132u,
+                "stored samples reach the rows made from them");
+  if (!fm1_plaits_wavepack::decode_waves(
+          plaits::fm1_waves_packed, sizeof(plaits::fm1_waves_packed),
+          waves, FM1_PLAITS_WAVES_STORED_SAMPLES)) return 0;
+  for (uint32_t row = FM1_PLAITS_WAVE_SAMPLE_COUNT / 132u; row-- > 0;) {
     int16_t* const dst = waves + row * 132u;
-    for (uint32_t k = count; k-- > 0;) {
-      dst[start + k] = waves[sample_offset + k];
-    }
-    if (start) {
-      for (uint32_t k = 0; k < 64u; ++k) {
-        const int value = dst[start + k];
-        dst[(start - 1u - k) & 127u] = key < 0 ? -value : value;
+    if (row >= 96u && row < 112u) {
+      for (uint32_t k = 0; k < 128u; ++k) {
+        dst[k] = waves[(row - 96u) * 128u + k];
       }
+    } else if (row >= 120u && row < 176u) {
+      // Half a period, mirrored about the gap before sample 4.
+      for (uint32_t k = 0; k < 64u; ++k) {
+        dst[4u + k] = dst[(3u - k) & 127u] =
+            waves[16u * 128u + (row - 120u) * 64u + k];
+      }
+    } else {
+      // Eight 8-bit waves, then four with half the period. Rows 187 and 189
+      // to 191 play the matching long wave twice as fast.
+      const uint32_t i = row & 7u;
+      const int16_t* source = waves + (16u * 128u + 56u * 64u) + i * 128u;
+      uint32_t mask = 127;
+      const uint32_t fast = row >= 184u && ((0xe8u >> i) & 1u);
+      if (row >= 184u && !fast) {
+        source = waves + (24u * 128u + 56u * 64u) + (i - (i > 3u)) * 64u;
+        mask = 63;
+      }
+      int64_t x[128];
+      for (uint32_t k = 0; k < 128u; ++k) {
+        x[k] = row < 176u ? 0 : static_cast<int64_t>(
+            source[(k << fast) & mask]) * (1 << 24);
+      }
+      if (row < 176u) plaits::AddWaveFormula(x, row);
+      plaits::IntegrateWave(x, dst);
     }
     for (uint32_t k = 0; k < 4u; ++k) dst[128 + k] = dst[k];
   }
-  if (sample_offset) return 0;
+  uint32_t crc = 0xffffffffu;
   for (uint32_t i = 0; i < FM1_PLAITS_WAVE_SAMPLE_COUNT; ++i) {
     crc = crc32_sample(crc, waves[i]);
   }
@@ -10929,11 +10988,8 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
 #if FM1_PLAITS_PACK_SYX
   if (!plaits::fm1_plaits_syx_init()) return 0;
 #endif
-#if FM1_PLAITS_PACK_SINE
-  if (!plaits::fm1_lut_sine_init()) return 0;
-#if FM1_SIX_OP_SINE_SLOPE_TABLE
+#if FM1_PLAITS_PACK_SINE && FM1_SIX_OP_SINE_SLOPE_TABLE
   plaits::fm1_lut_sine_slopes_init();
-#endif
 #endif
   return 1;
 }
