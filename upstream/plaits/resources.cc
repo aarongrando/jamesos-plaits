@@ -3732,7 +3732,9 @@ const float lut_svf_shift[] = {
    9.996083544e-01,  9.996303357e-01,  9.996510834e-01,  9.996706665e-01,
    9.996891506e-01,  9.997065972e-01,  9.997230647e-01,  9.997386078e-01,
    9.997532786e-01,  9.997671260e-01,  9.997801962e-01,  9.997925329e-01,
-   9.998041771e-01,  9.998151678e-01,  9.998255416e-01,  9.998353332e-01,
+   9.998041771e-01,  9.998151678e-01,
+#if !FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+   9.998255416e-01,  9.998353332e-01,
    9.998445753e-01,  9.998532986e-01,  9.998615323e-01,  9.998693039e-01,
    9.998766393e-01,  9.998835630e-01,  9.998900981e-01,  9.998962664e-01,
    9.999020885e-01,  9.999075839e-01,  9.999127708e-01,  9.999176666e-01,
@@ -3765,7 +3767,10 @@ const float lut_svf_shift[] = {
    9.999998088e-01,  9.999998195e-01,  9.999998296e-01,  9.999998392e-01,
    9.999998482e-01,  9.999998567e-01,  9.999998648e-01,  9.999998724e-01,
    9.999998795e-01,
+#endif
 };
+static_assert(sizeof(lut_svf_shift) / sizeof(float) == LUT_SVF_SHIFT_SIZE,
+              "String compensation table size");
 const float lut_4x_downsampler_fir[] = {
    2.442415000e-02,  9.297315000e-02,  1.671293800e-01,  2.154733200e-01,
 };
@@ -10658,7 +10663,7 @@ static_assert(sizeof(float) == sizeof(uint32_t) &&
                   __FLT_RADIX__ == 2 && __FLT_MANT_DIG__ == 24 &&
                   __FLT_MAX_EXP__ == 128,
               "sine pack requires IEEE-754 float32");
-static_assert(LUT_SINE_SIZE == 641, "sine pack payload is for 641 samples");
+static_assert(LUT_SINE_SIZE == 641, "one sine period and a quarter-wave guard");
 
 #if FM1_SIX_OP_SINE_SLOPE_TABLE
 #if FM1_SIX_OP_SINE_SLOPE_TEST
@@ -10720,32 +10725,6 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR void fm1_lut_sine_slopes_init() {
 }
 #endif
 
-static FM1_PLAITS_RESOURCE_INIT_ATTR uint32_t fm1_lut_sine_word(
-    uint32_t index) {
-  /* The 641-entry source is one 512-sample cycle plus a 128-sample guard. */
-  const uint32_t phase = index > 512u ? index - 512u : index;
-  uint32_t quarter_index;
-  bool negative = false;
-  if (phase <= 128u) {
-    quarter_index = phase;
-  } else if (phase <= 256u) {
-    quarter_index = 256u - phase;
-  } else if (phase <= 384u) {
-    quarter_index = phase - 256u;
-    negative = true;
-  } else {
-    quarter_index = 512u - phase;
-    negative = true;
-  }
-  uint32_t bits = fm1_lut_sine_quarter_bits[quarter_index];
-  if (negative) bits ^= UINT32_C(0x80000000);
-  if (index == fm1_lut_sine_correction_indices[0])
-    bits = fm1_lut_sine_correction_bits[0];
-  else if (index == fm1_lut_sine_correction_indices[1])
-    bits = fm1_lut_sine_correction_bits[1];
-  return bits;
-}
-
 static FM1_PLAITS_RESOURCE_INIT_ATTR uint32_t fm1_lut_sine_crc_word(
     uint32_t crc, uint32_t bits) {
   for (uint32_t byte = 0; byte < 4u; ++byte) {
@@ -10757,10 +10736,37 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR uint32_t fm1_lut_sine_crc_word(
 }
 
 static FM1_PLAITS_RESOURCE_INIT_ATTR bool fm1_lut_sine_init() {
+  // For t = pi/256 the second difference of sin(i*t) is
+  // -4*sin(t/2)^2 * sin(i*t). Accumulate the first quadrant in Q43.
+  // Taking the Q31 sample times the Q44 coefficient and shifting by 32
+  // gives the Q43 correction. The resulting floats match all 129 words.
+  constexpr uint64_t kFirst = 107941592287ull;  // round(sin(t) * 2^43)
+  constexpr uint32_t kCurvature = 2649318509u;  // round(4*sin(t/2)^2 * 2^44)
+  float* const sine = fm1_lut_sine_storage;
+  uint64_t difference = kFirst;
+  uint64_t value = 0;
+  uint32_t sample = 0;
+  sine[0] = 0.0f;
+  for (uint32_t i = 1; i <= 128; ++i) {
+    const uint64_t product = static_cast<uint64_t>(kCurvature) * sample;
+    difference -= (product + 0x80000000u) >> 32;
+    value += difference;
+    sample = static_cast<uint32_t>((value + 2048u) >> 12);
+    const float y = static_cast<float>(sample) * (1.0f / 2147483648.0f);
+    sine[i] = y;
+    sine[256 - i] = y;
+    sine[512 + i] = y;
+    sine[256 + i] = -y;
+    sine[512 - i] = -y;
+  }
+  for (uint32_t i = 0; i < 2; ++i) {
+    memcpy(&sine[fm1_lut_sine_correction_indices[i]],
+           &fm1_lut_sine_correction_bits[i], sizeof(float));
+  }
   uint32_t crc = 0xffffffffu;
   for (uint32_t i = 0; i < LUT_SINE_SIZE; ++i) {
-    const uint32_t bits = fm1_lut_sine_word(i);
-    memcpy(&fm1_lut_sine_storage[i], &bits, sizeof(bits));
+    uint32_t bits;
+    memcpy(&bits, &sine[i], sizeof(bits));
     crc = fm1_lut_sine_crc_word(crc, bits);
   }
   return (crc ^ 0xffffffffu) == FM1_PLAITS_PACKED_SINE_CRC32;

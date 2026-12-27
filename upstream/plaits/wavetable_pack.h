@@ -9,7 +9,7 @@
 #define FM1_PLAITS_PACK_WAVES 1
 #endif
 
-/* Decode the long sine lookup table at boot from its exact quarter-wave form. */
+/* Reconstruct the original sine words at boot from the first quadrant. */
 #ifndef FM1_PLAITS_PACK_SINE
 #define FM1_PLAITS_PACK_SINE 1
 #endif

@@ -26,6 +26,8 @@ static void ReferenceFold(const float* x) {
 int main() {
   uint32_t crc;
   if (!fm1_plaits_waves_init(&crc)) return 1;
+  std::fwrite(lut_sine, sizeof(float), LUT_SINE_SIZE, stdout);
+  std::fwrite(lut_svf_shift, sizeof(float), 130, stdout);
   std::fwrite(stmlib::lut_pitch_ratio_high, sizeof(float), 257, stdout);
   std::fwrite(lut_ws_linear, sizeof(int16_t), 257, stdout);
 #if FM1_PLAITS_SINE_PAIRS

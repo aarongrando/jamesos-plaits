@@ -125,7 +125,13 @@ extern const int16_t wav_integrated_waves[];
 #define LUT_STIFFNESS 4
 #define LUT_STIFFNESS_SIZE 65
 #define LUT_SVF_SHIFT 5
+// String is the sole reader. Its cutoff reaches 128 semitones at
+// infinite decay. Interpolation also reads the following sample.
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+#define LUT_SVF_SHIFT_SIZE 130
+#else
 #define LUT_SVF_SHIFT_SIZE 257
+#endif
 #define LUT_4X_DOWNSAMPLER_FIR 6
 #define LUT_4X_DOWNSAMPLER_FIR_SIZE 4
 #define LUT_WS_INVERSE_TAN 0

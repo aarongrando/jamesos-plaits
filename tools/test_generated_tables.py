@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def tables(tmp, target):
     exe = Path(tmp) / target
-    flags = [] if target == 'reference' else [
+    flags = [
+        '-DFM1_PLAITS_PACK_SINE=0', '-DFM1_SIX_OP_SINE_SLOPE_TABLE=0',
+    ] if target == 'reference' else [
         f'-DBR_PRODUCT_{target}=1', '-DFM1_TOOLCHAIN_PI32V2_LLVM=1',
     ]
     subprocess.run([
@@ -27,7 +29,7 @@ class GeneratedTablesTest(unittest.TestCase):
     def test_all_coefficients(self):
         with tempfile.TemporaryDirectory() as tmp:
             reference = tables(tmp, 'reference')
-            self.assertEqual(len(reference), 257 * 6 + 512 * 8 + 513 * 16)
+            self.assertEqual(len(reference), (641 + 130) * 4 + 257 * 6 + 512 * 8 + 513 * 16)
             for product in ('FM1', 'SMK37'):
                 with self.subTest(product=product):
                     actual = tables(tmp, product)
