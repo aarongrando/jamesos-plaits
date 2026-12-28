@@ -263,24 +263,22 @@ class VariableSawOscillator {
           phase = RoundedSum(phase, frequency);
           if (high) {
             const float value = scale(1.0f + kVariableSawNotchDepth);
-#pragma clang loop unroll_count(8)
-            for (size_t i = 1; i < n; ++i) *out++ += value;
+            Repeat<8>(n - 1, [&]() __attribute__((always_inline)) {
+              *out++ += value;
+            });
             phase = AdvanceRun(phase, frequency, per_frequency, n - 1);
           } else {
-#pragma clang loop unroll_count(8)
-            for (size_t i = 1; i < n; ++i) {
+            Repeat<8>(n - 1, [&]() __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
               *out++ += scale(phase);
               phase += frequency;
-            }
+            });
           }
           next_sample = high ? 1.0f + kVariableSawNotchDepth : phase;
         } else if (high) {
-#pragma clang loop unroll_count(2)
-          for (size_t i = 0; i < n; ++i) step(true);
+          Repeat<2>(n, [&]() __attribute__((always_inline)) { step(true); });
         } else {
-#pragma clang loop unroll_count(4)
-          for (size_t i = 0; i < n; ++i) step(false);
+          Repeat<4>(n, [&]() __attribute__((always_inline)) { step(false); });
         }
         previous_pw = pw;
         size -= n;

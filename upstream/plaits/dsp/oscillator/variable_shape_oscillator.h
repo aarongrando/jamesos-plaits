@@ -693,8 +693,7 @@ class VariableShapeOscillator {
             // always has gain 0.5. Dropping the terms with 0 or 1 keeps
             // every rounding of the general expression below.
             const auto pulse = [&](bool one, bool add, bool minus) __attribute__((always_inline)) {
-#pragma clang loop unroll_count(4)
-              for (size_t i = 1; i < n; ++i) {
+              Repeat<4>(n - 1, [&]() __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
                 const float x = slave_phase;
                 slave_phase += slave_frequency;
@@ -703,11 +702,11 @@ class VariableShapeOscillator {
                 *out = add ? *out + (value - 0.5f)
                     : minus ? 0.5f - value : (value - 0.5f) * (2.0f * gain);
                 ++out;
-              }
+              });
             };
             const auto run = [&](bool triangle, bool add) __attribute__((always_inline)) {
-#pragma clang loop unroll_count(enable_sync ? 2 : 4)
-              for (size_t i = 1; i < n; ++i) {
+              Repeat<enable_sync ? 2 : 4>(
+                  n - 1, [&]() __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
                 const float x = slave_phase;
                 slave_phase += slave_frequency;
@@ -716,7 +715,7 @@ class VariableShapeOscillator {
                 const float sample = (value - 0.5f) * (2.0f * gain);
                 *out = add ? *out + sample : sample;
                 ++out;
-              }
+              });
             };
             if (enable_sync && !has_triangle) {
               if (mode == RUN_ADD) {

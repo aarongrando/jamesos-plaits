@@ -152,166 +152,169 @@ __attribute__((naked, noinline)) static void RenderFrames(
       "r9 = 0x3F800000" FM1_FM_SAVE(FM1_FM_FEEDBACK_SCALE, "r7")
       "3:\n\t"
       "r12 = r13 * r7 (f)" FM1_FM_LOAD("r10", FM1_FM_MODULATOR_PHASE)
-      "r9 = r12 + r9 (f)" FM1_FM_LOAD("r12", FM1_FM_CARRIER_STEP)
-      "r11 = r9 * r2 (f)\n\t"
-      "r11 = ftou(r11) (trunc)" FM1_FM_LOAD("r14", FM1_FM_AMOUNT_PM)
-      "r11 = r10 + r11" FM1_FM_LOAD("r7", FM1_FM_CARRIER_PHASE)
-      "r8 = r11 >> 23" FM1_FM_LOAD("r9", FM1_FM_CARRIER_STEP)
-      "r4 <= insert(r8, p:3, l:9)" FM1_FM_LOAD("r8", FM1_FM_CARRIER_STEP)
-      "r12 = r7 + r12\n\t"
-      "r6 = r11 << 9" FM1_FM_WITH("r7 = [r4+4]")
-      "r6 = utof(r6)" FM1_FM_WITH("r2 = [r4+0]")
-      "r10 = r6 * r7 (f)\n\t"
-      "r10 = r2 + r10 (f)" FM1_FM_LOAD("r6", FM1_FM_POLE)
-      "r14 = r10 * r14 (f)\n\t"
-      "r14 = r14 + r15 (f)\n\t"
-      "r14 = ftou(r14) (trunc)" FM1_FM_LOAD("r10", FM1_FM_FEEDBACK_SCALE)
-      "r2 = r14 << 6" FM1_FM_LOAD("r14", FM1_FM_SUB_PM)
-      "r2 = r2 + r12" FM1_FM_LOAD("r7", FM1_FM_SUB_PHASE)
-      "r3_r2 <<= 9\n\t"
-      "r4 <= insert(r3, p:3, l:9)" FM1_FM_LOAD("r0", FM1_FM_SUB_STEP)
-      "r3 = utof(r2)\n\t"
-      "r0 = r7 + r0\n\t"
-      "r8 = r12 + r8" FM1_FM_WITH("r7 = [r4+4]")
-      "r9 = r8 + r9" FM1_FM_WITH("r2 = [r4+0]")
-      "r12 = r3 * r7 (f)\n\t"
-      "r12 = r2 + r12 (f)" FM1_FM_LOAD("r2", FM1_FM_ONE)
-      "r3 = r12 - r13 (f)\n\t"
-      "r13 += r3 * r6 (f)\n\t"
-      "r10 = r13 * r10 (f)" FM1_FM_LOAD("r6", FM1_FM_MODULATOR_F)
-      "r14 = r12 * r14 (f)\n\t"
-      "r10 = r10 + r2 (f)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r0")
-      "r10 = r10 * r6 (f)\n\t"
-      "r10 = ftou(r10) (trunc)\n\t"
-      "r11 = r11 + r10" FM1_FM_SAVE(FM1_FM_FRAMES, "r1")
-      "r14 = r14 + r15 (f)" FM1_FM_LOAD("r10", FM1_FM_AMOUNT_PM)
-      "r2 = r11 >> 23\n\t"
-      "r4 <= insert(r2, p:3, l:9)\n\t"
-      "r2 = r11 << 9" FM1_FM_LOAD("r5", FM1_FM_FIR3)
-      "r6 = ftou(r14) (trunc)\n\t"
-      "r14 = utof(r2)" FM1_FM_WITH("r1 = [r4+4]")
-      "r6 = r6 << 6" FM1_FM_WITH("r2 = [r4+0]")
-      "r14 = r14 * r1 (f)\n\t"
-      "r14 = r2 + r14 (f)\n\t"
-      "r14 = r14 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR0)
-      "r14 = r14 + r15 (f)" FM1_FM_LOAD("r7", FM1_FM_SUB_PHASE)
-      "r14 = ftou(r14) (trunc)\n\t"
-      "r3 = r14 << 6" FM1_FM_LOAD("r14", FM1_FM_CARRIER_FIR)
-      "r2 = r3 + r8\n\t"
-      "r3_r2 <<= 9\n\t"
-      "r4 <= insert(r3, p:3, l:9)" FM1_FM_LOAD("r3", FM1_FM_POLE)
-      "r14 += r12 * r5 (f)\n\t"
-      "r5 = utof(r2)" FM1_FM_LOAD("r8", FM1_FM_SUB_STEP)
-      "r2 = r6 + r0" FM1_FM_WITH("r6 = [r4+0]")
-      "r10 = r12 * r10 (f)" FM1_FM_WITH("r0 = [r4+4]")
-      "r7 = r7 + r8" FM1_FM_LOAD("r12", FM1_FM_ONE)
-      "r8 = r5 * r0 (f)\n\t"
-      "r8 = r6 + r8 (f)\n\t"
-      "r6 = r8 - r13 (f)" FM1_FM_LOAD("r0", FM1_FM_FEEDBACK_SCALE)
-      "r13 += r6 * r3 (f)\n\t"
-      "r0 = r13 * r0 (f)" FM1_FM_LOAD("r6", FM1_FM_MODULATOR_F)
-      "r12 = r0 + r12 (f)\n\t"
-      "r0 = r12 * r6 (f)" FM1_FM_LOAD("r12", FM1_FM_SUB_PM)
+      "r11 = r12 + r9 (f)" FM1_FM_LOAD("r12", FM1_FM_CARRIER_STEP)
+      "r11 = r11 * r2 (f)" FM1_FM_LOAD("r14", FM1_FM_AMOUNT_PM)
+      "r5 = ftou(r11) (trunc)" FM1_FM_LOAD("r11", FM1_FM_SUB_STEP)
+      "r10 = r10 + r5\n\t"
+      "r5 = r10 >> 23\n\t"
+      "r4 <= insert(r5, p:3, l:9)\n\t"
+      "r6 = r10 << 9" FM1_FM_LOAD("r5", FM1_FM_CARRIER_PHASE)
+      "r6 = utof(r6)\n\t"
+      "r0 = [r4+4]\n\t"
+      "r7 = r5 + r12" FM1_FM_WITH("r5 = [r4+0]")
+      "r6 = r6 * r0 (f)\n\t"
+      "r6 = r5 + r6 (f)" FM1_FM_LOAD("r5", FM1_FM_CARRIER_STEP)
+      "r6 = r6 * r14 (f)" FM1_FM_LOAD("r14", FM1_FM_POLE)
+      "r0 = r6 + r15 (f)" FM1_FM_LOAD("r6", FM1_FM_SUB_PHASE)
       "r0 = ftou(r0) (trunc)\n\t"
-      "r0 = r11 + r0\n\t"
-      "r6 = r0 >> 23\n\t"
-      "r11 = r8 * r12 (f)\n\t"
-      "r5 = r0 << 9" FM1_FM_LOAD("r12", FM1_FM_FIR2)
-      "r4 <= insert(r6, p:3, l:9)" FM1_FM_LOAD("r6", FM1_FM_FIR1)
-      "r14 += r8 * r12 (f)\n\t"
+      "r0 = r0 << 6\n\t"
+      "r2 = r0 + r7\n\t"
       "r3_r2 <<= 9\n\t"
-      "r10 += r8 * r6 (f)\n\t"
-      "r8 = utof(r5)" FM1_FM_WITH("r6 = [r4+0]")
-      "r12 = utof(r2)\n\t"
-      "r11 = r11 + r15 (f)" FM1_FM_WITH("r2 = [r4+4]")
+      "r0 = r7 + r5" FM1_FM_LOAD("r5", FM1_FM_FEEDBACK_SCALE)
       "r4 <= insert(r3, p:3, l:9)\n\t"
-      "r2 = r8 * r2 (f)" FM1_FM_LOAD("r8", FM1_FM_AMOUNT_PM)
-      "r3 = r6 + r2 (f)\n\t"
-      "r11 = ftou(r11) (trunc)\n\t"
-      "r8 = r3 * r8 (f)\n\t"
-      "r8 = r8 + r15 (f)\n\t"
-      "r8 = ftou(r8) (trunc)\n\t"
-      "r8 = r8 << 6\n\t"
-      "r2 = r8 + r9" FM1_FM_WITH("r5 = [r4+0]")
-      "r3_r2 <<= 9\n\t"
-      "r4 <= insert(r3, p:3, l:9)" FM1_FM_WITH("r6 = [r4+4]")
-      "r8 = utof(r2)\n\t"
-      "r3 = r12 * r6 (f)" FM1_FM_LOAD("r12", FM1_FM_CARRIER_STEP)
-      "r5 = r5 + r3 (f)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r7")
-      "r11 = r11 << 6" FM1_FM_WITH("r3 = [r4+4]")
-      "r2 = r11 + r7" FM1_FM_WITH("r7 = [r4+0]")
-      "r8 = r8 * r3 (f)\n\t"
-      "r11 = r7 + r8 (f)\n\t"
-      "r8 = r11 - r13 (f)" FM1_FM_LOAD("r3", FM1_FM_POLE)
-      "r9 = r9 + r12" FM1_FM_LOAD("r7", FM1_FM_FEEDBACK_SCALE)
-      "r13 += r8 * r3 (f)" FM1_FM_LOAD("r8", FM1_FM_ONE)
-      "r3_r2 <<= 9\n\t"
-      "r4 <= insert(r3, p:3, l:9)\n\t"
-      "r12 = utof(r2)" FM1_FM_LOAD("r2", FM1_FM_MODULATOR_F)
-      "r3 = r13 * r7 (f)\n\t"
-      "r8 = r3 + r8 (f)\n\t"
-      "r8 = r8 * r2 (f)" FM1_FM_WITH("r2 = [r4+4]")
-      "r8 = ftou(r8) (trunc)\n\t"
-      "r7 = r12 * r2 (f)" FM1_FM_LOAD("r6", FM1_FM_SUB_PHASE)
-      "r12 = r0 + r8" FM1_FM_LOAD("r8", FM1_FM_SUB_PM)
-      "r3 = r12 >> 23\n\t"
-      "r8 = r11 * r8 (f)" FM1_FM_LOAD("r0", FM1_FM_SUB_STEP)
-      "r12 = r12 << 9" FM1_FM_SAVE(FM1_FM_MODULATOR_PHASE, "r12")
-      "r2 = r6 + r0" FM1_FM_WITH("r6 = [r4+0]")
-      "r4 <= insert(r3, p:3, l:9)\n\t"
-      "r3 = utof(r12)\n\t"
-      "r12 = r6 + r7 (f)" FM1_FM_LOAD("r0", FM1_FM_FIR1)
-      "r7 = r8 + r15 (f)" FM1_FM_WITH("r6 = [r4+4]")
-      "r14 += r11 * r0 (f)" FM1_FM_WITH("r0 = [r4+0]")
-      "r3 = r3 * r6 (f)" FM1_FM_LOAD("r8", FM1_FM_AMOUNT_PM)
-      "r6 = ftou(r7) (trunc)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r2")
-      "r7 = r0 + r3 (f)\n\t"
-      "r0 = r6 << 6" FM1_FM_LOAD("r6", FM1_FM_SUB_FIR)
-      "r8 = r7 * r8 (f)" FM1_FM_LOAD("r1", FM1_FM_SUB_PHASE)
-      "r8 = r8 + r15 (f)\n\t"
-      "r3 = ftou(r8) (trunc)" FM1_FM_LOAD("r8", FM1_FM_FIR3)
-      "r3 = r3 << 6\n\t"
-      "r6 += r5 * r8 (f)" FM1_FM_LOAD("r7", FM1_FM_SUB_STEP)
-      "r8 = r3 + r9" FM1_FM_SAVE(FM1_FM_CARRIER_PHASE, "r9")
-      "r9_r8 <<= 9\n\t"
-      "r2 = r0 + r2" FM1_FM_LOAD("r3", FM1_FM_FIR2)
-      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r9", FM1_FM_SUB_PM)
-      "r10 += r11 * r3 (f)\n\t"
-      "r3_r2 <<= 9\n\t"
-      "r1 = r1 + r7" FM1_FM_WITH("r0 = [r4+0]")
-      "r4 <= insert(r3, p:3, l:9)" FM1_FM_WITH("r3 = [r4+4]")
+      "r12 = r0 + r12\n\t"
       "r7 = utof(r2)\n\t"
-      "r8 = utof(r8)\n\t"
-      "r11 = r8 * r3 (f)" FM1_FM_LOAD("r8", FM1_FM_FIR3)
-      "r0 = r0 + r11 (f)" FM1_FM_LOAD("r3", FM1_FM_FIR1)
-      "r11 = r0 * r8 (f)" FM1_FM_LOAD("r8", FM1_FM_FIR0)
-      "r9 = r0 * r9 (f)\n\t"
-      "r11 = r10 + r11 (f)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r1")
-      "r10 = r9 + r15 (f)\n\t"
-      "r9 = ftou(r10) (trunc)" FM1_FM_LOAD("r10", FM1_FM_FIR2)
-      "r11 = r5 * r8 (f)" FM1_FM_SAVE(FM1_FM_CARRIER_FIR, "r11")
-      "r8 = r9 << 6" FM1_FM_WITH("r5 = [r4+0]")
-      "r8 = r8 + r1" FM1_FM_WITH("r1 = [r4+4]")
+      "r8 = [r4+4]\n\t"
+      "r11 = r6 + r11" FM1_FM_WITH("r6 = [r4+0]")
+      "r7 = r7 * r8 (f)\n\t"
+      "r7 = r6 + r7 (f)" FM1_FM_LOAD("r6", FM1_FM_SUB_PM)
+      "r9 = r7 - r13 (f)" FM1_FM_LOAD("r8", FM1_FM_ONE)
+      "r13 += r9 * r14 (f)" FM1_FM_LOAD("r14", FM1_FM_MODULATOR_F)
+      "r9 = r13 * r5 (f)" FM1_FM_LOAD("r5", FM1_FM_AMOUNT_PM)
+      "r9 = r9 + r8 (f)" FM1_FM_LOAD("r8", FM1_FM_FIR3)
+      "r14 = r9 * r14 (f)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r11")
+      "r14 = ftou(r14) (trunc)\n\t"
+      "r10 = r10 + r14\n\t"
+      "r14 = r10 >> 23\n\t"
+      "r9 = r10 << 9\n\t"
+      "r4 <= insert(r14, p:3, l:9)\n\t"
+      "r14 = utof(r9)\n\t"
+      "r1 = r7 * r6 (f)" FM1_FM_SAVE(FM1_FM_FRAMES, "r1")
+      "r9 = r1 + r15 (f)" FM1_FM_WITH("r1 = [r4+4]")
+      "r9 = ftou(r9) (trunc)" FM1_FM_WITH("r3 = [r4+0]")
+      "r14 = r14 * r1 (f)\n\t"
+      "r1 = r3 + r14 (f)" FM1_FM_LOAD("r14", FM1_FM_FIR0)
+      "r1 = r1 * r5 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_STEP)
+      "r3 = r1 + r15 (f)" FM1_FM_LOAD("r1", FM1_FM_CARRIER_FIR)
+      "r3 = ftou(r3) (trunc)\n\t"
+      "r3 = r3 << 6\n\t"
+      "r2 = r3 + r0\n\t"
+      "r3_r2 <<= 9\n\t"
+      "r0 = r11 + r5" FM1_FM_LOAD("r5", FM1_FM_ONE)
+      "r4 <= insert(r3, p:3, l:9)\n\t"
+      "r1 += r7 * r8 (f)\n\t"
+      "r14 = r7 * r14 (f)" FM1_FM_WITH("r7 = [r4+4]")
+      "r8 = utof(r2)\n\t"
+      "r9 = r9 << 6\n\t"
+      "r8 = r8 * r7 (f)" FM1_FM_WITH("r7 = [r4+0]")
+      "r2 = r9 + r11\n\t"
+      "r11 = r7 + r8 (f)" FM1_FM_LOAD("r3", FM1_FM_POLE)
+      "r8 = r11 - r13 (f)" FM1_FM_LOAD("r7", FM1_FM_FEEDBACK_SCALE)
+      "r13 += r8 * r3 (f)\n\t"
+      "r8 = r13 * r7 (f)" FM1_FM_LOAD("r7", FM1_FM_MODULATOR_F)
+      "r5 = r8 + r5 (f)\n\t"
+      "r7 = r5 * r7 (f)" FM1_FM_LOAD("r5", FM1_FM_FIR2)
+      "r7 = ftou(r7) (trunc)\n\t"
+      "r10 = r10 + r7\n\t"
+      "r7 = r10 >> 23\n\t"
+      "r8 = r10 << 9\n\t"
+      "r4 <= insert(r7, p:3, l:9)\n\t"
+      "r3_r2 <<= 9\n\t"
+      "r7 = utof(r8)\n\t"
+      "r8 = utof(r2)\n\t"
+      "r9 = r11 * r6 (f)" FM1_FM_WITH("r6 = [r4+0]")
+      "r9 = r9 + r15 (f)" FM1_FM_WITH("r2 = [r4+4]")
+      "r4 <= insert(r3, p:3, l:9)\n\t"
+      "r3 = r7 * r2 (f)" FM1_FM_LOAD("r7", FM1_FM_AMOUNT_PM)
+      "r3 = r6 + r3 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR1)
+      "r2 = r3 * r7 (f)" FM1_FM_WITH("r7 = [r4+0]")
+      "r1 += r11 * r5 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r2 = r2 + r15 (f)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r0")
+      "r2 = ftou(r2) (trunc)\n\t"
+      "r2 = r2 << 6\n\t"
+      "r2 = r2 + r12\n\t"
+      "r3_r2 <<= 9\n\t"
+      "r14 += r11 * r6 (f)" FM1_FM_LOAD("r11", FM1_FM_CARRIER_STEP)
+      "r4 <= insert(r3, p:3, l:9)\n\t"
+      "r5 = r8 * r5 (f)" FM1_FM_LOAD("r3", FM1_FM_POLE)
+      "r6 = ftou(r9) (trunc)\n\t"
+      "r6 = r6 << 6\n\t"
+      "r8 = utof(r2)\n\t"
+      "r7 = r7 + r5 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r2 = r6 + r0\n\t"
+      "r6 = r8 * r5 (f)" FM1_FM_WITH("r5 = [r4+0]")
+      "r9 = r12 + r11\n\t"
+      "r11 = r5 + r6 (f)" FM1_FM_LOAD("r12", FM1_FM_FEEDBACK_SCALE)
+      "r6 = r11 - r13 (f)" FM1_FM_LOAD("r5", FM1_FM_ONE)
+      "r13 += r6 * r3 (f)" FM1_FM_LOAD("r6", FM1_FM_SUB_STEP)
+      "r6 = r0 + r6\n\t"
+      "r3_r2 <<= 9\n\t"
+      "r0 = r13 * r12 (f)" FM1_FM_LOAD("r12", FM1_FM_MODULATOR_F)
+      "r4 <= insert(r3, p:3, l:9)\n\t"
+      "r3 = utof(r2)\n\t"
+      "r0 = r0 + r5 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_PM)
+      "r12 = r0 * r12 (f)" FM1_FM_WITH("r0 = [r4+4]")
+      "r12 = ftou(r12) (trunc)\n\t"
+      "r12 = r10 + r12\n\t"
+      "r0 = r3 * r0 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR1)
+      "r3 = r12 << 9" FM1_FM_SAVE(FM1_FM_MODULATOR_PHASE, "r12")
+      "r3 = utof(r3)\n\t"
+      "r8 = r11 * r5 (f)" FM1_FM_WITH("r5 = [r4+0]")
+      "r12 = r12 >> 23\n\t"
+      "r4 <= insert(r12, p:3, l:9)\n\t"
+      "r1 += r11 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_AMOUNT_PM)
+      "r12 = r5 + r0 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r8 = r8 + r15 (f)" FM1_FM_WITH("r0 = [r4+0]")
+      "r5 = r3 * r5 (f)" FM1_FM_SAVE(FM1_FM_CARRIER_PHASE, "r9")
+      "r3 = ftou(r8) (trunc)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r6")
+      "r3 = r3 << 6\n\t"
+      "r0 = r0 + r5 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_FIR)
+      "r2 = r3 + r6\n\t"
+      "r10 = r0 * r10 (f)" FM1_FM_LOAD("r3", FM1_FM_FIR2)
+      "r6 = r10 + r15 (f)" FM1_FM_LOAD("r10", FM1_FM_SUB_STEP)
+      "r0 = ftou(r6) (trunc)" FM1_FM_LOAD("r6", FM1_FM_SUB_PHASE)
+      "r0 = r0 << 6\n\t"
+      "r8 = r0 + r9" FM1_FM_LOAD("r0", FM1_FM_FIR3)
       "r9_r8 <<= 9\n\t"
-      "r6 += r12 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR1)
-      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r2", FM1_FM_MODULATOR_F)
-      "r9 = r7 * r1 (f)" FM1_FM_LOAD("r7", FM1_FM_FEEDBACK_SCALE)
-      "r9 = r5 + r9 (f)" FM1_FM_LOAD("r1", FM1_FM_FIR2)
-      "r6 += r9 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR0)
-      "r11 += r12 * r3 (f)" FM1_FM_WITH("r3 = [r4+4]")
-      "r8 = utof(r8)" FM1_FM_LOAD("r12", FM1_FM_FIR0)
-      "r5 = r8 * r3 (f)" FM1_FM_WITH("r3 = [r4+0]")
-      "r11 += r9 * r1 (f)" FM1_FM_LOAD("r8", FM1_FM_POLE)
-      "r9 = r3 + r5 (f)" FM1_FM_LOAD("r5", FM1_FM_AUX)
-      "r1 = r9 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR3)
-      "r1 = r6 + r1 (f)" FM1_FM_LOAD("r6", FM1_FM_OUT)
-      "r9 = r9 * r10 (f)" FM1_FM_WITH("[r5+0] = r1")
-      "r12 = r0 * r12 (f)" FM1_FM_LOAD("r1", FM1_FM_FRAMES)
-      "r11 = r11 + r9 (f)" FM1_FM_LOAD("r9", FM1_FM_ONE)
-      "r3 = r14 + r12 (f)" FM1_FM_SAVE(FM1_FM_SUB_FIR, "r11")
-      "r14 = r5 + 4" FM1_FM_WITH("[r6++=4] = r3")
-      "r11 = r0 - r13 (f)" FM1_FM_SAVE(FM1_FM_AUX, "r14")
-      "r13 += r11 * r8 (f)" FM1_FM_SAVE(FM1_FM_OUT, "r6")
+      "r6 = r6 + r10" FM1_FM_LOAD("r10", FM1_FM_FIR3)
+      "r4 <= insert(r9, p:3, l:9)\n\t"
+      "r14 += r11 * r3 (f)" FM1_FM_LOAD("r11", FM1_FM_SUB_PM)
+      "r5 += r7 * r0 (f)" FM1_FM_WITH("r0 = [r4+4]")
+      "r3_r2 <<= 9\n\t"
+      "r8 = utof(r8)\n\t"
+      "r2 = utof(r2)\n\t"
+      "r8 = r8 * r0 (f)" FM1_FM_WITH("r0 = [r4+0]")
+      "r4 <= insert(r3, p:3, l:9)\n\t"
+      "r0 = r0 + r8 (f)" FM1_FM_LOAD("r3", FM1_FM_FIR1)
+      "r8 = r0 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR0)
+      "r8 = r14 + r8 (f)" FM1_FM_LOAD("r14", FM1_FM_FIR2)
+      "r9 = r0 * r11 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR1)
+      "r8 = r9 + r15 (f)" FM1_FM_SAVE(FM1_FM_CARRIER_FIR, "r8")
+      "r9 = ftou(r8) (trunc)\n\t"
+      "r8 = r9 << 6\n\t"
+      "r8 = r8 + r6" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r6")
+      "r9_r8 <<= 9\n\t"
+      "r10 = r7 * r10 (f)" FM1_FM_WITH("r6 = [r4+4]")
+      "r5 += r12 * r14 (f)" FM1_FM_WITH("r7 = [r4+0]")
+      "r14 = r2 * r6 (f)" FM1_FM_LOAD("r2", FM1_FM_MODULATOR_F)
+      "r6 = r7 + r14 (f)" FM1_FM_LOAD("r14", FM1_FM_FIR2)
+      "r5 += r6 * r11 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR0)
+      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r9", FM1_FM_FIR0)
+      "r8 = utof(r8)\n\t"
+      "r11 = r0 * r11 (f)" FM1_FM_LOAD("r7", FM1_FM_FEEDBACK_SCALE)
+      "r10 += r12 * r3 (f)" FM1_FM_WITH("r3 = [r4+4]")
+      "r8 = r8 * r3 (f)" FM1_FM_LOAD("r3", FM1_FM_AUX)
+      "r10 += r6 * r14 (f)" FM1_FM_WITH("r6 = [r4+0]")
+      "r12 = r6 + r8 (f)" FM1_FM_LOAD("r8", FM1_FM_POLE)
+      "r9 = r12 * r9 (f)" FM1_FM_LOAD("r14", FM1_FM_FIR3)
+      "r6 = r5 + r9 (f)" FM1_FM_LOAD("r5", FM1_FM_OUT)
+      "r12 = r12 * r14 (f)" FM1_FM_WITH("[r3+0] = r6")
+      "r10 = r10 + r12 (f)" FM1_FM_LOAD("r9", FM1_FM_ONE)
+      FM1_FM_SUB_FIR " = r10\n\t"
+      "r6 = r1 + r11 (f)" FM1_FM_LOAD("r1", FM1_FM_FRAMES)
+      "r10 = r3 + 4" FM1_FM_WITH("[r5++=4] = r6")
+      "r10 = r0 - r13 (f)" FM1_FM_SAVE(FM1_FM_AUX, "r10")
+      "r13 += r10 * r8 (f)" FM1_FM_SAVE(FM1_FM_OUT, "r5")
       "if (--r1 != 0) goto 3b\n\t"
 
       // The next run.
@@ -349,167 +352,168 @@ __attribute__((naked, noinline)) static void RenderFrames(
       "r9 = " FM1_FM_MODULATOR_PHASE "\n\t"
       FM1_FM_MODULATOR_STEP " = r10\n\t"
       "1:\n\t"
-      "r12 = r13 * r7 (f)" FM1_FM_LOAD("r8", FM1_FM_CARRIER_PHASE)
-      "r9 = r9 + r10" FM1_FM_LOAD("r3", FM1_FM_CARRIER_STEP)
-      "r14 = r12 + r15 (f)" FM1_FM_LOAD("r12", FM1_FM_CARRIER_FIR)
-      "r11 = ftou(r14) (trunc)\n\t"
-      "r11 = r11 << 6" FM1_FM_LOAD("r14", FM1_FM_CARRIER_STEP)
-      "r10 = r11 + r9" FM1_FM_LOAD("r2", FM1_FM_MODULATOR_STEP)
+      "r12 = r9 + r10\n\t"
+      "r0 = r13 * r7 (f)" FM1_FM_LOAD("r14", FM1_FM_CARRIER_PHASE)
+      "r0 = r0 + r15 (f)" FM1_FM_LOAD("r3", FM1_FM_CARRIER_STEP)
+      "r0 = ftou(r0) (trunc)\n\t"
+      "r11 = r0 << 6\n\t"
+      "r10 = r11 + r12" FM1_FM_LOAD("r2", FM1_FM_AMOUNT_PM)
       "r11_r10 <<= 9\n\t"
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r6", FM1_FM_MODULATOR_STEP)
-      "r5 = utof(r10)" FM1_FM_LOAD("r11", FM1_FM_CARRIER_STEP)
-      "r9 = r9 + r6" FM1_FM_LOAD("r10", FM1_FM_AMOUNT_PM)
-      "r11 = r8 + r11" FM1_FM_WITH("r7 = [r4+4]")
-      "r6 = r11 + r3" FM1_FM_WITH("r0 = [r4+0]")
-      "r8 = r5 * r7 (f)\n\t"
-      "r8 = r0 + r8 (f)" FM1_FM_LOAD("r3", FM1_FM_FEEDBACK_SCALE)
-      "r10 = r8 * r10 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_STEP)
-      "r10 = r10 + r15 (f)" FM1_FM_LOAD("r7", FM1_FM_SUB_PHASE)
-      "r10 = ftou(r10) (trunc)\n\t"
-      "r10 = r10 << 6" FM1_FM_SAVE(FM1_FM_FRAMES, "r1")
-      "r10 = r10 + r11" FM1_FM_LOAD("r8", FM1_FM_SUB_PM)
-      "r11_r10 <<= 9\n\t"
-      "r4 <= insert(r11, p:3, l:9)\n\t"
-      "r2 = r9 + r2\n\t"
-      "r10 = utof(r10)\n\t"
-      "r5 = r7 + r5" FM1_FM_WITH("r0 = [r4+4]")
-      "r7 = r6 + r14" FM1_FM_WITH("r1 = [r4+0]")
-      "r14 = r10 * r0 (f)\n\t"
-      "r14 = r1 + r14 (f)" FM1_FM_LOAD("r11", FM1_FM_POLE)
-      "r10 = r14 - r13 (f)\n\t"
-      "r13 += r10 * r11 (f)\n\t"
-      "r10 = r13 * r3 (f)\n\t"
-      "r10 = r10 + r15 (f)\n\t"
-      "r10 = ftou(r10) (trunc)" FM1_FM_LOAD("r3", FM1_FM_AMOUNT_PM)
-      "r10 = r10 << 6\n\t"
-      "r10 = r10 + r9\n\t"
-      "r11_r10 <<= 9\n\t"
-      "r4 <= insert(r11, p:3, l:9)\n\t"
-      "r8 = r14 * r8 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR3)
-      "r9 = r8 + r15 (f)\n\t"
-      "r10 = utof(r10)" FM1_FM_LOAD("r8", FM1_FM_FEEDBACK_SCALE)
-      "r9 = ftou(r9) (trunc)" FM1_FM_WITH("r0 = [r4+4]")
-      "r12 += r14 * r11 (f)" FM1_FM_WITH("r1 = [r4+0]")
-      "r11 = r10 * r0 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR0)
-      "r11 = r1 + r11 (f)" FM1_FM_LOAD("r1", FM1_FM_POLE)
-      "r11 = r11 * r3 (f)\n\t"
-      "r11 = r11 + r15 (f)\n\t"
-      "r11 = ftou(r11) (trunc)\n\t"
-      "r14 = r14 * r10 (f)\n\t"
-      "r10 = r11 << 6\n\t"
-      "r10 = r10 + r6\n\t"
-      "r11_r10 <<= 9\n\t"
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r6", FM1_FM_MODULATOR_STEP)
-      "r11 = utof(r10)\n\t"
-      "r10 = r9 << 6\n\t"
-      "r6 = r2 + r6" FM1_FM_WITH("r3 = [r4+4]")
-      "r10 = r10 + r5" FM1_FM_WITH("r0 = [r4+0]")
-      "r9 = r11 * r3 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR1)
-      "r0 = r0 + r9 (f)\n\t"
-      "r9 = r0 - r13 (f)\n\t"
-      "r13 += r9 * r1 (f)\n\t"
-      "r8 = r13 * r8 (f)\n\t"
-      "r8 = r8 + r15 (f)\n\t"
-      "r8 = ftou(r8) (trunc)" FM1_FM_LOAD("r1", FM1_FM_SUB_PM)
-      "r9 = r8 << 6" FM1_FM_LOAD("r3", FM1_FM_FIR2)
-      "r8 = r9 + r2\n\t"
-      "r9_r8 <<= 9\n\t"
-      "r2 = r0 * r1 (f)\n\t"
-      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r9", FM1_FM_SUB_STEP)
-      "r14 += r0 * r11 (f)\n\t"
-      "r8 = utof(r8)\n\t"
-      "r1 = r5 + r9\n\t"
-      "r11_r10 <<= 9\n\t"
-      "r9 = r2 + r15 (f)" FM1_FM_WITH("r5 = [r4+0]")
-      "r10 = utof(r10)\n\t"
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_WITH("r2 = [r4+4]")
-      "r11 = ftou(r9) (trunc)\n\t"
-      "r9 = r8 * r2 (f)" FM1_FM_LOAD("r8", FM1_FM_AMOUNT_PM)
-      "r2 = r5 + r9 (f)" FM1_FM_WITH("r5 = [r4+0]")
-      "r9 = r11 << 6\n\t"
-      "r8 = r2 * r8 (f)" FM1_FM_WITH("r2 = [r4+4]")
-      "r8 = r8 + r15 (f)\n\t"
-      "r10 = r10 * r2 (f)\n\t"
-      "r2 = r5 + r10 (f)\n\t"
+      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r0", FM1_FM_CARRIER_FIR)
+      "r11 = r14 + r3\n\t"
+      "r14 = utof(r10)\n\t"
+      "r5 = [r4+4]\n\t"
+      "r7 = r11 + r3" FM1_FM_WITH("r6 = [r4+0]")
+      "r14 = r14 * r5 (f)\n\t"
+      "r5 = r6 + r14 (f)" FM1_FM_LOAD("r14", FM1_FM_MODULATOR_STEP)
+      "r6 = r5 * r2 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_STEP)
+      "r8 = r6 + r15 (f)" FM1_FM_LOAD("r6", FM1_FM_SUB_PHASE)
       "r8 = ftou(r8) (trunc)\n\t"
       "r8 = r8 << 6\n\t"
-      "r10 = r8 + r7\n\t"
+      "r10 = r8 + r11\n\t"
       "r11_r10 <<= 9\n\t"
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r5", FM1_FM_SUB_STEP)
-      "r12 += r0 * r3 (f)" FM1_FM_LOAD("r8", FM1_FM_POLE)
-      "r11 = utof(r10)" FM1_FM_LOAD("r3", FM1_FM_CARRIER_STEP)
-      "r0 = r1 + r5" FM1_FM_WITH("r5 = [r4+4]")
-      "r10 = r9 + r1" FM1_FM_WITH("r1 = [r4+0]")
-      "r9 = r11 * r5 (f)\n\t"
-      "r9 = r1 + r9 (f)" FM1_FM_LOAD("r1", FM1_FM_FEEDBACK_SCALE)
+      "r6 = r6 + r5" FM1_FM_LOAD("r5", FM1_FM_MODULATOR_STEP)
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r12 = r12 + r14\n\t"
+      "r14 = utof(r10)\n\t"
+      "r8 = r12 + r5" FM1_FM_WITH("r5 = [r4+4]")
       "r3 = r7 + r3\n\t"
-      "r7 = r9 - r13 (f)" FM1_FM_SAVE(FM1_FM_MODULATOR_PHASE, "r6")
+      "r14 = r14 * r5 (f)" FM1_FM_WITH("r5 = [r4+0]")
+      "r14 = r5 + r14 (f)" FM1_FM_LOAD("r11", FM1_FM_POLE)
+      "r9 = r14 - r13 (f)" FM1_FM_LOAD("r5", FM1_FM_FEEDBACK_SCALE)
+      "r13 += r9 * r11 (f)" FM1_FM_LOAD("r9", FM1_FM_SUB_PM)
+      "r5 = r13 * r5 (f)\n\t"
+      "r5 = r5 + r15 (f)\n\t"
+      "r5 = ftou(r5) (trunc)\n\t"
+      "r5 = r5 << 6\n\t"
+      "r10 = r5 + r12\n\t"
       "r11_r10 <<= 9\n\t"
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r11", FM1_FM_SUB_PM)
-      "r13 += r7 * r8 (f)\n\t"
-      "r1 = r13 * r1 (f)\n\t"
-      "r8 = r9 * r11 (f)\n\t"
-      "r5 = utof(r10)" FM1_FM_LOAD("r11", FM1_FM_FIR2)
-      "r10 = r1 + r15 (f)\n\t"
+      "r5 = r14 * r9 (f)" FM1_FM_LOAD("r12", FM1_FM_FIR3)
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r0 += r14 * r12 (f)" FM1_FM_SAVE(FM1_FM_FRAMES, "r1")
+      "r12 = r5 + r15 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r9 = utof(r10)" FM1_FM_WITH("r1 = [r4+0]")
+      "r5 = r9 * r5 (f)\n\t"
+      "r1 = r1 + r5 (f)" FM1_FM_LOAD("r5", FM1_FM_FEEDBACK_SCALE)
+      "r1 = r1 * r2 (f)" FM1_FM_LOAD("r2", FM1_FM_FIR0)
+      "r9 = r1 + r15 (f)" FM1_FM_LOAD("r1", FM1_FM_MODULATOR_STEP)
+      "r11 = ftou(r9) (trunc)\n\t"
+      "r9 = r11 << 6\n\t"
+      "r10 = r9 + r7\n\t"
+      "r11_r10 <<= 9\n\t"
+      "r7 = ftou(r12) (trunc)" FM1_FM_LOAD("r12", FM1_FM_FIR2)
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r7 = r7 << 6\n\t"
+      "r1 = r8 + r1\n\t"
+      "r9 = utof(r10)\n\t"
+      "r14 = r14 * r2 (f)" FM1_FM_WITH("r2 = [r4+4]")
+      "r10 = r7 + r6\n\t"
+      "r7 = r9 * r2 (f)" FM1_FM_WITH("r2 = [r4+0]")
+      "r7 = r2 + r7 (f)" FM1_FM_LOAD("r2", FM1_FM_SUB_STEP)
+      "r11 = r7 - r13 (f)" FM1_FM_LOAD("r9", FM1_FM_POLE)
+      "r2 = r6 + r2\n\t"
+      "r13 += r11 * r9 (f)\n\t"
+      "r5 = r13 * r5 (f)\n\t"
+      "r5 = r5 + r15 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR1)
+      "r5 = ftou(r5) (trunc)\n\t"
+      "r9 = r5 << 6\n\t"
+      "r8 = r9 + r8\n\t"
+      "r9_r8 <<= 9\n\t"
+      "r14 += r7 * r11 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_PM)
+      "r4 <= insert(r9, p:3, l:9)\n\t"
+      "r11_r10 <<= 9\n\t"
+      "r6 = utof(r8)\n\t"
+      "r8 = utof(r10)\n\t"
+      "r9 = r7 * r5 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r10 = r9 + r15 (f)" FM1_FM_LOAD("r9", FM1_FM_AMOUNT_PM)
+      "r6 = r6 * r5 (f)" FM1_FM_WITH("r5 = [r4+0]")
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r11 = ftou(r10) (trunc)\n\t"
+      "r5 = r5 + r6 (f)\n\t"
+      "r6 = r5 * r9 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_STEP)
+      "r9 = r11 << 6\n\t"
+      "r5 = r2 + r5\n\t"
+      "r10 = r6 + r15 (f)" FM1_FM_WITH("r6 = [r4+4]")
       "r10 = ftou(r10) (trunc)\n\t"
       "r10 = r10 << 6\n\t"
-      "r8 = r8 + r15 (f)" FM1_FM_WITH("r7 = [r4+4]")
-      "r14 += r9 * r11 (f)\n\t"
-      "r10 = r10 + r6" FM1_FM_LOAD("r1", FM1_FM_FIR1)
-      "r11_r10 <<= 9\n\t"
-      "r7 = r5 * r7 (f)" FM1_FM_WITH("r6 = [r4+0]")
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_SAVE(FM1_FM_CARRIER_PHASE, "r3")
-      "r11 = ftou(r8) (trunc)" FM1_FM_LOAD("r5", FM1_FM_AMOUNT_PM)
-      "r11 = r11 << 6\n\t"
-      "r8 = utof(r10)\n\t"
-      "r12 += r9 * r1 (f)\n\t"
-      "r1 = r6 + r7 (f)" FM1_FM_WITH("r6 = [r4+4]")
-      "r10 = r11 + r0\n\t"
+      "r10 = r10 + r3\n\t"
       "r11_r10 <<= 9\n\t"
       "r8 = r8 * r6 (f)" FM1_FM_WITH("r6 = [r4+0]")
       "r4 <= insert(r11, p:3, l:9)\n\t"
-      "r11 = r6 + r8 (f)\n\t"
-      "r8 = r11 * r5 (f)\n\t"
-      "r8 = r8 + r15 (f)" FM1_FM_LOAD("r5", FM1_FM_FIR0)
-      "r8 = ftou(r8) (trunc)" FM1_FM_WITH("r6 = [r4+4]")
-      "r8 = r8 << 6\n\t"
-      "r8 = r8 + r3" FM1_FM_LOAD("r7", FM1_FM_FIR3)
+      "r11 = utof(r10)\n\t"
+      "r8 = r6 + r8 (f)" FM1_FM_LOAD("r6", FM1_FM_CARRIER_STEP)
+      "r0 += r7 * r12 (f)" FM1_FM_WITH("r7 = [r4+4]")
+      "r12 = r11 * r7 (f)" FM1_FM_WITH("r7 = [r4+0]")
+      "r3 = r3 + r6\n\t"
+      "r10 = r9 + r2\n\t"
+      "r11_r10 <<= 9\n\t"
+      "r9 = r7 + r12 (f)" FM1_FM_LOAD("r12", FM1_FM_POLE)
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r6 = r9 - r13 (f)" FM1_FM_LOAD("r2", FM1_FM_FEEDBACK_SCALE)
+      "r13 += r6 * r12 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR2)
+      "r12 = r13 * r2 (f)" FM1_FM_WITH("r2 = [r4+4]")
+      "r6 = r12 + r15 (f)" FM1_FM_LOAD("r12", FM1_FM_SUB_PM)
+      "r6 = ftou(r6) (trunc)\n\t"
+      "r6 = r6 << 6\n\t"
+      "r7 = utof(r10)\n\t"
+      "r10 = r6 + r1\n\t"
+      "r14 += r9 * r11 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR1)
+      "r11_r10 <<= 9\n\t"
+      "r12 = r9 * r12 (f)" FM1_FM_SAVE(FM1_FM_MODULATOR_PHASE, "r1")
+      "r12 = r12 + r15 (f)" FM1_FM_WITH("r1 = [r4+0]")
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r12 = ftou(r12) (trunc)\n\t"
+      "r11 = r12 << 6\n\t"
+      "r12 = utof(r10)\n\t"
+      "r10 = r11 + r5\n\t"
+      "r11_r10 <<= 9\n\t"
+      "r7 = r7 * r2 (f)" FM1_FM_WITH("r2 = [r4+4]")
+      "r0 += r9 * r6 (f)" FM1_FM_WITH("r6 = [r4+0]")
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r11 = r12 * r2 (f)" FM1_FM_LOAD("r12", FM1_FM_AMOUNT_PM)
+      "r2 = r6 + r11 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR0)
+      "r12 = r2 * r12 (f)" FM1_FM_WITH("r2 = [r4+4]")
+      "r6 = r12 + r15 (f)" FM1_FM_LOAD("r12", FM1_FM_FIR3)
+      "r6 = ftou(r6) (trunc)\n\t"
+      "r6 = r6 << 6\n\t"
+      "r7 = r1 + r7 (f)" FM1_FM_LOAD("r1", FM1_FM_SUB_FIR)
+      "r10 = utof(r10)\n\t"
+      "r11 = r8 * r11 (f)" FM1_FM_SAVE(FM1_FM_CARRIER_PHASE, "r3")
+      "r1 += r8 * r12 (f)" FM1_FM_LOAD("r12", FM1_FM_SUB_PM)
+      "r8 = r6 + r3" FM1_FM_WITH("r3 = [r4+0]")
       "r9_r8 <<= 9\n\t"
-      "r10 = utof(r10)" FM1_FM_LOAD("r3", FM1_FM_SUB_FIR)
-      "r11 = r10 * r6 (f)" FM1_FM_WITH("r6 = [r4+0]")
-      "r4 <= insert(r9, p:3, l:9)\n\t"
-      "r5 = r2 * r5 (f)" FM1_FM_LOAD("r9", FM1_FM_SUB_PM)
-      "r11 = r6 + r11 (f)\n\t"
-      "r8 = utof(r8)" FM1_FM_WITH("r6 = [r4+4]")
-      "r3 += r2 * r7 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR2)
+      "r2 = r10 * r2 (f)" FM1_FM_LOAD("r10", FM1_FM_SUB_STEP)
+      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r6", FM1_FM_FIR2)
+      "r8 = utof(r8)\n\t"
+      "r3 = r3 + r2 (f)" FM1_FM_LOAD("r2", FM1_FM_FIR1)
+      "r1 += r7 * r6 (f)" FM1_FM_WITH("r6 = [r4+4]")
       "r8 = r8 * r6 (f)" FM1_FM_WITH("r6 = [r4+0]")
-      "r3 += r1 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR1)
-      "r2 = r6 + r8 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR2)
-      "r8 = r2 * r9 (f)" FM1_FM_LOAD("r9", FM1_FM_SUB_STEP)
-      "r5 += r1 * r10 (f)\n\t"
-      "r8 = r8 + r15 (f)\n\t"
-      "r10 = ftou(r8) (trunc)" FM1_FM_LOAD("r1", FM1_FM_FIR1)
-      "r9 = r0 + r9" FM1_FM_LOAD("r0", FM1_FM_FIR3)
-      "r8 = r10 << 6" FM1_FM_LOAD("r7", FM1_FM_FEEDBACK_SCALE)
-      "r8 = r8 + r9" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r9")
+      "r9 = r5 + r10\n\t"
+      "r5 = r6 + r8 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR2)
+      "r6 = r5 * r12 (f)" FM1_FM_LOAD("r12", FM1_FM_FIR1)
+      "r8 = r6 + r15 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR3)
+      "r11 += r7 * r2 (f)" FM1_FM_LOAD("r7", FM1_FM_FEEDBACK_SCALE)
+      "r2 = ftou(r8) (trunc)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r9")
+      "r2 = r2 << 6\n\t"
+      "r8 = r5 * r6 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR0)
+      "r8 = r14 + r8 (f)" FM1_FM_LOAD("r14", FM1_FM_FIR0)
+      "r8 = r2 + r9" FM1_FM_SAVE(FM1_FM_CARRIER_FIR, "r8")
       "r9_r8 <<= 9\n\t"
-      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r10", FM1_FM_MODULATOR_STEP)
-      "r5 += r11 * r6 (f)" FM1_FM_LOAD("r9", FM1_FM_FIR0)
-      "r3 += r11 * r1 (f)" FM1_FM_LOAD("r1", FM1_FM_FRAMES)
-      "r11 = r2 * r0 (f)" FM1_FM_WITH("r0 = [r4+0]")
-      "r14 = r14 + r11 (f)" FM1_FM_WITH("r6 = [r4+4]")
-      "r8 = utof(r8)" FM1_FM_SAVE(FM1_FM_CARRIER_FIR, "r14")
-      "r14 = r8 * r6 (f)" FM1_FM_LOAD("r6", FM1_FM_AUX)
-      "r11 = r0 + r14 (f)" FM1_FM_LOAD("r0", FM1_FM_OUT)
-      "r8 = r11 * r9 (f)" FM1_FM_LOAD("r9", FM1_FM_MODULATOR_PHASE)
-      "r3 = r3 + r8 (f)" FM1_FM_LOAD("r8", FM1_FM_FIR0)
-      "r14 = r6 + 4" FM1_FM_WITH("[r6+0] = r3")
-      "r6 = r2 * r8 (f)" FM1_FM_LOAD("r8", FM1_FM_FIR3)
-      "r3 = r12 + r6 (f)" FM1_FM_SAVE(FM1_FM_AUX, "r14")
-      "r8 = r11 * r8 (f)" FM1_FM_WITH("[r0++=4] = r3")
-      "r14 = r2 - r13 (f)" FM1_FM_LOAD("r11", FM1_FM_POLE)
-      "r8 = r5 + r8 (f)" FM1_FM_SAVE(FM1_FM_OUT, "r0")
-      "r13 += r14 * r11 (f)" FM1_FM_SAVE(FM1_FM_SUB_FIR, "r8")
+      "r11 += r3 * r10 (f)" FM1_FM_LOAD("r10", FM1_FM_MODULATOR_STEP)
+      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r9", FM1_FM_MODULATOR_PHASE)
+      "r8 = utof(r8)\n\t"
+      "r2 = r5 * r14 (f)" FM1_FM_LOAD("r14", FM1_FM_POLE)
+      "r2 = r0 + r2 (f)" FM1_FM_WITH("r0 = [r4+4]")
+      "r1 += r3 * r12 (f)" FM1_FM_WITH("r3 = [r4+0]")
+      "r8 = r8 * r0 (f)" FM1_FM_LOAD("r0", FM1_FM_AUX)
+      "r8 = r3 + r8 (f)" FM1_FM_LOAD("r3", FM1_FM_OUT)
+      "r6 = r8 * r6 (f)" FM1_FM_LOAD("r12", FM1_FM_FIR3)
+      "r6 = r1 + r6 (f)" FM1_FM_LOAD("r1", FM1_FM_FRAMES)
+      "r8 = r8 * r12 (f)" FM1_FM_WITH("[r0+0] = r6")
+      "r12 = r5 - r13 (f)" FM1_FM_WITH("[r3++=4] = r2")
+      "r2 = r0 + 4" FM1_FM_SAVE(FM1_FM_OUT, "r3")
+      "r8 = r11 + r8 (f)" FM1_FM_SAVE(FM1_FM_AUX, "r2")
+      "r13 += r12 * r14 (f)" FM1_FM_SAVE(FM1_FM_SUB_FIR, "r8")
       "if (--r1 != 0) goto 1b\n\t"
       "goto 5b\n\t"
 
@@ -521,148 +525,149 @@ __attribute__((naked, noinline)) static void RenderFrames(
       "r10 = r8 >> 23" FM1_FM_SAVE(FM1_FM_STEP_LOW, "r9")
       "r8 = r8 << 9" FM1_FM_SAVE(FM1_FM_STEP_HIGH, "r11")
       "2:\n\t"
-      "r6 = r8 + r9" FM1_FM_LOAD("r14", FM1_FM_STEP_LOW)
-      "r8 = r10 + r11 + c\n\t"
-      "r4 <= insert(r8, p:3, l:9)" FM1_FM_LOAD("r10", FM1_FM_STEP_HIGH)
-      "r12 = r6 + r14" FM1_FM_LOAD("r9", FM1_FM_AMOUNT_PM)
-      "r14 = r8 + r10 + c\n\t"
-      "r11 = utof(r12)" FM1_FM_WITH("r7 = [r4+4]")
-      "r4 <= insert(r14, p:3, l:9)" FM1_FM_WITH("r3 = [r4+0]")
-      "r10 = utof(r6)" FM1_FM_LOAD("r6", FM1_FM_AMOUNT_PM)
-      "r8 = r10 * r7 (f)" FM1_FM_LOAD("r2", FM1_FM_CARRIER_PHASE)
-      "r10 = r3 + r8 (f)" FM1_FM_WITH("r3 = [r4+0]")
-      "r10 = r10 * r6 (f)" FM1_FM_LOAD("r8", FM1_FM_CARRIER_STEP)
-      "r10 = r10 + r15 (f)" FM1_FM_WITH("r6 = [r4+4]")
-      "r2 = r2 + r8\n\t"
-      "r10 = ftou(r10) (trunc)" FM1_FM_LOAD("r7", FM1_FM_SUB_PHASE)
-      "r6 = r11 * r6 (f)" FM1_FM_LOAD("r8", FM1_FM_SUB_STEP)
-      "r5 = r10 << 6" FM1_FM_LOAD("r11", FM1_FM_STEP_LOW)
-      "r10 = r3 + r6 (f)" FM1_FM_LOAD("r3", FM1_FM_CARRIER_STEP)
-      "r9 = r10 * r9 (f)\n\t"
-      "r10 = r5 + r2\n\t"
-      "r2 = r2 + r3" FM1_FM_LOAD("r6", FM1_FM_STEP_HIGH)
-      "r0 = r12 + r11\n\t"
-      "r14 = r14 + r6 + c\n\t"
-      "r4 <= insert(r14, p:3, l:9)" FM1_FM_LOAD("r12", FM1_FM_CARRIER_STEP)
+      "r14 = r8 + r9" FM1_FM_LOAD("r12", FM1_FM_STEP_HIGH)
+      "r0 = r10 + r11 + c\n\t"
+      "r3 = utof(r14)" FM1_FM_LOAD("r11", FM1_FM_STEP_LOW)
+      "r4 <= insert(r0, p:3, l:9)" FM1_FM_LOAD("r6", FM1_FM_AMOUNT_PM)
+      "r14 = r14 + r11\n\t"
+      "r0 = r0 + r12 + c\n\t"
+      "r2 = utof(r14)\n\t"
+      "r14 = r14 + r11" FM1_FM_WITH("r7 = [r4+4]")
+      "r12 = r0 + r12 + c\n\t"
+      "r3 = r3 * r7 (f)" FM1_FM_WITH("r5 = [r4+0]")
+      "r4 <= insert(r0, p:3, l:9)\n\t"
+      "r5 = r5 + r3 (f)" FM1_FM_LOAD("r0", FM1_FM_CARRIER_PHASE)
+      "r5 = r5 * r6 (f)" FM1_FM_LOAD("r3", FM1_FM_CARRIER_STEP)
+      "r7 = r5 + r15 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r0 = r0 + r3\n\t"
+      "r5 = r2 * r5 (f)" FM1_FM_WITH("r2 = [r4+0]")
+      "r3 = r0 + r3\n\t"
+      "r4 <= insert(r12, p:3, l:9)\n\t"
+      "r8 = utof(r14)\n\t"
+      "r5 = r2 + r5 (f)" FM1_FM_LOAD("r2", FM1_FM_SUB_PHASE)
+      "r9 = r5 * r6 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r10 = r9 + r15 (f)" FM1_FM_LOAD("r9", FM1_FM_STEP_HIGH)
+      "r7 = ftou(r7) (trunc)\n\t"
+      "r8 = r8 * r5 (f)" FM1_FM_WITH("r5 = [r4+0]")
+      "r7 = r7 << 6\n\t"
+      "r1 = ftou(r10) (trunc)" FM1_FM_SAVE(FM1_FM_FRAMES, "r1")
+      "r1 = r1 << 6\n\t"
+      "r10 = r7 + r0\n\t"
+      "r14 = r14 + r11\n\t"
+      "r12 = r12 + r9 + c\n\t"
       "r11_r10 <<= 9\n\t"
-      "r5 = utof(r0)" FM1_FM_SAVE(FM1_FM_FRAMES, "r1")
-      "r9 = r9 + r15 (f)" FM1_FM_WITH("r1 = [r4+0]")
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_WITH("r3 = [r4+4]")
-      "r11 = ftou(r9) (trunc)" FM1_FM_LOAD("r9", FM1_FM_STEP_HIGH)
-      "r6 = r7 + r8" FM1_FM_LOAD("r8", FM1_FM_STEP_LOW)
-      "r7 = r5 * r3 (f)\n\t"
-      "r5 = r0 + r8\n\t"
-      "r14 = r14 + r9 + c\n\t"
-      "r8 = r11 << 6" FM1_FM_WITH("r3 = [r4+4]")
-      "r8 = r8 + r2" FM1_FM_LOAD("r11", FM1_FM_POLE)
+      "r5 = r5 + r8 (f)" FM1_FM_LOAD("r0", FM1_FM_SUB_STEP)
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r7 = r2 + r0\n\t"
+      "r8 = r1 + r3\n\t"
       "r9_r8 <<= 9\n\t"
-      "r10 = utof(r10)" FM1_FM_SAVE(FM1_FM_MODULATOR_LOW, "r5")
-      "r0 = r10 * r3 (f)\n\t"
-      "r10 = utof(r5)" FM1_FM_LOAD("r5", FM1_FM_AMOUNT_PM)
-      "r4 <= insert(r9, p:3, l:9)" FM1_FM_WITH("r3 = [r4+0]")
-      "r9 = r1 + r7 (f)\n\t"
-      "r5 = r9 * r5 (f)\n\t"
-      "r9 = r3 + r0 (f)" FM1_FM_WITH("r1 = [r4+4]")
-      "r0 = utof(r8)\n\t"
-      "r8 = r5 + r15 (f)" FM1_FM_SAVE(FM1_FM_MODULATOR_HIGH, "r14")
-      "r8 = ftou(r8) (trunc)" FM1_FM_WITH("r3 = [r4+0]")
-      "r5 = r0 * r1 (f)\n\t"
-      "r0 = r2 + r12" FM1_FM_LOAD("r2", FM1_FM_SUB_PM)
-      "r12 = r3 + r5 (f)" FM1_FM_LOAD("r3", FM1_FM_FIR0)
-      "r5 = r9 - r13 (f)\n\t"
-      "r7 = r9 * r2 (f)\n\t"
-      "r7 = r7 + r15 (f)" FM1_FM_LOAD("r1", FM1_FM_CARRIER_FIR)
-      "r4 <= insert(r14, p:3, l:9)" FM1_FM_LOAD("r14", FM1_FM_POLE)
-      "r13 += r5 * r11 (f)\n\t"
-      "r5 = r12 - r13 (f)\n\t"
-      "r3 = r9 * r3 (f)\n\t"
-      "r11 = ftou(r7) (trunc)" FM1_FM_WITH("r7 = [r4+4]")
-      "r11 = r11 << 6\n\t"
-      "r13 += r5 * r14 (f)" FM1_FM_LOAD("r2", FM1_FM_FIR1)
-      "r8 = r8 << 6" FM1_FM_LOAD("r5", FM1_FM_FIR3)
-      "r14 = r10 * r7 (f)" FM1_FM_LOAD("r7", FM1_FM_FIR2)
-      "r1 += r9 * r5 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_PM)
-      "r8 = r8 + r0\n\t"
-      "r10 = r11 + r6\n\t"
-      "r3 += r12 * r2 (f)\n\t"
-      "r9_r8 <<= 9\n\t"
-      "r2 = r12 * r5 (f)\n\t"
-      "r1 += r12 * r7 (f)\n\t"
-      "r11_r10 <<= 9\n\t"
-      "r2 = r2 + r15 (f)" FM1_FM_WITH("r7 = [r4+0]")
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r5", FM1_FM_SUB_STEP)
-      "r11 = r7 + r14 (f)" FM1_FM_LOAD("r12", FM1_FM_AMOUNT_PM)
-      "r10 = utof(r10)\n\t"
-      "r2 = ftou(r2) (trunc)" FM1_FM_WITH("r7 = [r4+4]")
-      "r14 = r6 + r5" FM1_FM_WITH("r6 = [r4+0]")
-      "r11 = r11 * r12 (f)" FM1_FM_LOAD("r12", FM1_FM_CARRIER_STEP)
-      "r10 = r10 * r7 (f)\n\t"
-      "r6 = r6 + r10 (f)\n\t"
-      "r7 = r11 + r15 (f)\n\t"
+      "r2 = r5 * r6 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r1 = r2 + r15 (f)" FM1_FM_WITH("r2 = [r4+0]")
       "r4 <= insert(r9, p:3, l:9)\n\t"
-      "r9 = utof(r8)" FM1_FM_LOAD("r11", FM1_FM_SUB_PM)
-      "r0 = r0 + r12" FM1_FM_LOAD("r10", FM1_FM_SUB_STEP)
-      "r12 = ftou(r7) (trunc)\n\t"
-      "r8 = r2 << 6" FM1_FM_WITH("r2 = [r4+4]")
-      "r8 = r8 + r14" FM1_FM_WITH("r7 = [r4+0]")
-      "r9 = r9 * r2 (f)" FM1_FM_LOAD("r5", FM1_FM_FIR2)
-      "r2 = r7 + r9 (f)\n\t"
-      "r9_r8 <<= 9\n\t"
-      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r9", FM1_FM_FIR1)
-      "r3 += r2 * r5 (f)\n\t"
-      "r11 = r2 * r11 (f)\n\t"
-      "r5 = r12 << 6" FM1_FM_SAVE(FM1_FM_CARRIER_PHASE, "r0")
-      "r11 = r11 + r15 (f)\n\t"
-      "r8 = utof(r8)" FM1_FM_WITH("r7 = [r4+0]")
-      "r12 = r14 + r10\n\t"
-      "r10 = r5 + r0" FM1_FM_WITH("r0 = [r4+4]")
-      "r5 = ftou(r11) (trunc)\n\t"
+      "r9 = utof(r10)\n\t"
+      "r8 = utof(r8)\n\t"
+      "r9 = r9 * r5 (f)" FM1_FM_LOAD("r5", FM1_FM_CARRIER_STEP)
+      "r9 = r2 + r9 (f)" FM1_FM_WITH("r2 = [r4+4]")
+      "r11 = r9 - r13 (f)" FM1_FM_LOAD("r10", FM1_FM_POLE)
+      "r14 = utof(r14)" FM1_FM_SAVE(FM1_FM_MODULATOR_LOW, "r14")
+      "r1 = ftou(r1) (trunc)\n\t"
+      "r1 = r1 << 6\n\t"
+      "r8 = r8 * r2 (f)" FM1_FM_WITH("r2 = [r4+0]")
+      "r3 = r3 + r5\n\t"
+      "r5 = r2 + r8 (f)" FM1_FM_LOAD("r2", FM1_FM_FIR0)
+      "r8 = r1 + r3\n\t"
+      "r2 = r9 * r2 (f)" FM1_FM_SAVE(FM1_FM_MODULATOR_HIGH, "r12")
+      "r4 <= insert(r12, p:3, l:9)\n\t"
+      "r13 += r11 * r10 (f)" FM1_FM_LOAD("r12", FM1_FM_SUB_PM)
+      "r11 = r9 * r12 (f)" FM1_FM_WITH("r1 = [r4+4]")
+      "r0 = r7 + r0\n\t"
+      "r14 = r14 * r1 (f)\n\t"
+      "r1 = r5 - r13 (f)\n\t"
+      "r13 += r1 * r10 (f)" FM1_FM_WITH("r1 = [r4+0]")
+      "r1 = r1 + r14 (f)" FM1_FM_LOAD("r14", FM1_FM_CARRIER_FIR)
+      "r11 = r11 + r15 (f)" FM1_FM_LOAD("r10", FM1_FM_FIR3)
+      "r11 = ftou(r11) (trunc)\n\t"
+      "r14 += r9 * r10 (f)\n\t"
+      "r11 = r11 << 6\n\t"
+      "r10 = r11 + r7\n\t"
       "r11_r10 <<= 9\n\t"
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r11", FM1_FM_SUB_STEP)
-      "r14 = r8 * r0 (f)\n\t"
-      "r0 = r5 << 6\n\t"
-      "r8 = r12 + r11" FM1_FM_LOAD("r11", FM1_FM_POLE)
-      "r1 += r2 * r9 (f)\n\t"
-      "r9 = r7 + r14 (f)\n\t"
-      "r7 = r2 - r13 (f)" FM1_FM_LOAD("r2", FM1_FM_FIR3)
-      "r5 = utof(r10)" FM1_FM_LOAD("r14", FM1_FM_SUB_FIR)
-      "r13 += r7 * r11 (f)" FM1_FM_WITH("r7 = [r4+4]")
-      "r10 = r0 + r12" FM1_FM_LOAD("r12", FM1_FM_FIR0)
-      "r11 = r5 * r7 (f)" FM1_FM_WITH("r7 = [r4+0]")
-      "r14 += r6 * r2 (f)" FM1_FM_LOAD("r2", FM1_FM_FIR3)
-      "r0 = r7 + r11 (f)\n\t"
-      "r11_r10 <<= 9\n\t"
-      "r2 = r0 * r2 (f)" FM1_FM_LOAD("r7", FM1_FM_FIR2)
-      "r5 = r6 * r12 (f)" FM1_FM_LOAD("r12", FM1_FM_SUB_PM)
-      "r2 = r3 + r2 (f)\n\t"
-      "r4 <= insert(r11, p:3, l:9)" FM1_FM_LOAD("r11", FM1_FM_FIR2)
-      "r14 += r9 * r7 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR1)
-      "r12 = r0 * r12 (f)\n\t"
-      "r12 = r12 + r15 (f)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r8")
-      "r12 = ftou(r12) (trunc)" FM1_FM_SAVE(FM1_FM_CARRIER_FIR, "r2")
-      "r2 = r12 << 6" FM1_FM_WITH("r3 = [r4+0]")
-      "r5 += r9 * r6 (f)" FM1_FM_LOAD("r12", FM1_FM_FIR0)
-      "r8 = r2 + r8" FM1_FM_LOAD("r2", FM1_FM_FIR1)
       "r9_r8 <<= 9\n\t"
-      "r10 = utof(r10)" FM1_FM_WITH("r6 = [r4+4]")
-      "r4 <= insert(r9, p:3, l:9)" FM1_FM_LOAD("r7", FM1_FM_AUX)
-      "r9 = r10 * r6 (f)\n\t"
-      "r9 = r3 + r9 (f)" FM1_FM_LOAD("r6", FM1_FM_POLE)
-      "r14 += r9 * r2 (f)" FM1_FM_WITH("r2 = [r4+4]")
-      "r10 = utof(r8)" FM1_FM_WITH("r3 = [r4+0]")
-      "r10 = r10 * r2 (f)" FM1_FM_LOAD("r8", FM1_FM_FIR3)
-      "r5 += r9 * r11 (f)" FM1_FM_LOAD("r9", FM1_FM_STEP_LOW)
-      "r11 = r3 + r10 (f)" FM1_FM_LOAD("r3", FM1_FM_FIR0)
-      "r8 = r11 * r8 (f)" FM1_FM_LOAD("r10", FM1_FM_MODULATOR_HIGH)
-      "r11 = r11 * r3 (f)" FM1_FM_LOAD("r3", FM1_FM_OUT)
-      "r2 = r14 + r11 (f)" FM1_FM_LOAD("r11", FM1_FM_STEP_HIGH)
-      "r5 = r5 + r8 (f)" FM1_FM_LOAD("r8", FM1_FM_MODULATOR_LOW)
-      "r14 = r3 + 4" FM1_FM_WITH("[r7+0] = r2")
-      "r5 = r7 + 4" FM1_FM_SAVE(FM1_FM_SUB_FIR, "r5")
-      "r12 = r0 * r12 (f)" FM1_FM_SAVE(FM1_FM_AUX, "r5")
-      "r7 = r1 + r12 (f)" FM1_FM_LOAD("r1", FM1_FM_FRAMES)
-      "r12 = r0 - r13 (f)" FM1_FM_WITH("[r3+0] = r7")
-      "r13 += r12 * r6 (f)" FM1_FM_SAVE(FM1_FM_OUT, "r14")
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r11 = r5 * r12 (f)" FM1_FM_LOAD("r7", FM1_FM_FIR1)
+      "r10 = utof(r10)\n\t"
+      "r1 = r1 * r6 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR2)
+      "r2 += r5 * r7 (f)" FM1_FM_WITH("r7 = [r4+4]")
+      "r10 = r10 * r7 (f)" FM1_FM_WITH("r7 = [r4+0]")
+      "r4 <= insert(r9, p:3, l:9)\n\t"
+      "r14 += r5 * r6 (f)" FM1_FM_LOAD("r5", FM1_FM_CARRIER_STEP)
+      "r11 = r11 + r15 (f)" FM1_FM_WITH("r6 = [r4+4]")
+      "r3 = r3 + r5\n\t"
+      "r7 = r7 + r10 (f)" FM1_FM_LOAD("r5", FM1_FM_FIR2)
+      "r9 = utof(r8)\n\t"
+      "r10 = r1 + r15 (f)" FM1_FM_LOAD("r1", FM1_FM_FIR1)
+      "r9 = r9 * r6 (f)" FM1_FM_WITH("r6 = [r4+0]")
+      "r10 = ftou(r10) (trunc)\n\t"
+      "r8 = r10 << 6\n\t"
+      "r10 = r8 + r3\n\t"
+      "r8 = ftou(r11) (trunc)\n\t"
+      "r8 = r8 << 6\n\t"
+      "r8 = r8 + r0\n\t"
+      "r11 = r6 + r9 (f)" FM1_FM_LOAD("r6", FM1_FM_SUB_STEP)
+      "r9_r8 <<= 9\n\t"
+      "r3 = r0 + r6" FM1_FM_SAVE(FM1_FM_CARRIER_PHASE, "r3")
+      "r4 <= insert(r9, p:3, l:9)\n\t"
+      "r2 += r11 * r5 (f)" FM1_FM_LOAD("r0", FM1_FM_SUB_STEP)
+      "r0 = r3 + r0\n\t"
+      "r12 = r11 * r12 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r9 = r11 - r13 (f)" FM1_FM_WITH("r6 = [r4+0]")
+      "r14 += r11 * r1 (f)" FM1_FM_LOAD("r1", FM1_FM_POLE)
+      "r11 = r12 + r15 (f)" FM1_FM_LOAD("r12", FM1_FM_SUB_FIR)
+      "r13 += r9 * r1 (f)" FM1_FM_LOAD("r1", FM1_FM_FIR3)
+      "r9 = ftou(r11) (trunc)\n\t"
+      "r9 = r9 << 6\n\t"
+      "r11_r10 <<= 9\n\t"
+      "r8 = utof(r8)\n\t"
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r10 = utof(r10)\n\t"
+      "r8 = r8 * r5 (f)" FM1_FM_LOAD("r5", FM1_FM_FIR0)
+      "r12 += r7 * r1 (f)" FM1_FM_WITH("r1 = [r4+4]")
+      "r11 = r10 * r1 (f)" FM1_FM_WITH("r1 = [r4+0]")
+      "r10 = r9 + r3\n\t"
+      "r1 = r1 + r11 (f)" FM1_FM_LOAD("r3", FM1_FM_FIR2)
+      "r11_r10 <<= 9\n\t"
+      "r9 = r6 + r8 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR3)
+      "r7 = r7 * r5 (f)" FM1_FM_LOAD("r5", FM1_FM_SUB_PM)
+      "r8 = r1 * r6 (f)" FM1_FM_LOAD("r6", FM1_FM_FIR2)
+      "r4 <= insert(r11, p:3, l:9)\n\t"
+      "r2 = r2 + r8 (f)" FM1_FM_LOAD("r11", FM1_FM_FIR1)
+      "r8 = r1 * r5 (f)" FM1_FM_LOAD("r5", FM1_FM_FIR0)
+      "r10 = utof(r10)" FM1_FM_SAVE(FM1_FM_CARRIER_FIR, "r2")
+      "r8 = r8 + r15 (f)" FM1_FM_WITH("r2 = [r4+0]")
+      "r12 += r9 * r3 (f)" FM1_FM_LOAD("r3", FM1_FM_AUX)
+      "r8 = ftou(r8) (trunc)" FM1_FM_SAVE(FM1_FM_SUB_PHASE, "r0")
+      "r8 = r8 << 6\n\t"
+      "r8 = r8 + r0\n\t"
+      "r7 += r9 * r11 (f)" FM1_FM_WITH("r0 = [r4+4]")
+      "r9_r8 <<= 9\n\t"
+      "r11 = r10 * r0 (f)" FM1_FM_LOAD("r10", FM1_FM_MODULATOR_HIGH)
+      "r4 <= insert(r9, p:3, l:9)\n\t"
+      "r8 = utof(r8)\n\t"
+      "r0 = r1 * r5 (f)" FM1_FM_LOAD("r9", FM1_FM_FIR1)
+      "r11 = r2 + r11 (f)" FM1_FM_WITH("r5 = [r4+4]")
+      "r2 = r14 + r0 (f)" FM1_FM_WITH("r0 = [r4+0]")
+      "r8 = r8 * r5 (f)" FM1_FM_LOAD("r14", FM1_FM_FIR0)
+      "r0 = r0 + r8 (f)" FM1_FM_LOAD("r8", FM1_FM_MODULATOR_LOW)
+      "r5 = r0 * r14 (f)" FM1_FM_LOAD("r14", FM1_FM_FIR3)
+      "r12 += r11 * r9 (f)" FM1_FM_LOAD("r9", FM1_FM_STEP_LOW)
+      "r5 = r12 + r5 (f)" FM1_FM_LOAD("r12", FM1_FM_POLE)
+      "r14 = r0 * r14 (f)" FM1_FM_LOAD("r0", FM1_FM_OUT)
+      "r5 = r3 + 4" FM1_FM_WITH("[r3+0] = r5")
+      "r3 = r0 + 4" FM1_FM_SAVE(FM1_FM_AUX, "r5")
+      "r5 = r1 - r13 (f)" FM1_FM_LOAD("r1", FM1_FM_FRAMES)
+      "r7 += r11 * r6 (f)" FM1_FM_SAVE(FM1_FM_OUT, "r3")
+      "[r0+0] = r2\n\t"
+      "r14 = r7 + r14 (f)" FM1_FM_LOAD("r11", FM1_FM_STEP_HIGH)
+      "r13 += r5 * r12 (f)" FM1_FM_SAVE(FM1_FM_SUB_FIR, "r14")
       "if (--r1 != 0) goto 2b\n\t"
       "r10 = r10 << 23\n\t"
       "r8 = r8 >> 9\n\t"

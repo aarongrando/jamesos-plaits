@@ -26,6 +26,25 @@ static inline __attribute__((always_inline)) uint32_t FloatBits(float x) {
   return bits;
 }
 
+// Call f n times, unrolled. Counting whole passes down by one lets the
+// device use its cheapest loop branch and needs no other loop variable.
+template<int unroll, typename F>
+static inline __attribute__((always_inline)) void Repeat(size_t n, F f) {
+  for (size_t passes = n / unroll; passes; --passes) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+    for (int i = 0; i < unroll; ++i) f();
+#if defined(__clang__)
+    __asm__("" : "+r"(passes));
+#endif
+  }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+  for (size_t left = n % unroll; left; --left) f();
+}
+
 // A stationary first step means every following addition stalls too.
 // A tolerance on the target can instead freeze a slowly moving phase.
 static inline __attribute__((always_inline)) bool RampHolds(

@@ -55,6 +55,11 @@ enum OscillatorShape {
 const float kMaxFrequency = 0.25f;
 const float kMinFrequency = 0.000001f;
 
+static inline __attribute__((always_inline)) uint32_t Larger(
+    uint32_t a, uint32_t b) {
+  return a > b ? a : b;
+}
+
 class Oscillator {
  public:
   Oscillator() { }
@@ -111,18 +116,20 @@ class Oscillator {
   }
 
   // Render the oscillator below for a block with held controls, as
-  // value * gain + offset with the value in [-1, 1]. Returns false, with
-  // nothing rendered, if the frequency or the width moves.
+  // value * gain + offset with the value in [-1, 1]. Returns 0, with
+  // nothing rendered, if the frequency or the width moves, and 2 if a sample
+  // of the slope is outside [0, 256). Only samples next to an edge can be:
+  // on a straight run the value stays in [-1, 1].
   // Straight runs up to the next edge, then single frames across it.
   template<bool triangle, int gain, int offset>
-  __attribute__((noinline)) bool TryShaperHeld(
+  __attribute__((noinline)) int TryShaperHeld(
       float frequency, float pw, float* out, size_t size) {
     static_assert(!triangle || gain == (1 << 28), "triangle in phase units");
     frequency = FiniteClamp(frequency, kMinFrequency, kMaxFrequency);
     pw = FiniteClamp(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
     if (!size || !RampHolds(frequency_, frequency, size) ||
         (!triangle && !RampHolds(pw_, pw, size))) {
-      return false;
+      return 0;
     }
     const float f = frequency_;
     const float width = triangle ? 0.5f : pw_;
@@ -132,6 +139,12 @@ class Oscillator {
     float phase = phase_;
     float next_sample = next_sample_;
     bool high = high_;
+    uint32_t most = 0;
+    const auto put = [&](float sample) __attribute__((always_inline)) {
+      sample = (2.0f * sample - 1.0f) * gain + offset;
+      if (!triangle) most = Larger(most, FloatBits(sample));
+      return sample;
+    };
     const auto value = [&](float phase) __attribute__((always_inline)) {
       return high ? phase * up : 1.0f - (phase - width) * down;
     };
@@ -144,15 +157,12 @@ class Oscillator {
         // Emit the pending BLEP first. Advance each phase independently
         // in signed power-of-two units so each sum still rounds as before.
         // The last phase supplies the pending sample for the next run.
-        *out++ = (2.0f * next_sample - 1.0f) * gain + offset;
+        *out++ = put(next_sample);
         const float units = triangle ? (high ? 4.0f : -4.0f) * gain : 1.0f;
         const float center = high ? -gain : 3.0f * gain;
         float x = phase * units;
         const float step = f * units;
-#if defined(__clang__)
-#pragma clang loop unroll_count(4)
-#endif
-        for (size_t i = 1; i < n; ++i) {
+        Repeat<4>(n - 1, [&]() __attribute__((always_inline)) {
 #if defined(__clang__) && __clang_major__ >= 12
 #pragma clang fp reassociate(off)
 #endif
@@ -168,7 +178,7 @@ class Oscillator {
                                      : 2.0f - (x - width) * (down * 2.0f);
             *out++ = (twice - 1.0f) * gain + offset;
           }
-        }
+        });
         phase = RoundedSum(x, step) / units;
         next_sample = value(phase);
         size -= n;
@@ -197,12 +207,12 @@ class Oscillator {
         high = true;
       }
       next_sample += value(phase);
-      *out++ = (2.0f * this_sample - 1.0f) * gain + offset;
+      *out++ = put(this_sample);
     } while (size);
     phase_ = phase;
     next_sample_ = next_sample;
     high_ = high;
-    return true;
+    return 1 + (most >= FloatBits(256.0f));
   }
 
   // The waveshaper drives both oscillators with positive frequencies
