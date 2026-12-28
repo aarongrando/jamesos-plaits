@@ -206,8 +206,10 @@ the drum and modal engines through their C++ headers.
    For example, with `additive_engine.s` in the object directory, run
    `python3 build/r3_schedule.py /path/to/llvm/bin additive_engine.o additive_engine`.
    The script uses pi32v2 LLVM's Clang and llvm-objdump, checks instruction
-   dependencies and replaces the object in place. Leave Python assertions
-   enabled. Skip this step for other architectures.
+   dependencies and replaces the object in place. Its last pass,
+   [r3_order.py](build/r3_order.py), compiles a small search helper with the
+   C compiler of the build machine (`cc`, or the one named in `HOST_CC`).
+   Leave Python assertions enabled. Skip this step for other architectures.
 6. After clearing the audio pool, call `fm1_plaits_waves_init(&crc)` once
    with a `uint32_t crc` before starting audio. A zero return indicates
    failure. Use [the C interface](plaits_c_api.h) to initialise each voice,

@@ -524,10 +524,13 @@ def tables(asm):
         directive = 'byte' if kind == 'tbb' else 'short'
         targets = []
         for line in text.strip().splitlines():
-            entry = re.fullmatch(rf'\.{directive}\s+\(([\w.$]+)-{re.escape(base)}\)/2',
-                                 line.partition(';')[0].strip())
-            assert entry and entry[1] in labels, (base, line)
-            targets.append(labels[entry[1]])
+            row = line.partition(';')[0].strip().split(None, 1)
+            assert len(row) == 2 and row[0] == '.' + directive, (base, line)
+            for item in row[1].split(','):
+                entry = re.fullmatch(rf'\(([\w.$]+)-{re.escape(base)}\)/2',
+                                     item.strip())
+                assert entry and entry[1] in labels, (base, item)
+                targets.append(labels[entry[1]])
         assert targets, base
         pending.append((kind, tuple(targets)))
     return deque(pending)
@@ -909,10 +912,6 @@ def _schedule(tc, obj, stem):
     src = folder / (stem + '.s')
     original = src.read_text()
     (revised, count) = rewrite(original)
-    if not count:
-        if '.Ljts' in original:
-            decode(tc, obj, original)
-        return
     temp = folder / (stem + '.paired.s')
     plain = folder / (stem + '.before.o.bin')
     final = folder / (stem + '.paired.o.bin')
@@ -921,9 +920,15 @@ def _schedule(tc, obj, stem):
         sp.run([tc / 'clang', '-cc1as', '-triple', 'pi32v2', '-filetype', 'obj', '-main-file-name', stem + '.cc', '-target-cpu', 'r3', '-dwarf-version=5', '-mrelocation-model', 'static', '-mllvm', '-verify-machineinstrs', '-o', dest, source], check=True)
     assemble(src, plain)
     assert obj.read_bytes() == plain.read_bytes(), stem
-    temp.write_text(revised)
-    assemble(temp, final)
-    names, checked = check(tc, plain, original, revised, final)
+    if not count:
+        # The caller reads this file as the source of the finished object.
+        temp.write_text(original)
+        names, checked = decode(tc, obj, original)
+        plain.replace(final)
+    else:
+        temp.write_text(revised)
+        assemble(temp, final)
+        names, checked = check(tc, plain, original, revised, final)
 
     # Run after scheduling so that the flag and counter proofs see the
     # actual packet order. The second decode checks every adjusted target.
@@ -937,8 +942,20 @@ def _schedule(tc, obj, stem):
         sections, result = decode(tc, final, revised)
         assert names == sections
         r3_loops.verify(checked, result, loops)
+
+    # Last, because it needs the finished loops and packets. It checks each
+    # run on its own, and every encoded instruction is read back here.
+    import r3_order
+    revised, ordered = r3_order.rewrite(revised)
+    if ordered:
+        temp.write_text(revised)
+        assemble(temp, final)
+        sections, result = decode(tc, final, revised)
+        assert names == sections
+        r3_order.check(positions(revised), result, revised)
     final.replace(obj)
     print(f'R3 Plaits {stem} checked {len(checked)} instructions, '
-          f'{count} rescheduled regions, {len(loops)} counted loops', flush=True)
+          f'{count} rescheduled regions, {len(loops)} counted loops, '
+          f'{ordered} reordered runs', flush=True)
 if __name__ == '__main__':
     schedule(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
