@@ -482,7 +482,8 @@ static __attribute__((noinline)) void RenderScaled(
   for (size_t i = 0; i < size; ++i) out[i] = out[i] * gain + offset;
 }
 
-float Tame(float f0, float harmonics, float order) {
+static inline __attribute__((always_inline)) float Tame(
+    float f0, float harmonics, float order) {
   f0 *= harmonics;
   float max_f = 0.5f / order;
   float max_amount = 1.0f - (f0 - max_f) / (0.5f - max_f);
@@ -490,7 +491,7 @@ float Tame(float f0, float harmonics, float order) {
   return max_amount * max_amount * max_amount;
 }
 
-void WaveshapingEngine::Render(
+PLAITS_COMPACT void WaveshapingEngine::Render(
     const EngineParameters& parameters,
     float* out,
     float* aux,

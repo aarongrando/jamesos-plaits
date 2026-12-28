@@ -55,7 +55,7 @@ PLAITS_COLD_INIT_ATTR void SpeechEngine::Reset() {
   lpc_speech_synth_word_bank_.Reset();
 }
 
-void SpeechEngine::Render(
+PLAITS_COMPACT void SpeechEngine::Render(
     const EngineParameters& parameters,
     float* out,
     float* aux,

@@ -68,7 +68,7 @@ class Arpeggiator{
   inline int note() const { return note_; }
   inline int octave() const { return octave_; }
   
-  void Clock(int num_notes) {
+  PLAITS_COMPACT void Clock(int num_notes) {
     if (num_notes == 1 && range_ == 1) {
       note_ = octave_ = 0;
       return;

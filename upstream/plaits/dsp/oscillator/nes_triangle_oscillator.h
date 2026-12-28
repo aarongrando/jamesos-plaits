@@ -98,7 +98,7 @@ class NESTriangleOscillator {
   }
 
  private:
-  void Process(float frequency, float* out, size_t size) {
+  PLAITS_COMPACT void Process(float frequency, float* out, size_t size) {
     float phase = phase_;
     float next_sample = next_sample_;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM

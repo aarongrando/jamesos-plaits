@@ -891,7 +891,7 @@ __attribute__((noinline)) void FMEngine::RenderRun(
 
 #endif  // !FM1_FM_R3_KERNEL
 
-void FMEngine::Render(
+PLAITS_COMPACT void FMEngine::Render(
     const EngineParameters& parameters,
     float* out,
     float* aux,

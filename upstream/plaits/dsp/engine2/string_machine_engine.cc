@@ -150,7 +150,7 @@ static __attribute__((always_inline)) inline void StartNotes(
 }
 #endif
 
-__attribute__((noinline)) void StringMachineEngine::SetChordPitchAndTimbre(
+PLAITS_COMPACT __attribute__((noinline)) void StringMachineEngine::SetChordPitchAndTimbre(
     const EngineParameters& parameters) {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)

@@ -55,7 +55,7 @@ PLAITS_COLD_INIT_ATTR void ChiptuneEngine::Reset() {
   chords_.Reset();
 }
 
-void ChiptuneEngine::Render(
+PLAITS_COMPACT void ChiptuneEngine::Render(
     const EngineParameters& parameters,
     float* __restrict out,
     float* __restrict aux,

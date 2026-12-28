@@ -200,7 +200,7 @@ inline float KeyboardScaling(float note, const Patch::KeyboardScaling& ks) {
   return t * depth * 0.02677f;
 }
 
-inline float FrequencyRatio(const Patch::Operator& op) {
+PLAITS_COMPACT inline float FrequencyRatio(const Patch::Operator& op) {
   const float detune = op.mode == 0 && op.fine
       ? 1.0f + 0.01f * float(op.fine)
       : 1.0f;
