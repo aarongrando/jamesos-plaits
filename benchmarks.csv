@@ -1,97 +1,97 @@
 engine_index,engine,controls,outputs_used,official_1_2_396mhz_ns_per_sample,jamesos_396mhz_ns_per_sample,time_saved_vs_official_pct
-0,Analog VCF,Swept,Both,1477.1932,1147.0981,22.3461
-0,Analog VCF,Swept,Main only,1476.8863,1146.5064,22.3700
-0,Analog VCF,Held,Both,1456.3421,769.7262,47.1466
-0,Analog VCF,Held,Main only,1454.9315,769.7330,47.0949
-1,Phase Distortion,Swept,Both,2058.9659,1202.1434,41.6142
-1,Phase Distortion,Swept,Main only,2056.9009,1202.6045,41.5332
-1,Phase Distortion,Held,Both,2034.5425,681.9407,66.4819
-1,Phase Distortion,Held,Main only,2034.5561,682.1086,66.4738
-2,FM Bank 1,Swept,Both,2197.3326,1104.7143,49.7248
-2,FM Bank 1,Swept,Main only,2197.5310,1104.8448,49.7234
-2,FM Bank 1,Held,Both,2212.6007,1119.3593,49.4098
-2,FM Bank 1,Held,Main only,2212.1836,1120.0222,49.3703
-3,FM Bank 2,Swept,Both,2220.8464,1107.8898,50.1141
-3,FM Bank 2,Swept,Main only,2220.7464,1107.5863,50.1255
-3,FM Bank 2,Held,Both,2171.3740,1068.4238,50.7950
-3,FM Bank 2,Held,Main only,2172.3243,1068.2407,50.8250
-4,FM Bank 3,Swept,Both,2206.9753,1172.7397,46.8621
-4,FM Bank 3,Swept,Main only,2205.3121,1172.5786,46.8294
-4,FM Bank 3,Held,Both,2170.1491,1073.1405,50.5499
-4,FM Bank 3,Held,Main only,2169.5302,1073.2235,50.5320
-5,Wave Terrain,Swept,Both,1918.9173,1342.0749,30.0608
-5,Wave Terrain,Swept,Main only,1921.4283,1270.7316,33.8653
-5,Wave Terrain,Held,Both,1787.8935,786.6194,56.0030
-5,Wave Terrain,Held,Main only,1790.4282,729.7906,59.2393
-6,String Machine,Swept,Both,2335.3229,1220.1080,47.7542
-6,String Machine,Swept,Main only,2335.9477,1220.5573,47.7489
-6,String Machine,Held,Both,2292.2745,763.0090,66.7139
-6,String Machine,Held,Main only,2291.6573,762.2409,66.7384
-7,Chip Chord,Swept,Both,535.5640,407.6199,23.8896
-7,Chip Chord,Swept,Main only,536.1472,407.3164,24.0290
-7,Chip Chord,Held,Both,531.7044,395.9741,25.5274
-7,Chip Chord,Held,Main only,531.8103,395.8554,25.5646
-8,Dual Wave,Swept,Both,1647.0328,1195.7448,27.4001
-8,Dual Wave,Swept,Main only,1642.8062,1195.4007,27.2342
-8,Dual Wave,Held,Both,1595.4471,722.2154,54.7327
-8,Dual Wave,Held,Main only,1599.3703,722.5223,54.8246
-9,Wavefolder,Swept,Both,991.2957,956.8108,3.4788
-9,Wavefolder,Swept,Main only,993.2412,956.4124,3.7079
-9,Wavefolder,Held,Both,975.8343,648.4358,33.5506
-9,Wavefolder,Held,Main only,975.8648,648.4104,33.5553
-10,2-op FM,Swept,Both,1881.3146,1114.3036,40.7699
-10,2-op FM,Swept,Main only,1880.0473,1114.2765,40.7315
-10,2-op FM,Held,Both,1866.1702,914.1439,51.0150
-10,2-op FM,Held,Main only,1867.4274,914.1710,51.0465
-11,Formant,Swept,Both,1771.6734,1373.2537,22.4883
-11,Formant,Swept,Main only,1771.0224,1372.4942,22.5027
-11,Formant,Held,Both,1857.9932,796.0731,57.1541
-11,Formant,Held,Main only,1859.9116,795.7323,57.2167
-12,Harmonic,Swept,Both,2584.6049,1526.3333,40.9452
-12,Harmonic,Swept,Main only,2584.6057,1525.7195,40.9690
-12,Harmonic,Held,Both,2570.7075,733.8647,71.4528
-12,Harmonic,Held,Main only,2570.7211,732.6270,71.5011
-13,Wavetable,Swept,Both,1534.9045,1118.3353,27.1397
-13,Wavetable,Swept,Main only,1533.2794,1118.7625,27.0347
-13,Wavetable,Held,Both,1510.0928,530.2412,64.8868
-13,Wavetable,Held,Main only,1510.1098,530.2073,64.8895
-14,Chords,Swept,Both,1858.3272,1245.5037,32.9772
-14,Chords,Swept,Main only,1857.2523,1245.7496,32.9251
-14,Chords,Held,Both,2106.7861,805.0910,61.7858
-14,Chords,Held,Main only,2106.7013,805.8607,61.7477
-15,Speech,Swept,Both,1159.5561,668.2112,42.3735
-15,Speech,Swept,Main only,1159.8807,667.4974,42.4512
-15,Speech,Held,Both,420.0533,337.1785,19.7296
-15,Speech,Held,Main only,420.2203,339.2249,19.2745
-16,Grain Cloud,Swept,Both,1812.0719,1203.6370,33.5768
-16,Grain Cloud,Swept,Main only,1809.6364,1202.9809,33.5236
-16,Grain Cloud,Held,Both,1814.4268,801.0288,55.8522
-16,Grain Cloud,Held,Main only,1813.6359,800.6168,55.8557
-17,Filter Noise,Swept,Both,2627.7373,854.1633,67.4943
-17,Filter Noise,Swept,Main only,2627.6966,854.2548,67.4904
-17,Filter Noise,Held,Both,2608.5620,328.9388,87.3900
-17,Filter Noise,Held,Main only,2610.4245,328.9507,87.3986
-18,Particles,Swept,Both,2160.4190,1120.3156,48.1436
-18,Particles,Swept,Main only,2159.1322,1119.9120,48.1314
-18,Particles,Held,Both,2128.1442,1088.8757,48.8345
-18,Particles,Held,Main only,2127.4770,1088.8587,48.8192
-19,String,Swept,Both,2414.4101,1727.7815,28.4388
-19,String,Swept,Main only,2412.8443,1727.7289,28.3945
-19,String,Held,Both,2437.1550,984.0495,59.6230
-19,String,Held,Main only,2439.7863,983.9851,59.6692
-20,Modal,Swept,Both,2912.9020,2082.8959,28.4941
-20,Modal,Swept,Main only,2912.9088,2083.6894,28.4671
-20,Modal,Held,Both,2899.0309,1915.5663,33.9239
-20,Modal,Held,Main only,2899.3403,1916.2123,33.9087
-21,Kick,Swept,Both,1724.0660,1223.1835,29.0524
-21,Kick,Swept,Main only,1724.1423,1222.7580,29.0802
-21,Kick,Held,Both,1712.3464,1164.9339,31.9686
-21,Kick,Held,Main only,1712.2142,1166.0411,31.8986
-22,Snare,Swept,Both,2298.4051,1452.6978,36.7954
-22,Snare,Swept,Main only,2297.1598,1452.5740,36.7665
-22,Snare,Held,Both,2292.7916,1277.3980,44.2863
-22,Snare,Held,Main only,2296.8903,1277.2115,44.3939
-23,Hi-hat,Swept,Both,1920.3652,1396.1097,27.2998
-23,Hi-hat,Swept,Main only,1919.0826,1395.7231,27.2713
-23,Hi-hat,Held,Both,1889.0516,1105.0754,41.5010
-23,Hi-hat,Held,Main only,1888.4540,1104.6024,41.5076
+0,Analog VCF,Swept,Both,1477.1932,1115.3073,24.4982
+0,Analog VCF,Swept,Main only,1476.8863,1115.4361,24.4738
+0,Analog VCF,Held,Both,1456.3421,734.8972,49.5381
+0,Analog VCF,Held,Main only,1454.9315,735.5872,49.4418
+1,Phase Distortion,Swept,Both,2058.9659,1114.0323,45.8936
+1,Phase Distortion,Swept,Main only,2056.9009,1114.0459,45.8386
+1,Phase Distortion,Held,Both,2034.5425,656.3992,67.7373
+1,Phase Distortion,Held,Main only,2034.5561,656.4297,67.7360
+2,FM Bank 1,Swept,Both,2197.3326,1149.3056,47.6954
+2,FM Bank 1,Swept,Main only,2197.5310,1149.3785,47.6968
+2,FM Bank 1,Held,Both,2212.6007,987.6794,55.3612
+2,FM Bank 1,Held,Main only,2212.1836,987.9896,55.3387
+3,FM Bank 2,Swept,Both,2220.8464,1128.0246,49.2074
+3,FM Bank 2,Swept,Main only,2220.7464,1127.6974,49.2199
+3,FM Bank 2,Held,Both,2171.3740,920.6051,57.6026
+3,FM Bank 2,Held,Main only,2172.3243,920.5187,57.6252
+4,FM Bank 3,Swept,Both,2206.9753,1243.7778,43.6433
+4,FM Bank 3,Swept,Main only,2205.3121,1245.0307,43.5440
+4,FM Bank 3,Held,Both,2170.1491,931.9933,57.0540
+4,FM Bank 3,Held,Main only,2169.5302,933.7752,56.9596
+5,Wave Terrain,Swept,Both,1918.9173,1251.6971,34.7707
+5,Wave Terrain,Swept,Main only,1921.4283,1182.9359,38.4346
+5,Wave Terrain,Held,Both,1787.8935,727.3407,59.3186
+5,Wave Terrain,Held,Main only,1790.4282,680.5471,61.9897
+6,String Machine,Swept,Both,2335.3229,1215.3642,47.9573
+6,String Machine,Swept,Main only,2335.9477,1215.1930,47.9786
+6,String Machine,Held,Both,2292.2745,746.9737,67.4134
+6,String Machine,Held,Main only,2291.6573,747.3077,67.3901
+7,Chip Chord,Swept,Both,535.5640,387.5054,27.6454
+7,Chip Chord,Swept,Main only,536.1472,387.1714,27.7864
+7,Chip Chord,Held,Both,531.7044,360.7924,32.1442
+7,Chip Chord,Held,Main only,531.8103,361.1111,32.0978
+8,Dual Wave,Swept,Both,1647.0328,1177.9022,28.4834
+8,Dual Wave,Swept,Main only,1642.8062,1177.5004,28.3238
+8,Dual Wave,Held,Both,1595.4471,707.8942,55.6304
+8,Dual Wave,Held,Main only,1599.3703,708.9674,55.6721
+9,Wavefolder,Swept,Both,991.2957,951.1956,4.0452
+9,Wavefolder,Swept,Main only,993.2412,951.0668,4.2461
+9,Wavefolder,Held,Both,975.8343,586.2579,39.9224
+9,Wavefolder,Held,Main only,975.8648,587.0870,39.8393
+10,2-op FM,Swept,Both,1881.3146,1013.8923,46.1072
+10,2-op FM,Swept,Main only,1880.0473,1013.8770,46.0717
+10,2-op FM,Held,Both,1866.1702,820.7126,56.0216
+10,2-op FM,Held,Main only,1867.4274,820.7041,56.0516
+11,Formant,Swept,Both,1771.6734,1282.8623,27.5904
+11,Formant,Swept,Main only,1771.0224,1281.8960,27.6183
+11,Formant,Held,Both,1857.9932,752.0684,59.5225
+11,Formant,Held,Main only,1859.9116,751.8141,59.5780
+12,Harmonic,Swept,Both,2584.6049,1500.1475,41.9583
+12,Harmonic,Swept,Main only,2584.6057,1499.4202,41.9865
+12,Harmonic,Held,Both,2570.7075,713.8214,72.2325
+12,Harmonic,Held,Main only,2570.7211,713.7570,72.2351
+13,Wavetable,Swept,Both,1534.9045,1112.5183,27.5187
+13,Wavetable,Swept,Main only,1533.2794,1112.3640,27.4520
+13,Wavetable,Held,Both,1510.0928,513.9550,65.9653
+13,Wavetable,Held,Main only,1510.1098,513.8804,65.9707
+14,Chords,Swept,Both,1858.3272,1136.1508,38.8616
+14,Chords,Swept,Main only,1857.2523,1136.2423,38.8213
+14,Chords,Held,Both,2106.7861,801.9274,61.9360
+14,Chords,Held,Main only,2106.7013,801.6052,61.9497
+15,Speech,Swept,Both,1159.5561,633.9569,45.3276
+15,Speech,Swept,Main only,1159.8807,633.6026,45.3735
+15,Speech,Held,Both,420.0533,309.5703,26.3021
+15,Speech,Held,Main only,420.2203,309.4974,26.3488
+16,Grain Cloud,Swept,Both,1812.0719,1369.6086,24.4175
+16,Grain Cloud,Swept,Main only,1809.6364,1370.9751,24.2403
+16,Grain Cloud,Held,Both,1814.4268,765.3419,57.8191
+16,Grain Cloud,Held,Main only,1813.6359,765.1045,57.8138
+17,Filter Noise,Swept,Both,2627.7373,830.6766,68.3881
+17,Filter Noise,Swept,Main only,2627.6966,830.2951,68.4022
+17,Filter Noise,Held,Both,2608.5620,329.8408,87.3555
+17,Filter Noise,Held,Main only,2610.4245,329.8492,87.3642
+18,Particles,Swept,Both,2160.4190,1034.0780,52.1353
+18,Particles,Swept,Main only,2159.1322,1034.0729,52.1070
+18,Particles,Held,Both,2128.1442,929.6231,56.3177
+18,Particles,Held,Main only,2127.4770,929.5909,56.3055
+19,String,Swept,Both,2414.4101,1602.0372,33.6468
+19,String,Swept,Main only,2412.8443,1601.6032,33.6218
+19,String,Held,Both,2437.1550,907.4198,62.7672
+19,String,Held,Main only,2439.7863,907.4877,62.8046
+20,Modal,Swept,Both,2912.9020,2061.8744,29.2158
+20,Modal,Swept,Main only,2912.9088,2061.7913,29.2188
+20,Modal,Held,Both,2899.0309,1918.9860,33.8059
+20,Modal,Held,Main only,2899.3403,1919.2742,33.8031
+21,Kick,Swept,Both,1724.0660,1142.3865,33.7388
+21,Kick,Swept,Main only,1724.1423,1141.9593,33.7665
+21,Kick,Held,Both,1712.3464,1086.0138,36.5774
+21,Kick,Held,Main only,1712.2142,1086.1291,36.5658
+22,Snare,Swept,Both,2298.4051,1425.2675,37.9888
+22,Snare,Swept,Main only,2297.1598,1424.8115,37.9751
+22,Snare,Held,Both,2292.7916,1213.8926,47.0561
+22,Snare,Held,Main only,2296.8903,1213.3247,47.1753
+23,Hi-hat,Swept,Both,1920.3652,1288.7014,32.8929
+23,Hi-hat,Swept,Main only,1919.0826,1289.0252,32.8312
+23,Hi-hat,Held,Both,1889.0516,1115.7871,40.9340
+23,Hi-hat,Held,Main only,1888.4540,1114.7173,40.9720

@@ -8,10 +8,10 @@ integer controls, resampling and 16-bit audio.
 
 ## Performance on the unit
 
-On the M-VAVE FM-1, a complete voice uses **62.10% less render time** on
-average than Mutable Instruments Plaits 1.2. The cost fell from 924.06 to
-350.18 cycles per sample. At 44.1 kHz, one voice uses **3.90% of a 396 MHz
-core**, down from 10.29%.
+On the M-VAVE FM-1, a complete voice uses **64.78% less render time**
+on average than Mutable Instruments Plaits 1.2. A voice takes **325.50 cycles
+per sample**, down from 924.06. At 44.1 kHz, that uses **3.62% of a
+396 MHz core**, down from 10.29%.
 
 With the same clock, inputs and random seed, **all 24 models matched
 Plaits 1.2 bit for bit** on raw OUT, raw AUX and the 16-bit voice.
@@ -20,28 +20,30 @@ first 12 frames when returning to a six-operator FM bank.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/savings-dark.svg">
-  <img src="charts/savings-light.svg" width="640" alt="Time saved against Mutable Instruments Plaits 1.2. Work began on 14 November at 0%. Estimated whole-voice savings were 8.8% on 18 November, 13.8% on 22 November and 20.4% on 25 November. Whole voices saved 20.0% on 30 November, 46.8% on 13 December, 61.0% on 22 December and 65.5% on 26 December before the sound correction. On 27 December the first bit-identical version saved 59.9%, then 62.1% after optimisation. Engines alone saved 15.7% on 30 November and 51.4% on 26 December. They now save 45.7%. AI model releases include Fable 5.2 with Opus 5.5 and Sonnet 5.5 on Nov 9, GPT-6.2 Astra with GPT-6.1 Terra on Nov 17, GPT-6.3 Astra on Dec 11, Opus 5.6 on Dec 21.">
+  <img src="charts/savings-light.svg" width="640" alt="Time saved against Mutable Instruments Plaits 1.2. Work began on 14 November at 0%. Estimated whole-voice savings were 8.8% on 18 November, 13.8% on 22 November and 20.4% on 25 November. Whole voices saved 20.0% on 30 November, 46.8% on 13 December, 61.0% on 22 December and 65.5% on 26 December before the sound correction. On 27 December the first bit-identical version saved 59.9%, then 62.1%, 63.1%, 63.9% and 64.8% in successive rounds. Engines alone saved 15.7% on 30 November and 51.4% on 26 December. On 27 December they saved 42.7% and then 45.7%. On 28 December they saved 48.0%. AI model releases include Fable 5.2 with Opus 5.5 and Sonnet 5.5 on Nov 9, GPT-6.2 Astra with GPT-6.1 Terra on Nov 17, GPT-6.3 Astra on Dec 11, Opus 5.6 on Dec 21.">
 </picture>
 
-Speed work began on 14 November 2026. The first jump came overnight on
+Work began on 14 November 2026. The first jump came overnight on
 17–18 November. Hollow points are estimates from the compiled code.
-Solid points show FM-1 timings. The shaded area expands 27 December to
-show the return to the original sound and the speed gained afterwards.
+Solid points show FM-1 timings. The shaded area expands 27–28 December
+to show the return to the original sound, the four rounds that followed
+and the latest engine timings.
 
 ### Round by round
 
 Each bar shows the change in time saved as a share of the original
-voice’s render time. Restoring the sound cost 5.6 percentage points.
-Optimisation recovered 2.2 points while keeping the samples identical.
+voice’s render time. Restoring the original sound cost 5.6 percentage
+points. The next four rounds recovered 4.9 points while keeping the
+samples identical.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/rounds-dark.svg">
-  <img src="charts/rounds-light.svg" width="640" alt="Change in whole-voice savings by round. Nov 18 with GPT-6.2 Astra + GPT-6.1 Terra changed savings by +8.8 percentage points. Nov 22 with Opus 5.5 + Sonnet 5.5 changed savings by +5.0 percentage points. Nov 25 with Fable 5.2 + Opus 5.5 changed savings by +6.1 percentage points. Dec 12–13 with GPT-6.3 Astra changed savings by +26.9 percentage points. Dec 22 with Opus 5.6 changed savings by +14.2 percentage points. Dec 26 with GPT-6.3 Astra + Opus 5.6 changed savings by +4.5 percentage points. Dec 27 · Match Plaits with GPT-6.3 Astra + Opus 5.6 changed savings by −5.6 percentage points. Dec 27 · Optimise with GPT-6.3 Astra + Opus 5.6 changed savings by +2.2 percentage points. Overall, the voice saves 62.1%, from 924 to 350 cycles per sample.">
+  <img src="charts/rounds-light.svg" width="640" alt="Change in whole-voice savings by round. Nov 18 with GPT-6.2 Astra + GPT-6.1 Terra changed savings by +8.8 percentage points. Nov 22 with Opus 5.5 + Sonnet 5.5 changed savings by +5.0 percentage points. Nov 25 with Fable 5.2 + Opus 5.5 changed savings by +6.1 percentage points. Dec 12–13 with GPT-6.3 Astra changed savings by +26.9 percentage points. Dec 22 with Opus 5.6 changed savings by +14.2 percentage points. Dec 26 with GPT-6.3 Astra + Opus 5.6 changed savings by +4.5 percentage points. Dec 27 · Match Plaits with GPT-6.3 Astra + Opus 5.6 changed savings by −5.6 percentage points. Dec 27 · Optimise with GPT-6.3 Astra + Opus 5.6 changed savings by +2.2 percentage points. Dec 27 · Render in blocks with GPT-6.3 Astra changed savings by +1.0 percentage points. Dec 27 · R3 scheduling with GPT-6.3 Astra + Opus 5.6 changed savings by +0.8 percentage points. Dec 27 · Engine loops with GPT-6.3 Astra + Opus 5.6 changed savings by +0.8 percentage points. Overall, the voice saves 64.8%, from 924.1 to 325.5 cycles per sample.">
 </picture>
 
-The November steps are estimates anchored to the 30 November timing.
-The GPT model names through 13 December are from memory. Figures are
-rounded after calculating each change.
+The November estimates use the 30 November measurement as a reference.
+The GPT model names through 13 December are from memory. We round the
+figures after calculating each change.
 
 ### Complete voices
 
@@ -51,11 +53,11 @@ sample** at 396 MHz and 44.1 kHz. Lower is better.
 
 | Controls | Outputs used | Original Plaits 1.2 | JamesOS Plaits | Time saved |
 | --- | --- | ---: | ---: | ---: |
-| Swept | OUT + AUX | 2.363 | 0.981 | **58.5%** |
-| Swept | OUT only | 2.331 | 0.956 | **59.0%** |
-| Held | OUT + AUX | 2.336 | 0.813 | **65.2%** |
-| Held | OUT only | 2.304 | 0.788 | **65.8%** |
-| **All settings** | | **2.333** | **0.884** | **62.1%** |
+| Swept | OUT + AUX | 2.363 | 0.910 | **61.5%** |
+| Swept | OUT only | 2.331 | 0.892 | **61.7%** |
+| Held | OUT + AUX | 2.336 | 0.752 | **67.8%** |
+| Held | OUT only | 2.304 | 0.734 | **68.1%** |
+| **All settings** | | **2.333** | **0.822** | **64.8%** |
 
 OUT and AUX keep advancing at both ends of OSC MIX. With OUT alone,
 the voice skips the final mix while keeping AUX ready to fade back in.
@@ -67,7 +69,7 @@ the four settings. The percentage is the time saved.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/engines-dark.svg">
-  <img src="charts/engines-light.svg" width="640" alt="Whole-voice time saved by model. Filter Noise 84.1%, Dual Wave 75.0%, Chip Chord 74.7%, Phase Distortion 71.9%, Formant 69.4%, Harmonic 66.4%, Hi-hat 64.8%, Analog VCF 63.9%, String Machine 63.0%, String 62.5%, Wave Terrain 62.3%, Speech 62.2%, Chords 60.6%, FM Bank 2 60.4%, Snare 59.7%, FM Bank 1 59.6%, Wavefolder 58.6%, FM Bank 3 58.6%, Wavetable 57.9%, 2-op FM 57.1%, Grain Cloud 55.0%, Particles 53.9%, Kick 52.9%, Modal 41.3%.">
+  <img src="charts/engines-light.svg" width="640" alt="Whole-voice time saved by model. Filter Noise 84.3%, Chip Chord 80.2%, Dual Wave 75.6%, Phase Distortion 73.5%, Formant 70.6%, Hi-hat 68.6%, Harmonic 67.2%, Analog VCF 67.1%, Speech 66.5%, String 65.1%, FM Bank 2 64.6%, Wave Terrain 64.4%, String Machine 64.2%, Chords 63.9%, Wavefolder 62.8%, FM Bank 1 62.6%, Snare 61.9%, 2-op FM 61.6%, FM Bank 3 61.2%, Particles 60.8%, Grain Cloud 59.1%, Wavetable 58.8%, Kick 56.6%, Modal 43.3%.">
 </picture>
 
 JamesOS took less time in **all 96 settings**. The table shows the
@@ -75,30 +77,30 @@ saving for each combination.
 
 | Engine | Swept · OUT + AUX | Swept · OUT only | Held · OUT + AUX | Held · OUT only |
 | --- | ---: | ---: | ---: | ---: |
-| Analog VCF | 60.1% | 60.7% | 67.1% | 67.8% |
-| Phase Distortion | 69.3% | 69.8% | 74.0% | 74.7% |
-| FM Bank 1 | 59.7% | 59.6% | 59.5% | 59.3% |
-| FM Bank 2 | 60.2% | 60.0% | 60.8% | 60.7% |
-| FM Bank 3 | 56.6% | 56.4% | 60.7% | 60.6% |
-| Wave Terrain | 60.3% | 60.9% | 63.8% | 64.5% |
-| String Machine | 56.8% | 57.1% | 68.9% | 69.5% |
-| Chip Chord | 72.6% | 75.2% | 74.3% | 77.0% |
-| Dual Wave | 69.3% | 70.0% | 80.1% | 80.9% |
-| Wavefolder | 57.0% | 57.7% | 59.5% | 60.3% |
-| 2-op FM | 55.0% | 55.4% | 58.7% | 59.2% |
-| Formant | 67.7% | 68.3% | 70.5% | 71.2% |
-| Harmonic | 59.6% | 60.0% | 72.8% | 73.3% |
-| Wavetable | 43.3% | 43.5% | 72.1% | 72.9% |
-| Chords | 44.2% | 44.4% | 74.9% | 75.6% |
-| Speech | 63.1% | 64.1% | 58.1% | 60.8% |
-| Grain Cloud | 51.4% | 51.7% | 58.1% | 58.6% |
-| Filter Noise | 82.7% | 83.4% | 84.8% | 85.4% |
-| Particles | 53.5% | 53.9% | 54.0% | 54.4% |
-| String | 56.7% | 57.5% | 67.4% | 68.3% |
-| Modal | 38.6% | 39.0% | 43.5% | 44.0% |
-| Kick | 52.1% | 53.0% | 52.8% | 53.8% |
-| Snare | 58.1% | 59.0% | 60.3% | 61.2% |
-| Hi-hat | 62.2% | 63.2% | 66.4% | 67.5% |
+| Analog VCF | 64.9% | 65.2% | 69.0% | 69.3% |
+| Phase Distortion | 71.1% | 71.5% | 75.6% | 76.0% |
+| FM Bank 1 | 62.7% | 62.6% | 62.6% | 62.4% |
+| FM Bank 2 | 64.4% | 64.3% | 64.8% | 64.7% |
+| FM Bank 3 | 58.2% | 57.9% | 64.4% | 64.2% |
+| Wave Terrain | 62.3% | 62.5% | 66.3% | 66.6% |
+| String Machine | 58.7% | 58.8% | 69.5% | 69.8% |
+| Chip Chord | 76.3% | 79.9% | 79.6% | 85.1% |
+| Dual Wave | 70.1% | 70.5% | 80.8% | 81.2% |
+| Wavefolder | 61.3% | 61.5% | 64.0% | 64.3% |
+| 2-op FM | 59.4% | 59.5% | 63.7% | 63.9% |
+| Formant | 69.1% | 69.5% | 71.7% | 72.1% |
+| Harmonic | 60.5% | 60.6% | 73.7% | 74.0% |
+| Wavetable | 44.9% | 44.7% | 72.7% | 73.1% |
+| Chords | 50.4% | 50.4% | 75.9% | 76.2% |
+| Speech | 66.3% | 66.9% | 65.4% | 67.3% |
+| Grain Cloud | 55.3% | 55.3% | 62.7% | 62.9% |
+| Filter Noise | 83.1% | 83.5% | 85.1% | 85.4% |
+| Particles | 60.3% | 60.0% | 61.6% | 61.3% |
+| String | 59.9% | 60.4% | 69.6% | 70.2% |
+| Modal | 41.6% | 41.8% | 44.8% | 45.0% |
+| Kick | 55.8% | 56.4% | 56.8% | 57.4% |
+| Snare | 61.1% | 61.6% | 62.2% | 62.8% |
+| Hi-hat | 67.1% | 67.8% | 69.4% | 70.1% |
 
 [Download the 96 complete-voice timings](voice-benchmarks.csv).
 
@@ -107,19 +109,19 @@ saving for each combination.
 These figures cover just the engine’s 12-frame render calls, before
 the voice applies envelopes, the low-pass gate, limiting and mixing.
 
-The engines alone used **45.73% less time** on average across the same 96 settings.
-JamesOS was faster in **all 96 settings**.
+The engines alone used **47.97% less time** on average across the same
+96 settings. JamesOS was faster in **all 96 settings**.
 
 | Controls | Outputs used | Original Plaits 1.2 | JamesOS Plaits | Time saved |
 | --- | --- | ---: | ---: | ---: |
-| Swept | OUT + AUX | 1.927 | 1.207 | **37.4%** |
-| Swept | OUT only | 1.926 | 1.204 | **37.5%** |
-| Held | OUT + AUX | 1.889 | 0.867 | **54.1%** |
-| Held | OUT only | 1.890 | 0.865 | **54.2%** |
-| **All settings** | | **1.908** | **1.036** | **45.7%** |
+| Swept | OUT + AUX | 1.927 | 1.174 | **39.1%** |
+| Swept | OUT only | 1.926 | 1.171 | **39.2%** |
+| Held | OUT + AUX | 1.889 | 0.814 | **56.9%** |
+| Held | OUT only | 1.890 | 0.812 | **57.0%** |
+| **All settings** | | **1.908** | **0.993** | **48.0%** |
 
-With OUT only, Harmonic used **41.0% less time** with swept controls and
-**71.5% less** with held controls. When OUT and AUX have separate
+With OUT only, Harmonic used **42.0% less time** with swept controls and
+**72.2% less** with held controls. When OUT and AUX have separate
 buffers, the [oscillator](upstream/plaits/dsp/oscillator/harmonic_oscillator.h)
 renders each 12-frame block in pairs even if the caller reads only OUT.
 
@@ -206,7 +208,9 @@ the drum and modal engines through their C++ headers.
    For example, with `additive_engine.s` in the object directory, run
    `python3 build/r3_schedule.py /path/to/llvm/bin additive_engine.o additive_engine`.
    The script uses pi32v2 LLVM's Clang and llvm-objdump, checks instruction
-   dependencies and replaces the object in place. Its last pass,
+   dependencies and replaces the object in place. Before the final pass,
+   [r3_place.py](build/r3_place.py) reads [r3_place.json](build/r3_place.json)
+   to put frequently used paths in sequence. The final pass,
    [r3_order.py](build/r3_order.py), compiles a small search helper with the
    C compiler of the build machine (`cc`, or the one named in `HOST_CC`).
    Leave Python assertions enabled. Skip this step for other architectures.
