@@ -818,12 +818,11 @@ __attribute__((noinline)) void Voice::RenderParticleRun(
                 "the main output must fit in the empty queue");
   float* const main = short_buffer_;
   float aux[kParticleRun];
-  bool enveloped = false;
   auto& engine = engine_storage_.particle;
-  engine.ParticleEngine::Render(p, main, aux, kParticleRun, &enveloped);
+  const bool quiet = engine.RenderParticles(p, main, aux, kParticleRun);
   out_post_processor_.Limit(
       -engine.post_processing_settings.out_gain, main, kParticleRun);
-  output_gate_.Process<false>(main, aux, out, kParticleRun, aux_mix);
+  output_gate_.ProcessParticles<kParticleRun>(main, aux, out, aux_mix, quiet);
 }
 
 uint32_t Voice::RenderDirect(

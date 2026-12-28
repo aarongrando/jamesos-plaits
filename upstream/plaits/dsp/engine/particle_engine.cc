@@ -143,6 +143,12 @@ void ParticleEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
+  RenderParticles(parameters, out, aux, size);
+}
+
+bool ParticleEngine::RenderParticles(
+    const EngineParameters& parameters, float* out, float* aux, size_t size) {
+  float* const start = aux;
   if (__builtin_expect(parameters.note != note_, 0)) {
     note_ = parameters.note;
     // With a fixed resonance and a cubic tangent approximation, compute
@@ -228,6 +234,9 @@ void ParticleEngine::Render(
   Random::Seed(random_state);
 
   diffuser_.Process(out, size);
+  // Draw advances aux by at least one block. Only SkipQuietPairs can
+  // fill the entire run with zeroes and leave the pointer here.
+  return aux == start;
 }
 
 }  // namespace plaits

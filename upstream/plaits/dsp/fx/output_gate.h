@@ -32,29 +32,55 @@ __attribute__((noinline)) float LimitInPlace(
   // beside the next magnitude. x and y alternate between frames. A positive
   // error has positive bits, so its sign selects the attack or the decay.
   // Decays outnumber attacks by far. Only an attack leaves the line.
+  // A decay cannot raise the peak, so once it is at most one the second
+  // group runs without a test or a divide until an attack passes one.
 #define FM1_LIMIT_SCALE(x) "%[" x "] = %[" x "] * %[gain] (f)\n"
-#define FM1_LIMIT_TRACK(k, x, fetch, scale) \
+#define FM1_LIMIT_TRACK(s, k, fetch) \
+      ".L" s k "%=:\n" \
       "%[e] = %[e] - %[peak] (f)" fetch "\n" \
-      "ifs (%[e] > 0) goto .Lattack" k "%=\n" \
-      "%[e] = %[e] * %[decay] (f)\n" \
-      ".Lpeak" k "%=:\n" \
-      "%[peak] = %[peak] + %[e] (f)\n" \
-      "iff (%[peak] u> %[one]) {\n" \
+      "ifs (%[e] > 0) goto .La" s k "%=\n" \
+      "%[peak] += %[e] * %[decay] (f)\n"
+#define FM1_LIMIT_OVER(k, x) \
+      ".Lt" k "%=:\n" \
+      "iff (%[peak] <= %[one]) goto .Lq" k "%=\n" \
+      ".Ld" k "%=:\n" \
       "%[e] = %[one] / %[peak] (f)\n" \
-      "%[" x "] = %[" x "] * %[e] (f)\n" \
-      "}\n" \
-      scale
+      "%[" x "] = %[" x "] * %[e] (f)\n"
+#define FM1_LIMIT_UNDER(k, x) ".Lq" k "%=:\n"
 #define FM1_LIMIT_ATTACK(k) \
-      ".Lattack" k "%=:\n" \
-      "%[e] = %[e] * %[attack] (f)\n" \
-      "goto .Lpeak" k "%=\n"
-#define FM1_LIMIT_FRAME(k, x, y, scale) \
-      FM1_LIMIT_TRACK(k, x, " #\n%[" y "] = [%[in]++=4]", scale) \
+      ".Lao" k "%=:\n" \
+      "%[peak] += %[e] * %[attack] (f)\n" \
+      "goto .Lt" k "%=\n" \
+      ".Lau" k "%=:\n" \
+      "%[peak] += %[e] * %[attack] (f)\n" \
+      "iff (%[peak] u> %[one]) goto .Ld" k "%=\n" \
+      "goto .Lq" k "%=\n"
+#define FM1_LIMIT_FRAME(s, body, k, x, y, scale) \
+      FM1_LIMIT_TRACK(s, k, " #\n%[" y "] = [%[in]++=4]") \
+      body(k, x) \
+      scale \
       "%[" x "] = %[" x "] * %[level] (f)\n" \
       "%[e] = %[" y "] & 0x7FFFFFFF #\n" \
       "[%[out]++=4] = %[" x "]\n"
-  // Enter the first group at its remainder. Only a group with a successor
-  // reads past its last frame.
+  // Only a group with a successor reads past its last frame.
+#define FM1_LIMIT_GROUP(s, body, scale_x, scale_y) \
+      ".Ln" s "%=:\n" \
+      "%[y] = %[y] * %[level] (f) #\n" \
+      "%[x] = [%[in]++=4]\n" \
+      scale_x \
+      "%[e] = %[x] & 0x7FFFFFFF #\n" \
+      "[%[out]++=4] = %[y]\n" \
+      FM1_LIMIT_FRAME(s, body, "8", "x", "y", scale_y) \
+      FM1_LIMIT_FRAME(s, body, "7", "y", "x", scale_x) \
+      FM1_LIMIT_FRAME(s, body, "6", "x", "y", scale_y) \
+      FM1_LIMIT_FRAME(s, body, "5", "y", "x", scale_x) \
+      FM1_LIMIT_FRAME(s, body, "4", "x", "y", scale_y) \
+      FM1_LIMIT_FRAME(s, body, "3", "y", "x", scale_x) \
+      FM1_LIMIT_FRAME(s, body, "2", "x", "y", scale_y) \
+      FM1_LIMIT_TRACK(s, "1", "") \
+      body("1", "y") \
+      "if (--%[n] != 0) goto .Ln" s "%=\n"
+  // Enter the first group at its remainder.
 #define FM1_LIMIT_RUN(scale_x, scale_y) \
       "%[x] = [%[in]++=4]\n" \
       "%[r] = %[n] & 7\n" \
@@ -63,33 +89,22 @@ __attribute__((noinline)) float LimitInPlace(
       "%[n] = %[n] >> 3\n" \
       "%[y] = %[x]\n" \
       "%[e] = %[x] & 0x7FFFFFFF\n" \
-      "if (%[r] == 0) goto .Llimit8%=\n" \
-      "if (%[r] == 4) goto .Llimit4%=\n" \
-      "if (%[r] == 1) goto .Llimit1%=\n" \
-      "if (%[r] == 2) goto .Llimit2%=\n" \
-      "if (%[r] == 3) goto .Llimit3%=\n" \
-      "if (%[r] == 5) goto .Llimit5%=\n" \
-      "if (%[r] == 6) goto .Llimit6%=\n" \
-      "goto .Llimit7%=\n" \
+      "if (%[r] == 0) goto .Lo8%=\n" \
+      "if (%[r] == 4) goto .Lo4%=\n" \
+      "if (%[r] == 1) goto .Lo1%=\n" \
+      "if (%[r] == 2) goto .Lo2%=\n" \
+      "if (%[r] == 3) goto .Lo3%=\n" \
+      "if (%[r] == 5) goto .Lo5%=\n" \
+      "if (%[r] == 6) goto .Lo6%=\n" \
+      "goto .Lo7%=\n" \
+      FM1_LIMIT_GROUP("o", FM1_LIMIT_OVER, scale_x, scale_y) \
+      "goto .Lend%=\n" \
       FM1_LIMIT_ATTACK("8") FM1_LIMIT_ATTACK("7") \
       FM1_LIMIT_ATTACK("6") FM1_LIMIT_ATTACK("5") \
       FM1_LIMIT_ATTACK("4") FM1_LIMIT_ATTACK("3") \
       FM1_LIMIT_ATTACK("2") FM1_LIMIT_ATTACK("1") \
-      ".LlimitNext%=:\n" \
-      "%[y] = %[y] * %[level] (f) #\n" \
-      "%[x] = [%[in]++=4]\n" \
-      scale_x \
-      "%[e] = %[x] & 0x7FFFFFFF #\n" \
-      "[%[out]++=4] = %[y]\n" \
-      ".Llimit8%=:\n" FM1_LIMIT_FRAME("8", "x", "y", scale_y) \
-      ".Llimit7%=:\n" FM1_LIMIT_FRAME("7", "y", "x", scale_x) \
-      ".Llimit6%=:\n" FM1_LIMIT_FRAME("6", "x", "y", scale_y) \
-      ".Llimit5%=:\n" FM1_LIMIT_FRAME("5", "y", "x", scale_x) \
-      ".Llimit4%=:\n" FM1_LIMIT_FRAME("4", "x", "y", scale_y) \
-      ".Llimit3%=:\n" FM1_LIMIT_FRAME("3", "y", "x", scale_x) \
-      ".Llimit2%=:\n" FM1_LIMIT_FRAME("2", "x", "y", scale_y) \
-      ".Llimit1%=:\n" FM1_LIMIT_TRACK("1", "y", "", "") \
-      "if (--%[n] != 0) goto .LlimitNext%=\n" \
+      FM1_LIMIT_GROUP("u", FM1_LIMIT_UNDER, scale_x, scale_y) \
+      ".Lend%=:\n" \
       "%[y] = %[y] * %[level] (f)\n" \
       "[%[out]] = %[y]\n"
 #define FM1_LIMIT_ARGS \
@@ -110,8 +125,11 @@ __attribute__((noinline)) float LimitInPlace(
   }
 #undef FM1_LIMIT_ARGS
 #undef FM1_LIMIT_RUN
+#undef FM1_LIMIT_GROUP
 #undef FM1_LIMIT_FRAME
 #undef FM1_LIMIT_ATTACK
+#undef FM1_LIMIT_UNDER
+#undef FM1_LIMIT_OVER
 #undef FM1_LIMIT_TRACK
 #undef FM1_LIMIT_SCALE
   return peak;
@@ -176,139 +194,253 @@ class OutputGate {
     Filter<moving, true, main_only>(aux, out, size, aux_mix);
   }
 
+  // A gap between impulses is not necessarily silence. Even a filter
+  // whose output rounds to zero can retain state for the next impulse.
+  // Prove a complete four-frame cycle before skipping any updates.
+  template<size_t size>
+  __attribute__((noinline)) void ProcessParticles(
+      const float* in, const float* aux, int16_t* out, int32_t mix,
+      bool quiet) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+    static_assert(size != 0 && size % 4 == 0, "whole AUX cycles");
+    if (!quiet || !RepeatingAux(aux[0])) {
+      Process<false>(in, aux, out, size, mix);
+      return;
+    }
+
+    // Each clipped AUX sample is +1, including the converter's bias.
+    // A zero mix gives OUT its full weight of 32768.
+    Channel& c = channel_[0];
+    float a = c.s1, b = c.s2;
+    const int32_t weight = mix ? 32767 - mix : 32768;
+#if defined(__clang__)
+#pragma clang loop unroll_count(3)
+#endif
+    for (size_t left = size; left; --left) {
+      const float lp = stmlib::Svf::ProcessSample<stmlib::FILTER_MODE_LOW_PASS>(
+          *in++ * c.gain, kR, g_, h_, a, b);
+      *out++ = (VoiceSample(lp) * weight + mix) >> 15;
+    }
+    c.s1 = a;
+    c.s2 = b;
+  }
+
  private:
+  static inline uint32_t Bits(float sample) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &sample, sizeof(bits));
+    return bits;
+  }
+
+  inline __attribute__((always_inline)) bool RepeatingAux(float input) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off)
+#endif
+    const Channel& c = channel_[1];
+    float a = c.s1, b = c.s2;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (int i = 0; i < 4; ++i) {
+      const float lp = stmlib::Svf::ProcessSample<stmlib::FILTER_MODE_LOW_PASS>(
+          input * c.gain, kR, g_, h_, a, b);
+      if (!(lp > -1.0f && lp < 1.0f)) return false;
+    }
+    return Bits(a) == Bits(c.s1) && Bits(b) == Bits(c.s2);
+  }
+
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Keep the two integrator pairs live together and mix the clipped samples
-  // before storing. r4 carries OUT across the AUX filter. The three scratch
-  // registers hold kR * s1, gain and input respectively at each frame entry.
+  // Keep the two integrator pairs live together. A multiply-accumulate rounds
+  // its product before the sum, exactly as the two separate operations do.
+  //   r0 groups left    r1 in     r2 aux    r3 out
+  //   r4 increment      r5 signal           r6, r7 converted samples
+  //   r8, r9 OUT's integrators              r10, r11 AUX's integrators
+  //   r12 g             r13 kR              r14 h
+  //   r15 packed OUT and AUX mix weights when both are used
+  // Every register is used, so the gains wait on the stack. A load from there
+  // may target any register and fits beside arithmetic.
   template<bool main_only>
   __attribute__((noinline)) void Steady(
       const float* in, const float* aux, int16_t* out, size_t size, int32_t mix) {
+    if (main_only && (size & 1)) {
+      // OUT alone converts two frames at a time. A steady gain adds a step
+      // too small to change it, so the moving filter gives the same frame.
+      Filter<true, false, false>(in++, out, 1, 0);
+      Filter<true, true, false>(aux++, out++, 1, 0);
+      --size;
+    }
     if (!size) return;
-    static_assert(__builtin_offsetof(OutputGate, g_) == 4 &&
-                  __builtin_offsetof(OutputGate, h_) == 8 &&
-                  __builtin_offsetof(OutputGate, channel_[0].gain) == 20 &&
-                  __builtin_offsetof(OutputGate, channel_[1].gain) == 36,
-                  "R3 gate coefficients");
-    float a = channel_[0].s1, b = channel_[0].s2;
-    float c = channel_[1].s1, d = channel_[1].s2;
-    const int32_t weight = 32767 - mix;
+    register size_t r0 __asm__("r0") = main_only ? size >> 1 : size;
+    register const float* r1 __asm__("r1") = in;
+    register const float* r2 __asm__("r2") = aux;
+    register int16_t* r3 __asm__("r3") = out;
+    register float r4 __asm__("r4") = channel_[0].gain;
+    register float r5 __asm__("r5") = channel_[1].gain;
+    register float r6 __asm__("r6");
+    register float r8 __asm__("r8") = channel_[0].s1;
+    register float r9 __asm__("r9") = channel_[0].s2;
+    register float r10 __asm__("r10") = channel_[1].s1;
+    register float r11 __asm__("r11") = channel_[1].s2;
+    register float r12 __asm__("r12") = g_;
+    register float r13 __asm__("r13") = kR;
+    register float r14 __asm__("r14") = h_;
 
-    // Keep the SVF operations in order. Pairing coefficient loads with
-    // arithmetic leaves room for both states and the clipped OUT sample.
-    // a, b are OUT's integrators and c, d are AUX's.
-#define FM1_GATE_PAIR(weight_out) \
-        "r6 = r5 * r6 (f) #\n" \
-        "%[g] = [%[self]+4]\n" \
-        "r6 = r6 - r4 (f)\n" \
-        "r4 = %[g] * %[a] (f)\n" \
-        "r6 = r6 - r4 (f) #\n" \
-        "r5 = [%[self]+8]\n" \
-        "r6 = r6 - %[b] (f)\n" \
-        "r6 = r5 * r6 (f)\n" \
-        "r6 = %[g] * r6 (f)\n" \
-        "%[a] = %[a] + r6 (f)\n" \
-        "r5 = %[g] * %[a] (f)\n" \
-        "%[a] = r6 + %[a] (f) #\n" \
-        "r6 = [%[aux]++=4]\n" \
-        "%[b] = %[b] + r5 (f)\n" \
-        "r4 = ftoi(%[b]) (trunc)\n" \
-        "%[b] = r5 + %[b] (f) #\n" \
-        "r5 = [%[self]+36]\n" \
-        "r4 = r4 + 1\n" \
-        "r4 = sat16(r4) (s)\n" \
-        weight_out \
-        "r6 = r5 * r6 (f)\n" \
-        "r5 = %[c] * %[r] (f)\n" \
-        "r6 = r6 - r5 (f)\n" \
-        "r5 = %[g] * %[c] (f)\n" \
-        "r6 = r6 - r5 (f) #\n" \
-        "r5 = [%[self]+8]\n" \
-        "r6 = r6 - %[d] (f)\n" \
-        "r6 = r5 * r6 (f)\n" \
-        "r6 = %[g] * r6 (f)\n" \
-        "%[c] = %[c] + r6 (f)\n" \
-        "r5 = %[g] * %[c] (f)\n"
-    // The clipped samples and both weights fit signed halves. The weights
-    // sum to 32767, so even two full-scale samples fit the accumulator.
-#define FM1_GATE_MIX \
-        FM1_GATE_PAIR("r4 = r4.l * %[weight].l (ssat)\n") \
-        "%[c] = r6 + %[c] (f)\n" \
-        "%[d] = %[d] + r5 (f)\n" \
-        "r6 = ftoi(%[d]) (trunc)\n" \
-        "%[d] = r5 + %[d] (f)\n" \
-        "r6 = r6 + 1\n" \
-        "r6 = sat16(r6) (s)\n"
-#define FM1_GATE_MIX_END(next, gain) \
-        "r4 += r6.l * %[mix].l (ssat)" gain "\n" \
-        "r4 = r4 >> 15" next "\n"
-#define FM1_GATE_MAIN FM1_GATE_PAIR("")
-#define FM1_GATE_MAIN_END(next, gain) \
-        "%[c] = r6 + %[c] (f)" next "\n" \
-        "%[d] = %[d] + r5 (f)\n" \
-        "%[d] = r5 + %[d] (f)" gain "\n"
-#define FM1_GATE_NEXT(finish) \
-        finish(" #\nr6 = [%[in]++=4]", " #\nr5 = [%[self]+20]") \
-        "r4 = %[a] * %[r] (f) #\n" \
-        "h[%[out]++=2] = r4\n"
+    // Keep the SVF operations in order. s1, s2 are one channel's integrators.
+#define FM1_GATE_HIGH(s1, s2, h, first, second) \
+        "r5 -= " s1 " * r13 (f)\n" \
+        "r5 -= r12 * " s1 " (f)" first "\n" \
+        "r5 = r5 - " s2 " (f)\n" \
+        "r5 = " h " * r5 (f)" second "\n"
+#define FM1_GATE_BAND(s1, load) \
+        "r5 = r12 * r5 (f)" load "\n" \
+        s1 " = " s1 " + r5 (f)\n" \
+        "r4 = r12 * " s1 " (f)\n"
+#define FM1_GATE_LOW(s1, s2, fetch, convert, load) \
+        s1 " = r5 + " s1 " (f)" fetch "\n" \
+        s2 " = " s2 " + r4 (f)\n" \
+        convert \
+        s2 " = r4 + " s2 " (f)" load "\n"
+#define FM1_GATE_IN " #\nr5 = [r1++=4]"
+#define FM1_GATE_AUX " #\nr5 = [r2++=4]"
+#define FM1_GATE_GAIN(r) " #\n" r " = [sp+0]"
+#define FM1_GATE_GAIN2(r) " #\n" r " = [sp+4]"
+// Keep the ordinary 32-bit increments even when conversion hits INT_MAX.
+#define FM1_GATE_ONE "r7 = r7 + 1\nr6 = r6 + 1\n"
 
     // Enter the first group at its remainder. Branch before finishing each
-    // group so only frames with a successor fetch the next input and gain.
-    // The store reads the old r4 while its partner computes the new one.
-#define FM1_GATE_RUN(frame, finish) \
-        "%[g] = %[n] & 7 #\n" \
-        "r5 = [%[self]+20]\n" \
-        "%[n] = %[n] + 7 #\n" \
-        "r6 = [%[in]++=4]\n" \
-        "%[n] = %[n] >> 3\n" \
-        "r4 = %[a] * %[r] (f)\n" \
-        "if (%[g] == 0) goto .Lgate8%=\n" \
-        "if (%[g] == 4) goto .Lgate4%=\n" \
-        "if (%[g] == 1) goto .Lgate1%=\n" \
-        "if (%[g] == 2) goto .Lgate2%=\n" \
-        "if (%[g] == 3) goto .Lgate3%=\n" \
-        "if (%[g] == 5) goto .Lgate5%=\n" \
-        "if (%[g] == 6) goto .Lgate6%=\n" \
-        "if (%[g] == 7) goto .Lgate7%=\n" \
-        ".LgateNext%=:\n" \
-        FM1_GATE_NEXT(finish) ".Lgate8%=:\n" frame \
-        FM1_GATE_NEXT(finish) ".Lgate7%=:\n" frame \
-        FM1_GATE_NEXT(finish) ".Lgate6%=:\n" frame \
-        FM1_GATE_NEXT(finish) ".Lgate5%=:\n" frame \
-        FM1_GATE_NEXT(finish) ".Lgate4%=:\n" frame \
-        FM1_GATE_NEXT(finish) ".Lgate3%=:\n" frame \
-        FM1_GATE_NEXT(finish) ".Lgate2%=:\n" frame \
-        FM1_GATE_NEXT(finish) ".Lgate1%=:\n" frame \
-        "if (--%[n] != 0) goto .LgateNext%=\n" \
-        finish("", "") \
-        "h[%[out]++=2] = r4\n"
-#define FM1_GATE_ARGS \
-        : [in] "+&w"(in), [aux] "+&w"(aux), [out] "+&w"(out), \
-          [a] "+&r"(a), [b] "+&r"(b), [c] "+&r"(c), [d] "+&r"(d), \
-          [n] "+&r"(size), [g] "=&w"(g) \
-        : [self] "w"(this), [r] "r"(kR)
-    float g;
+    // group so only frames with a successor fetch the next input.
     if (main_only) {
-      __asm__ volatile(FM1_GATE_RUN(FM1_GATE_MAIN, FM1_GATE_MAIN_END)
-          FM1_GATE_ARGS
-          : "r4", "r5", "r6", "memory", "cc");
-    } else {
-      __asm__ volatile(FM1_GATE_RUN(FM1_GATE_MIX, FM1_GATE_MIX_END)
-          FM1_GATE_ARGS, [weight] "r"(weight), [mix] "r"(mix)
-          : "r4", "r5", "r6", "memory", "cc");
-    }
-#undef FM1_GATE_ARGS
-#undef FM1_GATE_RUN
-#undef FM1_GATE_MAIN_END
-#undef FM1_GATE_MAIN
-#undef FM1_GATE_MIX_END
-#undef FM1_GATE_MIX
+      // Convert two frames while the second AUX sample is in flight.
+#define FM1_GATE_PAIR \
+          "r5 = r6 * r5 (f)\n" \
+          FM1_GATE_HIGH("r8", "r9", "r14", "", "") \
+          FM1_GATE_BAND("r8", FM1_GATE_GAIN2("r6")) \
+          FM1_GATE_LOW("r8", "r9", FM1_GATE_AUX, \
+                       "r7 = ftoi(r9) (trunc)\n", "") \
+          "r5 = r6 * r5 (f)" FM1_GATE_GAIN("r6") "\n" \
+          FM1_GATE_HIGH("r10", "r11", "r14", "", "") \
+          FM1_GATE_BAND("r10", "") \
+          FM1_GATE_LOW("r10", "r11", FM1_GATE_IN, "", "") \
+          "r5 = r6 * r5 (f)\n" \
+          FM1_GATE_HIGH("r8", "r9", "r14", "", "") \
+          FM1_GATE_BAND("r8", "") \
+          FM1_GATE_LOW("r8", "r9", FM1_GATE_AUX, \
+                       "r6 = ftoi(r9) (trunc)\n", FM1_GATE_GAIN2("r4")) \
+          FM1_GATE_ONE \
+          "r5 = r4 * r5 (f)\n" \
+          "r7 = sat16(r7) (s)\n" \
+          "r6 = sat16(r6) (s)\n" \
+          FM1_GATE_HIGH("r10", "r11", "r14", " #\nh[r3++=2] = r7", \
+                        " #\nh[r3++=2] = r6") \
+          FM1_GATE_BAND("r10", FM1_GATE_GAIN("r6"))
+#define FM1_GATE_NEXT FM1_GATE_LOW("r10", "r11", FM1_GATE_IN, "", "")
+      __asm__ volatile(
+          "[--sp] = {r5-r4}\n"
+          "r7 = r0 & 3 #\n"
+          "r5 = [r1++=4]\n"
+          "r6 = r4\n"
+          "r0 = r0 + 3\n"
+          "r0 = r0 >> 2\n"
+          "if (r7 == 0) goto .Lgate4%=\n"
+          "if (r7 == 2) goto .Lgate2%=\n"
+          "if (r7 == 1) goto .Lgate1%=\n"
+          "goto .Lgate3%=\n"
+          ".LgateNext%=:\n"
+          FM1_GATE_NEXT ".Lgate4%=:\n" FM1_GATE_PAIR
+          FM1_GATE_NEXT ".Lgate3%=:\n" FM1_GATE_PAIR
+          FM1_GATE_NEXT ".Lgate2%=:\n" FM1_GATE_PAIR
+          FM1_GATE_NEXT ".Lgate1%=:\n" FM1_GATE_PAIR
+          "if (--r0 != 0) goto .LgateNext%=\n"
+          FM1_GATE_LOW("r10", "r11", "", "", "")
+          "sp += 8\n"
+          : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5),
+            "=&r"(r6), "+r"(r8), "+r"(r9), "+r"(r10), "+r"(r11)
+          : "r"(r12), "r"(r13), "r"(r14)
+          : "r7", "memory", "cc");
 #undef FM1_GATE_NEXT
 #undef FM1_GATE_PAIR
-    channel_[0].s1 = a;
-    channel_[0].s2 = b;
-    channel_[1].s1 = c;
-    channel_[1].s2 = d;
+    } else {
+      // The conversion of one frame overlaps the first half of the next OUT.
+      // The clipped samples and both weights fit signed halves. The weights
+      // sum to 32767, so two full-scale samples still fit the accumulator.
+#define FM1_GATE_FRAME \
+          FM1_GATE_BAND("r8", FM1_GATE_GAIN2("r6")) \
+          FM1_GATE_LOW("r8", "r9", FM1_GATE_AUX, \
+                       "r7 = ftoi(r9) (trunc)\n", "") \
+          "r5 = r6 * r5 (f)\n" \
+          FM1_GATE_HIGH("r10", "r11", "r14", "", "") \
+          FM1_GATE_BAND("r10", "")
+#define FM1_GATE_NEXT \
+          FM1_GATE_LOW("r10", "r11", FM1_GATE_IN, \
+                       "r6 = ftoi(r11) (trunc)\n", FM1_GATE_GAIN("r4")) \
+          FM1_GATE_ONE \
+          "r5 = r4 * r5 (f)\n" \
+          "r7 = sat16(r7) (s)\n" \
+          "r6 = sat16(r6) (s)\n" \
+          "r5 -= r8 * r13 (f)\n" \
+          "r7 = r7.l * r15.l (ssat)\n" \
+          "r5 -= r12 * r8 (f)\n" \
+          "r7 += r6.l * r15.h (ssat)\n" \
+          "r5 = r5 - r9 (f)\n" \
+          "r7 = r7 >> 15\n" \
+          "r5 = r14 * r5 (f) #\nh[r3++=2] = r7\n"
+      register int32_t r15 __asm__("r15") = (32767 - mix) | mix << 16;
+      __asm__ volatile(
+          "[--sp] = {r5-r4}\n"
+          "r7 = r0 & 7 #\n"
+          "r5 = [r1++=4]\n"
+          "r0 = r0 + 7\n"
+          "r0 = r0 >> 3\n"
+          "r5 = r4 * r5 (f)\n"
+          FM1_GATE_HIGH("r8", "r9", "r14", "", "")
+          "if (r7 == 0) goto .Lgate8%=\n"
+          "if (r7 == 4) goto .Lgate4%=\n"
+          "if (r7 == 1) goto .Lgate1%=\n"
+          "if (r7 == 2) goto .Lgate2%=\n"
+          "if (r7 == 3) goto .Lgate3%=\n"
+          "if (r7 == 5) goto .Lgate5%=\n"
+          "if (r7 == 6) goto .Lgate6%=\n"
+          "goto .Lgate7%=\n"
+          ".LgateNext%=:\n"
+          FM1_GATE_NEXT ".Lgate8%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate7%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate6%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate5%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate4%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate3%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate2%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate1%=:\n" FM1_GATE_FRAME
+          "if (--r0 != 0) goto .LgateNext%=\n"
+          FM1_GATE_LOW("r10", "r11", "", "r6 = ftoi(r11) (trunc)\n", "")
+          FM1_GATE_ONE
+          "r7 = sat16(r7) (s)\n"
+          "r6 = sat16(r6) (s)\n"
+          "r7 = r7.l * r15.l (ssat)\n"
+          "r7 += r6.l * r15.h (ssat)\n"
+          "r7 = r7 >> 15\n"
+          "h[r3++=2] = r7\n"
+          "sp += 8\n"
+          : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5),
+            "=&r"(r6), "+r"(r8), "+r"(r9), "+r"(r10), "+r"(r11)
+          : "r"(r12), "r"(r13), "r"(r14), "r"(r15)
+          : "r7", "memory", "cc");
+#undef FM1_GATE_NEXT
+#undef FM1_GATE_FRAME
+    }
+#undef FM1_GATE_ONE
+#undef FM1_GATE_GAIN2
+#undef FM1_GATE_GAIN
+#undef FM1_GATE_AUX
+#undef FM1_GATE_IN
+#undef FM1_GATE_LOW
+#undef FM1_GATE_BAND
+#undef FM1_GATE_HIGH
+    channel_[0].s1 = r8;
+    channel_[0].s2 = r9;
+    channel_[1].s1 = r10;
+    channel_[1].s2 = r11;
   }
 #endif
 

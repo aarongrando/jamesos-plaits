@@ -51,6 +51,10 @@ class ParticleEngine : public Engine {
       size_t size,
       bool* already_enveloped);
 
+  // As Render, but reports whether every AUX sample is known to be +0.
+  bool RenderParticles(const EngineParameters& parameters,
+      float* out, float* aux, size_t size);
+
  private:
   // The impulses of one block, and how far it has been rendered.
   struct Strikes {
