@@ -76,7 +76,6 @@ class Voice {
   struct BlockCache {
     RenderContext context;
     const RenderCall* calls;
-    const RenderCall* last_calls;  // For the last block before other work.
     RenderCall direct[num_operators];
     float envelope_scale;
     float pitch_mod;
@@ -244,6 +243,19 @@ class Voice {
 #if FM1_FM_R3_KERNELS
     level_modulated_ = modulated;
     cache_.relink = true;
+    // The zero-depth renderer can skip the feedback calculation. Retain the
+    // input index so it still saves the last two samples for the next patch.
+    if (FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH && !patch_->feedback) {
+      const RenderCall* const calls =
+          &algorithms_->render_call(patch_->algorithm, 0);
+#pragma clang loop unroll(disable)
+      for (int i = 0; i < num_operators; i += calls[i].n) {
+        cache_.direct[i] = calls[i];
+        if (calls[i].render_fn == &RenderOperators<1, 0, false>) {
+          cache_.direct[i].render_fn = &RenderOperators<1, -1, false>;
+        }
+      }
+    }
 #endif
     dirty_ = false;
     return true;
@@ -272,9 +284,9 @@ class Voice {
 #if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH || FM1_FM_R3_KERNELS
   /* Only SixOp's own allocator supplies the disjoint scratch contract. */
   __attribute__((always_inline)) inline void RenderSixOp(
-      const Parameters& parameters, float* temp, size_t size, bool last) {
+      const Parameters& parameters, float* temp, size_t size) {
 #if FM1_FM_R3_KERNELS
-    RenderCached<true>(parameters, temp, size, last);
+    RenderCached<true>(parameters, temp, size);
 #else
     float* buffers[4] = { temp, temp + size, temp + 2 * size, temp + 2 * size };
     RenderBlock<true, true>(parameters, buffers, size);
@@ -406,12 +418,14 @@ class Voice {
     const uint32_t none = 0x7fffffffu;
     __builtin_memcpy(&cache->pitch_mod, &none, sizeof none);
 
-    // A depth of 0 is marked by a negative zero, which also drops any
-    // feedback. Its shortcut reads the last two samples back.
     const uint32_t feedback = patch_->feedback;
-    const uint32_t scale_bits = feedback
-        ? (118u + feedback) << 23 : size >= 2 ? 0x80000000u : 0u;
+    const uint32_t scale_bits = feedback ? (118u + feedback) << 23 : 0u;
     RenderContext* const context = &cache->context;
+    // A pair of staggered halves always has at least two frames. A single
+    // sample has no pair to recover, so it needs the feedback renderer.
+    cache->calls = FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH && !feedback && size >= 2
+        ? cache->direct : &algorithms_->render_call(patch_->algorithm, 0);
+    context->end = cache->calls + num_operators;
     __builtin_memcpy(
         &context->feedback_scale, &scale_bits, sizeof scale_bits);
     context->feedback = feedback_state_;
@@ -419,22 +433,6 @@ class Voice {
     context->size = size;
     context->last_group = 4 * (int32_t(size) - kRenderGroup);
     context->pairs = fm1_sine_pairs;
-    const RenderCall* const calls =
-        &algorithms_->render_call(patch_->algorithm, 0);
-    cache->calls = cache->last_calls = calls;
-    if (FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH && scale_bits == 0x80000000u) {
-      // An operator without feedback only has to leave its last two samples
-      // to a later patch. Up to the last block, use the plain renderer.
-      cache->calls = cache->direct;
-#pragma clang loop unroll(disable)
-      for (int i = 0; i < num_operators; ++i) {
-        RenderCall call = calls[i];
-        if (call.render_fn == &RenderOperators<1, 0, false>) {
-          call.render_fn = &RenderOperators<1, -1, false>;
-        }
-        cache->direct[i] = call;
-      }
-    }
     cache->ready = true;
     return true;
   }
@@ -624,7 +622,7 @@ class Voice {
         phase = c->envelope.phase_bits();
         slope = c->level_mod;
       }
-  register uint32_t* target __asm__("r3");
+      register uint32_t* target __asm__("r3");
       register int32_t octave __asm__("r5");
       __asm__(
           "%[l] = %[l] + %[o] (f)  #\n\t"
@@ -666,14 +664,12 @@ class Voice {
   }
 
   // Only SixOpEngine calls this, with bounded keyboard and envelope controls:
-  // no rate is negative. Without last, another block with the same patch
-  // must follow before anything reads the feedback state.
+  // no rate is negative.
   template<bool forward>
   __attribute__((always_inline)) inline void RenderCached(
       const Parameters& parameters,
       float* buses,
-      size_t size,
-      bool last) {
+      size_t size) {
 #pragma clang fp reassociate(off)
     static_assert(forward, "R3 has no other caller");
     if (__builtin_expect(!cache_.ready, 0) && !Prepare(parameters, size)) {
@@ -705,16 +701,13 @@ class Voice {
     context->bus[0] = buses;
     context->bus[1] = buses + size;
     context->bus[2] = buses + 2 * size;
-    #pragma clang diagnostic push
+#pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
     static_assert(__builtin_offsetof(Voice, targets_) ==
         __builtin_offsetof(Voice, operator_) + kTargetOffset,
         "layout used by the renderers");
 #pragma clang diagnostic pop
-    const RenderCall* const calls =
-        __builtin_expect(last, 0) ? cache_.last_calls : cache_.calls;
-    context->end = calls + num_operators;
-    RenderCalls(operator_, calls, context);
+    RenderCalls(operator_, cache_.calls, context);
   }
 #else
   // Keep the allocator contract known when compiling the SixOp path.

@@ -58,12 +58,12 @@ PLAITS_COLD_INIT_ATTR void FMVoice::Init(fm::Algorithms<6>* algorithms, float sa
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 __attribute__((always_inline))
 #endif
-void FMVoice::Render(float* buffer, size_t size, bool last) {
+void FMVoice::Render(float* buffer, size_t size) {
   if (!patch_) {
     return;
   }
 #if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH || FM1_FM_R3_KERNELS
-  voice_.RenderSixOp(parameters_, buffer, size, last);
+  voice_.RenderSixOp(parameters_, buffer, size);
 #else
   voice_.Render(parameters_, buffer, size);
 #endif
@@ -492,7 +492,7 @@ void SixOpEngine::RenderBlocks(
       }
     }
     // The voices take turns: this one plays again two blocks ahead.
-    playing->Render(temp, 2 * size, total <= 2 * kBlockSize);
+    playing->Render(temp, 2 * size);
     FMVoice* const played = playing;
     playing = waiting;
     waiting = played;

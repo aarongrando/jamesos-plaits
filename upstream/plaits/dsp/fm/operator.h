@@ -99,11 +99,9 @@ struct RenderContext {
   float scale;  // 1 / size
   int32_t last_group;  // From the start of a bus to its last whole group.
   const float* pairs;
-  // 2^(depth - 9), or a zero for a depth of 0. A negative zero marks a block
-  // that can take the shortcut without feedback.
+  // 2^(depth - 9), or zero for a depth of 0.
   float feedback_scale;
   float* feedback;  // Newer, older.
-  const RenderCall* resume;
   size_t size;  // Never 0.
 };
 
@@ -133,7 +131,7 @@ struct RenderCall {
 //
 // Registers of the renderers:
 //   r0  operator        r8   phase of the next sample
-//   r1  index of input  r12  phase increment
+//                       r12  phase increment
 //   r2  output          r10  amplitude
 //   r5  context         r11  amplitude increment
 //   r7  call
@@ -182,7 +180,6 @@ struct RenderCall {
     "r2 = b[r7+%[bus]] (u)\n\t" \
     "r3 = r3  #\n\t" \
     "r6 = [r0+%[target]]\n\t" \
-    "r1 = b[r7+%[input]] (u)\n\t" \
     "r4 = r4  #\n\t" \
     "r3 = [r0+0]\n\t" \
     "r12 = r6  #\n\t" \
@@ -210,7 +207,6 @@ struct RenderCall {
     [pairs] "i"(__builtin_offsetof(RenderContext, pairs)), \
     [feedback_scale] "i"(__builtin_offsetof(RenderContext, feedback_scale)), \
     [feedback] "i"(__builtin_offsetof(RenderContext, feedback)), \
-    [resume] "i"(__builtin_offsetof(RenderContext, resume)), \
     [size] "i"(__builtin_offsetof(RenderContext, size)), \
     [group] "i"(4 * kRenderGroup), \
     [steps] "i"(8 * (kRenderGroup - 1))
@@ -220,7 +216,7 @@ struct RenderCall {
 // usual path continues without another one.
 constexpr int kRenderGroup = 12;
 
-// Store one operator, with its phase in r3, and go on to the next call.
+// Store one operator, with its final phase, and go on to the next call.
 #define FM1_R3_NEXT_1(phase) \
     "r6 = r10  #\n\t" \
     "r7 = [r5+%[call]]\n\t" \
@@ -317,10 +313,11 @@ __attribute__((always_inline)) inline void RenderCalls(
 // finished behind it. Of the 23 steps between them, one is separate. It is
 // also the loop for unusual sizes.
 #define FM1_R3_MODULATED(finish) \
-    "r1 = [r5+r1<<2]\n\t" \
-    "r15 = r2 + r6\n\t" \
+    "r15 = r2 + r6  #\n\t" \
+    "r3 = b[r7+%[input]] (u)\n\t" \
     "r14 = r0  #\n\t" \
     "r4 = [r5+%[pairs]]\n\t" \
+    "r1 = [r5+r3<<2]\n\t" \
     "r15 = r15 + %[group] - 4\n\t" \
     "r9 = " FM1_R3_OFFSET "  #\n\t" \
     "r0 = [r1++=4]\n\t" \
@@ -373,9 +370,10 @@ __attribute__((always_inline)) inline void RenderCalls(
     "r6 = [r2+0]\n\t" \
     "r3 = r3 * r10 (f)\n\t" \
     "r3 = r3 + r6 (f)\n\t"
-#define FM1_R3_FREE(finish) \
+#define FM1_R3_FREE(finish, source, save) \
     "r15 = r2 + r6  #\n\t" \
     "r4 = [r5+%[pairs]]\n\t" \
+    source \
     "r9_r8 <<= 9\n\t" \
     FM1_R3_FREE_NEXT \
     "r13_r12 <<= 9\n\t" \
@@ -389,6 +387,7 @@ __attribute__((always_inline)) inline void RenderCalls(
     "r15 = r15 + %[group]\n\t" \
     "if (r2 != r15) goto 3f\n\t" \
     "4:\n\t" \
+    save \
     "r9_r8 >>= 9\n\t" \
     FM1_R3_INCREMENT \
     FM1_R3_NEXT_1("r8 - r12") "\n" \
@@ -497,57 +496,32 @@ FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -2, true>) {
 }
 
 FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -1, false>) {
-  __asm__(FM1_R3_FREE(FM1_R3_FREE_WRITE) :: FM1_R3_LAYOUT);
+  // FREE_WRITE leaves r6 unused after computing the loop bound. Keep
+  // the call's input index there. Plain operators have no input (0).
+  // A zero-depth feedback operator (input 3) also comes here, always with
+  // at least two samples. Retain its final pair before the next operator
+  // can overwrite the bus, even when the next note changes the algorithm.
+  __asm__(FM1_R3_FREE(FM1_R3_FREE_WRITE,
+          "r6 = b[r7+%[input]] (u)\n\t",
+          "if (r6 == 0) goto 6f\n\t"
+          "r4 = [r5+%[feedback]]\n\t"
+          "r3 = [r2+-4]\n\t"
+          "r7 = [r2+-8]\n\t"
+          "[r4+0] = r3\n\t"
+          "[r4+4] = r7\n\t"
+          "6:\n\t")
+      :: FM1_R3_LAYOUT);
 }
 
 FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, -1, true>) {
-  __asm__(FM1_R3_FREE(FM1_R3_FREE_MIX) :: FM1_R3_LAYOUT);
+  __asm__(FM1_R3_FREE(FM1_R3_FREE_MIX, "", "") :: FM1_R3_LAYOUT);
 }
-
-// Without feedback this is the renderer above, which goes on to the call
-// below. Resume after storing the feedback state. No algorithm ends with an
-// operator that writes to its bus.
-FM1_R3_RENDERER(, RenderOperatorBlock<0, 0, false>) {
-  __asm__(
-      "r7 = [r5+%[resume]]\n\t"
-      "r3 = [r5+%[feedback]]\n\t"
-      "r2 = b[r7+%[bus]] (u)\n\t"
-      "r7 = r7 + 8\n\t"
-      "r2 = [r5+r2<<2]\n\t"
-      "r4 = r4  #\n\t"
-      "[r5+%[call]] = r7\n\t"
-      "r2 = r2 + r6\n\t"
-      "r4 = [r7+0]\n\t"
-      "r7 = b[r7+%[bus]] (u)\n\t"
-      "r6 = [r2+44]\n\t"
-      "r2 = [r2+40]\n\t"
-      "[r3+0] = r6\n\t"
-      "[r3+4] = r2\n\t"
-      "r2 = [r5+r7<<2]\n\t"
-      "r6 = [r5+%[last]]\n\t"
-      "r7 = [r5+%[call]]\n\t"
-      "r1 = b[r7+%[input]] (u)\n\t"
-      "goto r4"
-      :: FM1_R3_LAYOUT);
-}
-constexpr RenderCall kStoreFeedback = {
-    &RenderOperatorBlock<0, 0, false>, 0, 0, 0, 0 };
 
 FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, 0, false>) {
   __asm__(
       FM1_R3_FEEDBACK_START
-      "ifs (r6 < 0) goto 7f\n\t"
-      FM1_R3_FEEDBACK_RUN(FM1_R3_FEEDBACK_WRITE, "r1", "r0") "\n"
-      "7:\n\t"
-      "r3 = %[store]\n\t"
-      "r4 = %[render]\n\t"
-      "r3 = r3 - 8  #\n\t"
-      "[r5+%[resume]] = r7\n\t"
-      "r6 = [r5+%[last]]\n\t"
-      "[r5+%[call]] = r3\n\t"
-      "goto r4"
-      :: FM1_R3_LAYOUT, [store] "i"(&kStoreFeedback),
-         [render] "i"(&RenderOperators<1, -1, false>));
+      FM1_R3_FEEDBACK_RUN(FM1_R3_FEEDBACK_WRITE, "r1", "r0")
+      :: FM1_R3_LAYOUT);
 }
 
 FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<1, 0, true>) {
@@ -606,12 +580,13 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -2, true>) {
     FM1_R3_C("r14 = r15 + r14")
   __asm__(
       "sp += -12\n\t"
-      "r3 = [r5+r1<<2]\n\t"
-      "r6 = r2 + r6\n\t"
+      "r6 = r2 + r6  #\n\t"
+      "r3 = b[r7+%[input]] (u)\n\t"
       "r6 = r6 + %[group] - 4  #\n\t"
       "[sp+0] = r5\n\t"
       "r9 = " FM1_R3_OFFSET "  #\n\t"
       "[sp+4] = r0\n\t"
+      "r3 = [r5+r3<<2]\n\t"
       FM1_R3_LOAD_SECOND("r13", "r10 = r10")
       "r1 = r3  #\n\t"
       "[sp+8] = r6\n\t"
@@ -721,13 +696,17 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -1, true>) {
 struct OperatorRun {
   __attribute__((always_inline)) inline void Load(
       Operator* op, float scale) {
-    const float* const target =
-        reinterpret_cast<const float*>(op + kTargetOffset / sizeof(Operator));
-    __builtin_memcpy(&frequency, target, sizeof frequency);
+    // The targets are a separate array in Voice. Use the same fixed
+    // displacement as FM1_R3_START without stepping outside the operator array.
+    float goal;
+    __asm__("%0 = [%2+%3]\n\t"
+            "%1 = [%2+%3+4]"
+        : "=&r"(frequency), "=r"(goal)
+        : "r"(op), "i"(kTargetOffset) : "memory");
     // Hold the phase of the next sample.
     phase = op->phase + frequency;
     amplitude = op->amplitude;
-    const float delta = target[1] - amplitude;
+    const float delta = goal - amplitude;
     amplitude_increment = delta * scale;
   }
   __attribute__((always_inline)) inline void Store(Operator* op) const {

@@ -49,7 +49,7 @@ class FMVoice {
   
   void Init(fm::Algorithms<6>* algorithms, float sample_rate);
   void LoadPatch(const fm::Patch* patch);
-  void Render(float* buffer, size_t size, bool last);
+  void Render(float* buffer, size_t size);
 
   // Set controls for consecutive blocks of this size. A released voice
   // keeps its note.
