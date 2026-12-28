@@ -200,7 +200,8 @@ __attribute__((always_inline)) inline void StringMachineEngine::FilterAndMix(
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     // All sixteen registers are live. Each load and store shares a packet
     // with the arithmetic. Keep the two subtractions in order. The loop
-    // mixes six frames, and other sizes start where theirs fit.
+    // mixes six frames, and other sizes start where theirs fit, through a
+    // slower jump table.
     float lp0, bp0, lp1, bp1, f0, f1, x;
     uint32_t y = size % 6 * 2;
     static_assert(sizeof(MixSvf) == 12 && offsetof(MixSvf, f_) == 0 &&
@@ -237,6 +238,7 @@ __attribute__((always_inline)) inline void StringMachineEngine::FilterAndMix(
         "%11 = [%6+0]\n"
         "%4 = [%6+12]\n"
         "%12 = %4\n"
+        "if (%5 == 0) goto .Lvcf_6_%=\n"
         "tbh [%5] ;\n"
         ".Ljts9024%=:\n"
         ".short (.Lvcf_6_%=-.Ljts9024%=)/2\n"
@@ -310,8 +312,8 @@ void StringMachineEngine::Render(
 
   // Alternate the four notes between the two filter inputs.
   steady = false;
-  if (__builtin_expect(settled_ && size >= kBlockSize &&
-      previous_morph == morph_lp_, 0)) {
+  if (__builtin_expect(previous_morph == morph_lp_, 0) && settled_ &&
+      size >= kBlockSize) {
     steady = true;
     for (int note = 0; note < kChordNumNotes; ++note) {
       divide_down_voice_[note].RenderSettled(

@@ -315,7 +315,7 @@ class StringSynthOscillator {
   PLAITS_STRING_STORE(PLAITS_STRING_WRITE_SUM, PLAITS_STRING_HELD_NEXT)
 #define PLAITS_STRING_WRITE_LAST \
   PLAITS_STRING_STORE(PLAITS_STRING_WRITE_SUM, "")
-// The byte offset into the jump table is ready well before the jump.
+// The bytes left are ready well before the jump back.
 #define PLAITS_STRING_HELD_EDGE \
   "%[y] = %[phase] - %[edge] (f)\n" \
   "%[x] = ftoi(%[edge]) (trunc)\n" \
@@ -349,7 +349,6 @@ class StringSynthOscillator {
   "%[x] = %[y] * %[z] (f)\n" \
   "%[w] = %[w] & 28\n" \
   "%[y] = %[phase] - %[four] (f) #\n%[z] = [%[k]+4]\n" \
-  "%[w] = %[w] >> 1\n" \
   "%[y] = %[y] * %[a] (f)\n" \
   "%[y] = %[y] + %[x] (f) #\n%[x] = [%[k]+0]\n"
 #define PLAITS_STRING_QUIET_MOVE \
@@ -583,7 +582,6 @@ class StringSynthOscillator {
   "%[y] = %[y] * %[u] (f) #\n%[w] = [%[out]+0]\n" \
   "%[u] = %[end] - %[out]\n" \
   "%[y] = %[y] + %[x] (f)\n" \
-  "%[u] = %[u] >> 1\n" \
   "%[x] = %[phase] - %[z] (f) #\n%[z] = [%[k]+4]\n"
 #define PLAITS_STRING_PAIR_NEXT \
   "%[phase] = %[phase] + %[f] (f) #\n%[z] = [%[k]+0]\n"
@@ -819,52 +817,41 @@ class StringSynthOscillator {
   "if (%[" LEFT "] == 8) goto .Lstring_" #MODE "_mix2_%=\n" \
   "if (%[" LEFT "] == 4) goto .Lstring_" #MODE "_mix1_%=\n" \
   "goto .Lstring_" #MODE "_mix4_%=\n"
-// Return to the mix of the current sample. The first entry is never used.
-// The bare semicolon prints the jump the way r3_schedule.py checks it.
-#define PLAITS_STRING_REJOIN12(MODE, LEFT, TABLE) \
-  "tbh [%[" LEFT "]] ;\n" \
-  ".Ljts" #TABLE "%=:\n" \
-  ".short (.Lstring_" #MODE "_mix12_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix1_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix2_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix3_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix4_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix5_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix6_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix7_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix8_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix9_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix10_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix11_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix12_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".p2align 1, 0x0\n"
-#define PLAITS_STRING_BACK8(MODE, LEFT, TABLE) \
-  "tbh [%[" LEFT "]] ;\n" \
-  ".Ljts" #TABLE "%=:\n" \
-  ".short (.Lstring_" #MODE "_mix8_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix1_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix2_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix3_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix4_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix5_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix6_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_mix7_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".p2align 1, 0x0\n"
-#define PLAITS_STRING_ENTER8(MODE, LEFT, TABLE) \
+// Return to the mix of the current sample. A compare that fails costs about
+// one cycle and a jump table more than twenty.
+#define PLAITS_STRING_REJOIN12(MODE, LEFT) \
+  "if (%[" LEFT "] == 48) goto .Lstring_" #MODE "_mix12_%=\n" \
+  "if (%[" LEFT "] == 44) goto .Lstring_" #MODE "_mix11_%=\n" \
+  "if (%[" LEFT "] == 40) goto .Lstring_" #MODE "_mix10_%=\n" \
+  "if (%[" LEFT "] == 36) goto .Lstring_" #MODE "_mix9_%=\n" \
+  "if (%[" LEFT "] == 32) goto .Lstring_" #MODE "_mix8_%=\n" \
+  "if (%[" LEFT "] == 28) goto .Lstring_" #MODE "_mix7_%=\n" \
+  "if (%[" LEFT "] == 24) goto .Lstring_" #MODE "_mix6_%=\n" \
+  "if (%[" LEFT "] == 20) goto .Lstring_" #MODE "_mix5_%=\n" \
+  "if (%[" LEFT "] == 16) goto .Lstring_" #MODE "_mix4_%=\n" \
+  "if (%[" LEFT "] == 12) goto .Lstring_" #MODE "_mix3_%=\n" \
+  "if (%[" LEFT "] == 8) goto .Lstring_" #MODE "_mix2_%=\n" \
+  "goto .Lstring_" #MODE "_mix1_%=\n"
+#define PLAITS_STRING_BACK8(MODE, LEFT) \
+  "if (%[" LEFT "] == 0) goto .Lstring_" #MODE "_mix8_%=\n" \
+  "if (%[" LEFT "] == 28) goto .Lstring_" #MODE "_mix7_%=\n" \
+  "if (%[" LEFT "] == 24) goto .Lstring_" #MODE "_mix6_%=\n" \
+  "if (%[" LEFT "] == 20) goto .Lstring_" #MODE "_mix5_%=\n" \
+  "if (%[" LEFT "] == 16) goto .Lstring_" #MODE "_mix4_%=\n" \
+  "if (%[" LEFT "] == 12) goto .Lstring_" #MODE "_mix3_%=\n" \
+  "if (%[" LEFT "] == 8) goto .Lstring_" #MODE "_mix2_%=\n" \
+  "goto .Lstring_" #MODE "_mix1_%=\n"
+// Any size but a multiple of eight. Blocks of twelve come first.
+#define PLAITS_STRING_ENTER8(MODE, LEFT) \
   "%[" LEFT "] = %[z] & 7\n" \
-  "%[" LEFT "] = %[" LEFT "] << 1\n" \
   PLAITS_STRING_##MODE##_NEXT \
-  "tbh [%[" LEFT "]] ;\n" \
-  ".Ljts" #TABLE "%=:\n" \
-  ".short (.Lstring_" #MODE "_run8_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_run1_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_run2_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_run3_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_run4_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_run5_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_run6_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".short (.Lstring_" #MODE "_run7_%=-.Ljts" #TABLE "%=)/2\n" \
-  ".p2align 1, 0x0\n"
+  "if (%[" LEFT "] == 4) goto .Lstring_" #MODE "_run4_%=\n" \
+  "if (%[" LEFT "] == 1) goto .Lstring_" #MODE "_run1_%=\n" \
+  "if (%[" LEFT "] == 2) goto .Lstring_" #MODE "_run2_%=\n" \
+  "if (%[" LEFT "] == 3) goto .Lstring_" #MODE "_run3_%=\n" \
+  "if (%[" LEFT "] == 5) goto .Lstring_" #MODE "_run5_%=\n" \
+  "if (%[" LEFT "] == 6) goto .Lstring_" #MODE "_run6_%=\n" \
+  "goto .Lstring_" #MODE "_run7_%=\n"
 #define PLAITS_STRING_LOOP8(MODE) \
   ".Lstring_" #MODE "_top%=:\n" \
   PLAITS_STRING_##MODE##_NEXT \
@@ -997,10 +984,10 @@ class StringSynthOscillator {
         "if (%[x] == 3) goto .Lstring_THREE%=\n"
         "if (%[x] != 4) goto .Lstring_LOW%=\n"
         "if ((%[z] & 7) == 0) goto .Lstring_HELD_top%=\n"
-        PLAITS_STRING_ENTER8(HELD, "z", 9003)
+        PLAITS_STRING_ENTER8(HELD, "z")
         ".Lstring_HELD_edge%=:\n"
         PLAITS_STRING_HELD_EDGE
-        PLAITS_STRING_BACK8(HELD, "w", 9001)
+        PLAITS_STRING_BACK8(HELD, "w")
         PLAITS_STRING_LOOP8(HELD)
         // Only the shorter loops stop at a zero sum.
         "%[x] = 1\n"
@@ -1011,7 +998,7 @@ class StringSynthOscillator {
         "goto .Lstring_WRITE_run4_%=\n"
         ".Lstring_WRITE_edge%=:\n"
         PLAITS_STRING_HELD_EDGE
-        PLAITS_STRING_BACK8(WRITE, "w", 9012)
+        PLAITS_STRING_BACK8(WRITE, "w")
         PLAITS_STRING_LOOP8(WRITE)
         "%[x] = 1\n"
         "goto .Lstring_quit%=\n"
@@ -1031,15 +1018,14 @@ class StringSynthOscillator {
         "goto .Lstring_done%=\n"
         ".Lstring_LOW%=:\n"
         "if ((%[z] & 7) == 0) goto .Lstring_LOW_top%=\n"
-        PLAITS_STRING_ENTER8(LOW, "x", 9004)
+        PLAITS_STRING_ENTER8(LOW, "x")
         PLAITS_STRING_LOW_BLEP
         ".Lstring_LOW_edge%=:\n"
         PLAITS_STRING_LOW_EDGE
         "%[z] = %[end] - %[out]\n"
         "%[z] = %[z] & 28\n"
-        "%[z] = %[z] >> 1\n"
         "%[edge] = [%[k]+12]\n"
-        PLAITS_STRING_BACK8(LOW, "z", 9005)
+        PLAITS_STRING_BACK8(LOW, "z")
         PLAITS_STRING_LOOP8(LOW)
         ".Lstring_done%=:\n"
         "%[x] = %[now]\n"
@@ -1132,7 +1118,7 @@ class StringSynthOscillator {
                   __builtin_offsetof(Drawbars, step) == 260 &&
                   __builtin_offsetof(Drawbars, shifted) == 272 &&
                   kRampSize == 12, "the code below uses this layout");
-    bool settled = true;
+    uint32_t moving = 0;
     do {
       float phase, current, f, df, z, w, edge, four;
       const float* gains = drawbars.saw;
@@ -1152,16 +1138,7 @@ class StringSynthOscillator {
         "[--sp] = {%[g]}\n"
         "%[k] = %[rest]\n"
         "%[four] = 0x3F000000\n"
-        "goto .Lstring_first%=\n"
-        // The jump table only reaches forward.
-        ".Lstring_GAIN_edge%=:\n"
-        PLAITS_STRING_GAIN_EDGE
-        "if (%[df] != 0) goto .Lstring_GLIDE_rejoin%=\n"
-        PLAITS_STRING_REJOIN12(GAIN, "u", 9002)
-        ".Lstring_GLIDE_rejoin%=:\n"
-        PLAITS_STRING_REJOIN4(GLIDE, "u")
         // The first note always lays out a ramp.
-        ".Lstring_first%=:\n"
         "%[z] = [%[k]+0]\n"
         "%[w] = [%[k]+4]\n"
         "%[f] = %[z] #\n%[u] = [%[k]+8]\n"
@@ -1300,6 +1277,12 @@ class StringSynthOscillator {
         // The same gain from another start.
         "%[w] = [%[k]+4]\n"
         "goto .Lstring_miss%=\n"
+        ".Lstring_GAIN_edge%=:\n"
+        PLAITS_STRING_GAIN_EDGE
+        "if (%[df] != 0) goto .Lstring_GLIDE_rejoin%=\n"
+        PLAITS_STRING_REJOIN12(GAIN, "u")
+        ".Lstring_GLIDE_rejoin%=:\n"
+        PLAITS_STRING_REJOIN4(GLIDE, "u")
         PLAITS_STRING_LOOP4(GLIDE)
         // Every gain left out must stay too small to matter.
         ".Lstring_faded%=:\n"
@@ -1430,13 +1413,13 @@ class StringSynthOscillator {
         ".Lstring_TRIO_zero%=:\n"
         "%[u] = 3\n"
         "goto .Lstring_quit%=\n"
+        ".Lstring_plain%=:\n"
+        "%[u] = 1\n"
+        "goto .Lstring_quit%=\n"
         ".Lstring_last%=:\n"
         "[%[x]+4] = %[now]\n"
         "[%[x]+24] = %[u]\n"
         "%[u] = 0\n"
-        "goto .Lstring_quit%=\n"
-        ".Lstring_plain%=:\n"
-        "%[u] = 1\n"
         ".Lstring_quit%=:\n"
         "{%[x]} = [sp++]\n"
         "{%[z]} = [sp++]\n"
@@ -1450,18 +1433,18 @@ class StringSynthOscillator {
           [four] "=&r"(four), [df] "=&r"(df), [rest] "+&r"(note)
         :
         : "cc", "memory");
-      settled &= !moved;
+      moving |= moved;
       if (__builtin_expect(!left, 1)) break;
       if (left == 1) {
-        settled &= note->voice->RenderPlain(
+        moving |= !note->voice->RenderPlain(
             note->frequency, note->gain, drawbars, note->out, kRampSize);
       } else {
-        settled &= Replay(voice, gains, left, to,
+        moving |= !Replay(voice, gains, left, to,
                           reinterpret_cast<float*>(
                               reinterpret_cast<uintptr_t>(end)), df);
       }
     } while (++note != last);
-    return settled;
+    return !moving;
   }
 
 #undef PLAITS_STRING_ADD

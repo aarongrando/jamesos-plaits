@@ -444,8 +444,8 @@ class ChordWavetableVoice {
   // saves it first. A frame without waves ends the block.
   //
   // The next note follows as PrepareSteps would start it, as long as the
-  // frames fit its wave. Return 1 before one that needs frames of its own, and
-  // then resume with those ready. Return 0 after the last note.
+  // frames fit its wave. Return nonzero before one that needs frames of its
+  // own, and then resume with those ready. Return 0 after the last note.
   static __attribute__((always_inline)) inline uint32_t RenderMovingWaves(
       Waves* waves, uint32_t ready) {
     float f0, lp, d_lp, d_prev;
@@ -555,6 +555,36 @@ class ChordWavetableVoice {
         "if (%0 == 0) goto .Lwave_note%=\n"
         "%0 = [%5+0]\n"
         "goto .Lwave_run%=\n"
+        ".Lwave_glide%=:\n"
+        PLAITS_WAVE_GLIDE("4", "%10", "%11", "\n", "\n")
+        PLAITS_WAVE_GLIDE("5", "%11", "%10", PLAITS_WAVE_STORE,
+                          " #\n%1 = [%5+0]\n")
+        "[%13++=4] = %4\n"
+        "if (%1 != 0) goto .Lwave_glide%=\n"
+        "%2 = %6\n"
+        "[%14+-28] = %2\n"
+        "goto .Lwave_end%=\n"
+        ".Lwave_wrap4%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase4%=\n"
+        ".Lwave_wrap5%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase5%=\n"
+        ".Lwave_wrap0%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase0%=\n"
+        ".Lwave_wrap6%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase6%=\n"
+        ".Lwave_wrap1%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase1%=\n"
+        ".Lwave_wrap2%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase2%=\n"
+        ".Lwave_wrap3%=:\n"
+        "%6 = %6 - %15 (f)\n"
+        "goto .Lwave_phase3%=\n"
         ".Lwave_note%=:\n"
         "%0 = [%14+0]\n"
         "%1 = [%2++=4]\n"
@@ -601,44 +631,10 @@ class ChordWavetableVoice {
         PLAITS_WAVE_FRAME("3", "%10", "%11", PLAITS_WAVE_STORE)
         PLAITS_WAVE_READ("%11", "%10", PLAITS_WAVE_STORE, PLAITS_WAVE_SAVE)
         "%1 = [%5+0]\n"
-        "if (%1 == 0) goto .Lwave_last%=\n"
         PLAITS_WAVE_REST("6", "%11", "%10")
         "[%13++=4] = %4\n"
-        "goto .Lwave_group%=\n"
-        ".Lwave_glide%=:\n"
-        PLAITS_WAVE_GLIDE("4", "%10", "%11", "\n", "\n")
-        PLAITS_WAVE_GLIDE("5", "%11", "%10", PLAITS_WAVE_STORE,
-                          " #\n%1 = [%5+0]\n")
-        "[%13++=4] = %4\n"
-        "if (%1 != 0) goto .Lwave_glide%=\n"
-        "%2 = %6\n"
-        "[%14+-28] = %2\n"
-        "goto .Lwave_end%=\n"
-        ".Lwave_wrap4%=:\n"
-        "%6 = %6 - %15 (f)\n"
-        "goto .Lwave_phase4%=\n"
-        ".Lwave_wrap5%=:\n"
-        "%6 = %6 - %15 (f)\n"
-        "goto .Lwave_phase5%=\n"
-        ".Lwave_wrap0%=:\n"
-        "%6 = %6 - %15 (f)\n"
-        "goto .Lwave_phase0%=\n"
-        ".Lwave_wrap6%=:\n"
-        "%6 = %6 - %15 (f)\n"
-        "goto .Lwave_phase6%=\n"
-        ".Lwave_wrap1%=:\n"
-        "%6 = %6 - %15 (f)\n"
-        "goto .Lwave_phase1%=\n"
-        ".Lwave_wrap2%=:\n"
-        "%6 = %6 - %15 (f)\n"
-        "goto .Lwave_phase2%=\n"
-        ".Lwave_wrap3%=:\n"
-        "%6 = %6 - %15 (f)\n"
-        "goto .Lwave_phase3%=\n"
-        ".Lwave_last%=:\n"
-        PLAITS_WAVE_A("%11", "%10") PLAITS_WAVE_B("%11", "%10")
-        PLAITS_WAVE_C("%11", "%10") PLAITS_WAVE_FILTER("%11", "%10")
-        "[%13++=4] = %4\n"
+        "if (%1 != 0) goto .Lwave_group%=\n"
+        // The last group has looked one frame too far, which changes nothing.
         ".Lwave_end%=:\n"
         "%5 = [%14+8]\n"
         "%0 = %8 #\n%2 = [%14+-28]\n"
@@ -660,11 +656,10 @@ class ChordWavetableVoice {
         "[%14+-12] = %0\n"
         "%2 = [%14+-16]\n"
         "if (%0 != 1) goto .Lwave_note%=\n"
-        "%0 = 0\n"
-        "goto .Lwave_out%=\n"
+        "%1 = %3\n"
+        // Zero after the last note.
         ".Lwave_miss%=:\n"
-        "%0 = 1\n"
-        ".Lwave_out%=:\n"
+        "%0 = %1 ^ %3\n"
         : "+&w"(ready), "=&w"(q), "=&w"(r), "=&w"(s), "=&w"(u), "=&w"(v),
           "=&r"(phase), "=&r"(f0), "=&r"(lp), "=&r"(d_lp), "=&r"(d_prev),
           "=&r"(t), "=&r"(cutoff), "=&w"(out), "+&w"(center), "=&r"(period)

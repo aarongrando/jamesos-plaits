@@ -309,16 +309,6 @@ class Ensemble {
         "%10 = %10 - %2\n"
         "%12 = %12 - %2 #\n%1 = [%7+0]\n"
         PLAITS_TAP_START("next")
-        PLAITS_TAP_RUN(PLAITS_TAP_NEXT, "next", 9022)
-        // The third tap reads the opposite channel.
-        "%0 = %11 - %15\n"
-        "%1 = 0 - %13\n"
-        "%2 = %9\n"
-        "%9 = %10\n"
-        "%10 = %2\n"
-        "if (%0 != 128) goto .Ltap_next%=\n"
-        "[%7+0] = %1\n"
-        "goto .Ltap_done%=\n"
         // The slow cell around it.
         ".Ltap_slow%=:\n"
         "%3 = [%7+24]\n"
@@ -335,8 +325,15 @@ class Ensemble {
         "%2 = %5 #\n[%7+24] = %3\n"
         "[%7+12] = %2\n"
         "if (%11 == %15) goto .Lfirst_fast%=\n"
-        "goto .Lnext_fast%=\n"
-        ".Ltap_done%=:\n"
+        PLAITS_TAP_RUN(PLAITS_TAP_NEXT, "next", 9022)
+        // The third tap reads the opposite channel.
+        "%0 = %11 - %15\n"
+        "%1 = 0 - %13\n"
+        "%2 = %9\n"
+        "%9 = %10\n"
+        "%10 = %2\n"
+        "if (%0 != 128) goto .Ltap_next%=\n"
+        "[%7+0] = %1\n"
         "{%0} = [sp++]\n"
         : "=&w"(x), "=&w"(next_x), "=&w"(y), "=&w"(next_y),
           "=&r"(sum), "=&r"(run), "=&r"(fraction), "=&w"(a), "=&w"(b),
@@ -413,7 +410,7 @@ class Ensemble {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     // The right channel trails the left one by half a frame. The first frame
     // comes before the loop, which then starts where the rest fits. There is
-    // always at least one.
+    // always at least one. Whole blocks skip the slow jump table.
     float x, y, z, w;
     float* const left_end = left + size;
     const uint32_t entry = (size - 1) % 12 * 2;
@@ -431,6 +428,7 @@ class Ensemble {
         "%0 = [%6+0]\n"
         "%1 = [%4++=4]\n"
         PLAITS_MIX_HEAD "\n" PLAITS_MIX_TAIL
+        "if (%11 == 22) goto .Lmix_11_%=\n"
         "tbh [%11] ;\n"
         ".Ljts9023%=:\n"
         ".short (.Lmix_0_%=-.Ljts9023%=)/2\n"

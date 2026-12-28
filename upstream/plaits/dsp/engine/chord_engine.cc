@@ -213,9 +213,9 @@ PrepareStrings(
   register const float* from __asm__("r2") = ratios;
   register StringSynthOscillator* voice __asm__("r4") = voices;
   register float zero __asm__("r9") = 0.0f;
-  register float note __asm__("r10") = f0;
+  // A power of two scales the rounded product exactly.
+  register float note __asm__("r10") = f0 * 8.0f;
   register float* right __asm__("r11") = aux;
-  register float eight __asm__("r12") = 8.0f;
   register float four __asm__("r13") = 4.0f;
   register float one __asm__("r14") = 1.0f;
   register float* left __asm__("r15") = out;
@@ -224,8 +224,8 @@ PrepareStrings(
       "r7 = r15 #\nr5 = [r2++=4]\n"
       "if ((r0 & 1) != 0) %{\nr7 = r11\n%}\n"
       "r5 = r5 * r10 (f) #\nr3 = [r2+36]\n"
-      "r5 = r5 * r12 (f) #\n[r1+8] = r4\n"
-      "r8 = r5 * r13 (f) #\n[r1+12] = r7\n"
+      "r8 = r5 * r13 (f) #\n[r1+8] = r4\n"
+      "[r1+12] = r7\n"
       "r8 = r13 - r8 (f) #\n[r1+0] = r5\n"
       "r4 = r4 + 28\n"
       "r8 = fmax(r8, r9)\n"
@@ -235,7 +235,7 @@ PrepareStrings(
       "if (r8 != 0) %{\nr1 = r1 + 16\n%}\n"
       "if (r0 != 1) goto .Lchord_string%=\n"
       : "+r"(mask), "+r"(to), "+r"(from), "+r"(voice)
-      : "r"(zero), "r"(note), "r"(right), "r"(eight), "r"(four), "r"(one),
+      : "r"(zero), "r"(note), "r"(right), "r"(four), "r"(one),
         "r"(left)
       : "r3", "r5", "r6", "r7", "r8", "cc", "memory");
   return to;
@@ -279,14 +279,14 @@ PLAITS_COMPACT void ChordEngine::Render(
   }
 
   // A hit reuses only the settled ramps. New targets take the ordinary path.
-  steady = settled_ && size >= kBlockSize && !moved;
+  steady = settled_ & (size >= kBlockSize) & !moved;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
   const bool invert = !steady && size >= kBlockSize;
   const size_t done = invert ? kBlockSize : 0;
 #else
   const size_t done = 0;
 #endif
-  if (!steady && size != done) {
+  if (__builtin_expect(!steady && size != done, 0)) {
     StringSynthOscillator::Clear(out + done, size - done);
     StringSynthOscillator::Clear(aux + done, size - done);
   }
@@ -467,7 +467,7 @@ PLAITS_COMPACT void ChordEngine::Render(
 #undef PLAITS_CHORD_MIX
   }
 #endif
-  for (; size; --size) {
+  for (; __builtin_expect(size, 0); --size) {
     *out++ += *aux;
     *aux++ *= 3.0f;
   }
