@@ -473,9 +473,241 @@ class SyntheticBassDrum {
     // block is highest now. Ramps and clipped pitches step one by one.
     if (!rate2 && f0 + f0_increment == f0 &&
         f0 * (one + fm_amount * std::max(fm, fm_lp)) < 0.499f) {
-      for (; size >= 2; size -= 2) {
-        step(true);
-        step(true);
+      const size_t pairs = size >> 1;
+      if (pairs) {
+        // The phase is held in units of 2^-30 here, so the sine word needs
+        // no scale. This only moves values up, away from the subnormal range.
+        const float turn_unit = 1073741824.0f;
+        // The assembly loads these by offset, next to float operations.
+        struct {
+          uint32_t multiplier, increment;
+          float noise_center, noise_f, fm_decay, fm_amount, one, f0, env_f;
+          float body_decay, dirt, quarter, sine_offset;
+          uint32_t exponent;
+          const float* table;
+          float clean, bias, drive, two, leak, tone_f, fm;
+        } data = {
+          multiplier, increment,
+          noise_center, noise_f, fm_decay, fm_amount, 1.0f, f0 * turn_unit,
+          env_f, body_decay, dirt * turn_unit, 0.25f * turn_unit,
+          0.75f * turn_unit, 1u << 23, fm1_sine_pairs, clean, bias, drive,
+          two, leak, tone_f, fm
+        };
+        register float low_r __asm__("r5") = low;
+        register float* out_r __asm__("r6") = out;
+        register void* constants __asm__("r7") =
+            reinterpret_cast<char*>(&data) + 64;
+        register float noise_r __asm__("r8") = noise;
+        register float fm_lp_r __asm__("r9") = fm_lp;
+        register float env_lp_r __asm__("r10") = env_lp;
+        register float phase_r __asm__("r11") = phase * turn_unit;
+        register size_t n __asm__("r12") = pairs;
+        register uint32_t rng_r __asm__("r13") = rng;
+        register float cycle_r __asm__("r14") = turn_unit;
+        register float env_r __asm__("r15") = env;
+        // The steps of the function above, twice. The quotient of the bent
+        // sine is doubled by halving its divisor in the exponent. That is
+        // exact, as the divisor is at least a quarter turn. The table of
+        // 512 pairs is aligned to its 4096 bytes, so the index is inserted
+        // into its address.
+        __asm__ volatile(
+            ".Lbody%=:\n"
+            "r0 = utof(r13)\n"
+            "r1 = [r7+-64]\n"
+            "r2 = [r7+-60]\n"
+            "r13 = r13 * r1\n"
+            "r13 = r13 + r2\n"
+            "r3 = [r7+-56]\n"
+            "r0 = r0 + r3 (f)\n"
+            "r0 = r0 - r8 (f)\n"
+            "r4 = [r7+-52]\n"
+            "r0 = r0 * r4 (f)\n"
+            "r8 = r8 + r0 (f)\n"
+            "r1 = [r7+20]\n"
+            "r3 = [r7+-48]\n"
+            "r1 = r1 * r3 (f)\n"
+            "[r7+20] = r1\n"
+            "r1 = r1 - r9 (f)\n"
+            "r2 = [r7+-44]\n"
+            "r2 = r2 * r9 (f)\n"
+            "r3 = [r7+-40]\n"
+            "r2 = r3 + r2 (f)\n"
+            "r4 = [r7+-36]\n"
+            "r2 = r4 * r2 (f)\n"
+            "r11 = r11 + r2 (f)\n"
+            "r4 = [r7+-32]\n"
+            "r1 = r1 * r4 (f)\n"
+            "r9 = r9 + r1 (f)\n"
+            "r3 = [r7+-28]\n"
+            "r15 = r15 * r3 (f)\n"
+            "r0 = r15 - r10 (f)\n"
+            "r0 = r0 * r4 (f)\n"
+            "r10 = r10 + r0 (f)\n"
+            "r2 = [r7+-24]\n"
+            "r2 = r8 * r2 (f)\n"
+            "r3 = r11 + r2 (f)\n"
+            "iff (r11 >= r14) goto .Lwrap0%=\n"
+            "iff (r3 >= r14) goto .Lwrap0%=\n"
+            ".Lin0%=:\n"
+            "r1 = [r7+-16]\n"
+            "r1 = r3 + r1 (f)\n"
+            "r0 = r14 - r3 (f)\n"
+            "r1 = ftoi(r1) (trunc)\n"
+            "r4 = [r7+-8]\n"
+            "r0 = fmin(r3, r0)\n"
+            "r2 = r1 >> 21\n"
+            "r1 = r1 << 11\n"
+            "r4 <= insert(r2, p:3, l:9)\n"
+            "r2 = [r7+-20]\n"
+            "r1 = utof(r1)\n"
+            "r0 = r0 - r2 (f)\n"
+            "r3 = r0 & 0x7FFFFFFF\n"
+            "r3 = r2 + r3 (f)\n"
+            "r2 = [r4+4]\n"
+            "r2 = r2 * r1 (f)\n"
+            "r4 = [r4+0]\n"
+            "r1 = [r7+-12]\n"
+            "r3 = r3 - r1\n"
+            "r2 = r4 + r2 (f)\n"
+            "r0 = r0 / r3 (f)\n"
+            "r2 = r2 - r0 (f)\n"
+            "r3 = [r7+-4]\n"
+            "r2 = r2 * r3 (f)\n"
+            "r0 = r0 + r2 (f)\n"
+            "r4 = [r7+0]\n"
+            "r0 = r0 - r4 (f)\n"
+            "r0 = r0 * r10 (f)\n"
+            "r1 = [r7+4]\n"
+            "r1 = r1 * r0 (f)\n"
+            "r0 = r0 & 0x7FFFFFFF\n"
+            "r2 = [r7+8]\n"
+            "r0 = r2 + r0 (f)\n"
+            "r1 = r1 / r0 (f)\n"
+            "r3 = [r7+12]\n"
+            "r3 = r3 * r10 (f)\n"
+            "r1 = r1 + r3 (f)\n"
+            "r4 = [r6+0]\n"
+            "r1 = r1 - r4 (f)\n"
+            "r1 = r1 - r5 (f)\n"
+            "r2 = [r7+16]\n"
+            "r1 = r1 * r2 (f)\n"
+            "r5 = r5 + r1 (f)\n"
+            "[r6++=4] = r5\n"
+            "r0 = utof(r13)\n"
+            "r1 = [r7+-64]\n"
+            "r2 = [r7+-60]\n"
+            "r13 = r13 * r1\n"
+            "r13 = r13 + r2\n"
+            "r3 = [r7+-56]\n"
+            "r0 = r0 + r3 (f)\n"
+            "r0 = r0 - r8 (f)\n"
+            "r4 = [r7+-52]\n"
+            "r0 = r0 * r4 (f)\n"
+            "r8 = r8 + r0 (f)\n"
+            "r1 = [r7+20]\n"
+            "r3 = [r7+-48]\n"
+            "r1 = r1 * r3 (f)\n"
+            "[r7+20] = r1\n"
+            "r1 = r1 - r9 (f)\n"
+            "r2 = [r7+-44]\n"
+            "r2 = r2 * r9 (f)\n"
+            "r3 = [r7+-40]\n"
+            "r2 = r3 + r2 (f)\n"
+            "r4 = [r7+-36]\n"
+            "r2 = r4 * r2 (f)\n"
+            "r11 = r11 + r2 (f)\n"
+            "r4 = [r7+-32]\n"
+            "r1 = r1 * r4 (f)\n"
+            "r9 = r9 + r1 (f)\n"
+            "r3 = [r7+-28]\n"
+            "r15 = r15 * r3 (f)\n"
+            "r0 = r15 - r10 (f)\n"
+            "r0 = r0 * r4 (f)\n"
+            "r10 = r10 + r0 (f)\n"
+            "r2 = [r7+-24]\n"
+            "r2 = r8 * r2 (f)\n"
+            "r3 = r11 + r2 (f)\n"
+            "iff (r11 >= r14) goto .Lwrap1%=\n"
+            "iff (r3 >= r14) goto .Lwrap1%=\n"
+            ".Lin1%=:\n"
+            "r1 = [r7+-16]\n"
+            "r1 = r3 + r1 (f)\n"
+            "r0 = r14 - r3 (f)\n"
+            "r1 = ftoi(r1) (trunc)\n"
+            "r4 = [r7+-8]\n"
+            "r0 = fmin(r3, r0)\n"
+            "r2 = r1 >> 21\n"
+            "r1 = r1 << 11\n"
+            "r4 <= insert(r2, p:3, l:9)\n"
+            "r2 = [r7+-20]\n"
+            "r1 = utof(r1)\n"
+            "r0 = r0 - r2 (f)\n"
+            "r3 = r0 & 0x7FFFFFFF\n"
+            "r3 = r2 + r3 (f)\n"
+            "r2 = [r4+4]\n"
+            "r2 = r2 * r1 (f)\n"
+            "r4 = [r4+0]\n"
+            "r1 = [r7+-12]\n"
+            "r3 = r3 - r1\n"
+            "r2 = r4 + r2 (f)\n"
+            "r0 = r0 / r3 (f)\n"
+            "r2 = r2 - r0 (f)\n"
+            "r3 = [r7+-4]\n"
+            "r2 = r2 * r3 (f)\n"
+            "r0 = r0 + r2 (f)\n"
+            "r4 = [r7+0]\n"
+            "r0 = r0 - r4 (f)\n"
+            "r0 = r0 * r10 (f)\n"
+            "r1 = [r7+4]\n"
+            "r1 = r1 * r0 (f)\n"
+            "r0 = r0 & 0x7FFFFFFF\n"
+            "r2 = [r7+8]\n"
+            "r0 = r2 + r0 (f)\n"
+            "r1 = r1 / r0 (f)\n"
+            "r3 = [r7+12]\n"
+            "r3 = r3 * r10 (f)\n"
+            "r1 = r1 + r3 (f)\n"
+            "r4 = [r6+0]\n"
+            "r1 = r1 - r4 (f)\n"
+            "r1 = r1 - r5 (f)\n"
+            "r2 = [r7+16]\n"
+            "r1 = r1 * r2 (f)\n"
+            "r5 = r5 + r1 (f)\n"
+            "[r6++=4] = r5\n"
+            "if (--r12 != 0) goto .Lbody%=\n"
+            "goto .Lrest%=\n"
+            ".Lwrap0%=:\n"
+            "iff (r11 < r14) goto .Lheld0%=\n"
+            "r11 = r11 - r14 (f)\n"
+            "r3 = r11 + r2 (f)\n"
+            ".Lheld0%=:\n"
+            "iff (r3 < r14) goto .Lin0%=\n"
+            "r3 = r3 - r14 (f)\n"
+            "if (r7 != 0) goto .Lin0%=\n"
+            ".Lwrap1%=:\n"
+            "iff (r11 < r14) goto .Lheld1%=\n"
+            "r11 = r11 - r14 (f)\n"
+            "r3 = r11 + r2 (f)\n"
+            ".Lheld1%=:\n"
+            "iff (r3 < r14) goto .Lin1%=\n"
+            "r3 = r3 - r14 (f)\n"
+            "if (r7 != 0) goto .Lin1%=\n"
+            ".Lrest%=:\n"
+            : "+r"(low_r), "+r"(out_r), "+r"(noise_r), "+r"(fm_lp_r),
+              "+r"(env_lp_r), "+r"(phase_r), "+r"(n), "+r"(rng_r),
+              "+r"(env_r)
+            : "r"(constants), "r"(cycle_r)
+            : "r0", "r1", "r2", "r3", "r4", "memory");
+        low = low_r;
+        out = out_r;
+        noise = noise_r;
+        fm_lp = fm_lp_r;
+        env_lp = env_lp_r;
+        phase = phase_r * (1.0f / turn_unit);
+        rng = rng_r;
+        fm = data.fm;
+        env = env_r;
+        size &= 1;
       }
     }
     while (__builtin_expect(size != 0, rate2)) {

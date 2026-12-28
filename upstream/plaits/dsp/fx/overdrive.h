@@ -74,9 +74,11 @@ class Overdrive {
           while (frames--) {
             const float x = pre * *in_out;
             // Keep the two denominator multiplies in SoftLimit order.
-            const float sample = __builtin_expect(__builtin_fabsf(x) > 3.0f, 0)
+            // The rounded square is above 9 for exactly the values beyond 3.
+            const float square = x * x;
+            const float sample = __builtin_expect(square > 9.0f, 0)
                 ? __builtin_copysignf(1.0f, x)
-                : (x * (27.0f + x * x)) / (27.0f + 9.0f * x * x);
+                : (x * (27.0f + square)) / (27.0f + 9.0f * x * x);
             *in_out++ = sample * post;
           }
         };

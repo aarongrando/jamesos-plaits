@@ -167,7 +167,45 @@ void Controls(int model, int scene, int block, uint32_t& rng, EngineParameters& 
 
 enum class Outputs { Both, Main, Alternate };
 
-void CheckEngine(int model, int scene, Outputs outputs, Comparison& result) {
+// Two low String notes make the bridge read across the delay-line wrap.
+// The second strike lands just before the next write to the top of the line.
+// The hi-hat cases let the filter decay to subnormals while the envelope is
+// still open. At full noisiness the second hat waits for a noise draw.
+struct TailCase {
+  int model, blocks, change;
+  float note, next_note, timbre, morph, accent;
+};
+
+constexpr TailCase tails[] = {
+  {19, 573, 338, 28.855837f, 28.883276f, 0.87790513f, 0.99623215f, 0.06716012f},
+  {19, 573, 338, 28.870089f, 28.870089f, 0.9809233f, 0.99125063f, 0.2690956f},
+  {23, 28, 2, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+  {23, 8192, 2, -119.0f, -119.0f, 1.0f, 1.0f, 1.0f}
+};
+
+void CheckTail(Engine& engine, const TailCase& test, int scene, Comparison& result) {
+  EngineParameters p = {};
+  p.timbre = test.timbre;
+  p.morph = test.morph;
+  p.accent = test.accent;
+  bool enveloped = false;
+  for (int b = 0; b < test.blocks; ++b) {
+    p.note = b < test.change ? test.note : test.next_note;
+    p.harmonics = test.model == 19 ? 0.0f : b < test.change ? 0.5f : 1.0f;
+    p.trigger = TRIGGER_LOW;
+    if (b == 0 || (test.model == 19 && b == test.change)) {
+      p.trigger = TRIGGER_RISING_EDGE;
+    }
+    if (test.model == 23 && b == 0) p.trigger |= TRIGGER_HIGH;
+    float out[kBlockSize] = {}, aux[kBlockSize] = {};
+    engine.Render(p, out, aux, kBlockSize, &enveloped);
+    result.Check(out, kBlockSize, 32768, test.model, scene, b * kBlockSize, "tail OUT");
+    result.Check(aux, kBlockSize, 32768, test.model, scene, b * kBlockSize, "tail AUX");
+  }
+}
+
+void CheckEngine(int model, int scene, Outputs outputs, Comparison& result,
+                 const TailCase* tail = nullptr) {
   std::memset(storage, 0, sizeof(storage));
   std::memset(arena, 0, sizeof(arena));
   stmlib::Random::Seed(kSeed);
@@ -176,6 +214,10 @@ void CheckEngine(int model, int scene, Outputs outputs, Comparison& result) {
   e->Init(&allocator);
   e->LoadUserData(model >= 2 && model <= 4 ? fm_patches_table[model - 2] : nullptr);
   e->Reset();
+  if (tail) {
+    CheckTail(*e, *tail, scene, result);
+    return;
+  }
   bool enveloped = false;
   EngineParameters p = {};
   // Include direct swaps as well as returns to both channels. The original
@@ -526,6 +568,11 @@ int main(int argc, char** argv) {
       if (scene < 2) {
         CheckEngine(model, scene, Outputs::Main, engine);
         CheckEngine(model, scene, Outputs::Alternate, engine);
+      }
+    }
+    for (int i = 0; i < Length(tails); ++i) {
+      if (model == tails[i].model) {
+        CheckEngine(model, Length(patterns) + i, Outputs::Both, engine, &tails[i]);
       }
     }
     for (int scene = 0; scene < Length(voices); ++scene) {

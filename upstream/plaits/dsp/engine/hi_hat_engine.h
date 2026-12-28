@@ -63,6 +63,8 @@ class HiHatEngine : public Engine {
   void RestoreState(const SavedState& src);
 
  private:
+  void RenderRun(const EngineParameters& parameters,
+      float* out, float* aux, size_t size);
   HiHat1 hi_hat_1_;
   HiHat2 hi_hat_2_;
   

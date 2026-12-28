@@ -208,50 +208,283 @@ class AnalogSnareDrum {
     Mode band(noise_filter_);
     float envelope = noise_envelope_;
     float shell_gain = 1.0f - snappy;
-    uint32_t multiplier = 1664525u, increment = 1013904223u;
+    const uint32_t multiplier = 1664525u, increment = 1013904223u;
     // Doubling the rectified draw instead of the gain is exact. The
     // draw is zero or normal, and neither doubling can overflow.
-    float word_scale = 1.0f / 1073741824.0f, two = 2.0f, zero = 0.0f;
-    float limit = 3.0f, nine = 9.0f, curve = 27.0f;
+    const float word_scale = 1.0f / 1073741824.0f, two = 2.0f, zero = 0.0f;
+    const float nine = 9.0f, curve = 27.0f;
     // Fold the scale of the random words into the gain. That is exact
     // while the scaled gain stays normal through a whole run.
-    float center = 2147483648.0f, scaled_snappy = snappy * word_scale;
-    KeepValue(two, zero, limit, nine, curve, center, scaled_snappy,
-        multiplier, increment);
+    const float scaled_snappy = snappy * word_scale;
     const bool loud = envelope > 1.0e-15f;
-    const auto step = [&](bool scaled) __attribute__((always_inline)) {
+    const auto step = [&]() __attribute__((always_inline)) {
 #pragma clang fp reassociate(off)
       // Both rails have the same threshold. Keep the in-range
       // path straight through the original soft-limit curve.
       const float value = *out;
-      const float shell = __builtin_expect(__builtin_fabsf(value) > limit, 0)
+      // The rounded square is above 9 for exactly the values beyond 3.
+      const float square = value * value;
+      const float shell = __builtin_expect(square > nine, 0)
           ? __builtin_copysignf(1.0f, value)
-          : value * (curve + value * value) / (curve + nine * value * value);
+          : value * (curve + square) / (curve + nine * value * value);
       // Round the envelope update before applying the snare gain.
       envelope *= decay;
       rng = rng * multiplier + increment;
       const float word = static_cast<float>(rng);
       float y = shell * shell_gain;
-      float noise = scaled ? word - center : word * word_scale - two;
+      float noise = word * word_scale - two;
       // A draw from the lower half leaves only the filter tail.
       noise = FiniteMax(noise, zero);
-      float gain = envelope * (scaled ? scaled_snappy : snappy);
+      float gain = envelope * snappy;
       noise *= gain;
       float x = band.Next(noise);
       x += y;
       *out++ = x;
     };
+    if (loud && size >= 4) {
+      // The assembly loads these by offset, next to float operations.
+      struct {
+        uint32_t multiplier, increment;
+        float shell_gain, center, zero, scaled_snappy, r, g, h, one;
+        size_t groups, blocks;
+        uint32_t skip_multiplier, skip_increment;
+      } data = {
+        1664525u, 1013904223u, shell_gain, 2147483648.0f, 0.0f,
+        scaled_snappy, band.r, band.g, band.h, 1.0f,
+        in_blocks ? kBlockSize / 4 : size >> 2,
+        in_blocks ? size / kBlockSize : 1,
+        in_blocks ? 2941245873u : 1u, in_blocks ? 3167820124u : 0u
+      };
+      register float* out_r __asm__("r6") = out;
+      register void* constants __asm__("r7") = &data;
+      register float envelope_r __asm__("r8") = envelope;
+      register float decay_r __asm__("r9") = decay;
+      register float s1 __asm__("r10") = band.s1;
+      register float s2 __asm__("r11") = band.s2;
+      register uint32_t rng_r __asm__("r12") = rng;
+      register float nine_r __asm__("r13") = 9.0f;
+      register float curve_r __asm__("r14") = 27.0f;
+      // The steps of the function above, scaled, in groups of four. In
+      // blocks, the draws of the synthetic snare are skipped after each. A
+      // clipped shell enters the division as a signed one over one.
+      __asm__ volatile(
+            ".Lblock%=:\n"
+            "r15 = [r7+40]\n"
+            ".Lnext%=:\n"
+            "r0 = [r6+0]\n"
+            "r1 = r0 * r0 (f)\n"
+            "r2 = r13 * r0 (f)\n"
+            "r2 = r2 * r0 (f)\n"
+            "r2 = r14 + r2 (f)\n"
+            "r3 = r14 + r1 (f)\n"
+            "r3 = r0 * r3 (f)\n"
+            "iff (r1 > r13) goto .Lclip0%=\n"
+            ".Lin0%=:\n"
+            "r3 = r3 / r2 (f)\n"
+            "r8 = r8 * r9 (f)\n"
+            "r1 = [r7+0]\n"
+            "r12 = r12 * r1\n"
+            "r2 = [r7+4]\n"
+            "r12 = r12 + r2\n"
+            "r0 = utof(r12)\n"
+            "r1 = [r7+12]\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+16]\n"
+            "r0 = fmax(r0, r1)\n"
+            "r1 = [r7+20]\n"
+            "r1 = r8 * r1 (f)\n"
+            "r0 = r0 * r1 (f)\n"
+            "r4 = [r7+8]\n"
+            "r3 = r3 * r4 (f)\n"
+            "r1 = [r7+24]\n"
+            "r1 = r1 * r10 (f)\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+28]\n"
+            "r2 = r1 * r10 (f)\n"
+            "r0 = r0 - r2 (f)\n"
+            "r0 = r0 - r11 (f)\n"
+            "r2 = [r7+32]\n"
+            "r0 = r0 * r2 (f)\n"
+            "r0 = r1 * r0 (f)\n"
+            "r2 = r0 + r10 (f)\n"
+            "r10 = r0 + r2 (f)\n"
+            "r1 = r1 * r2 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r2 = r2 + r3 (f)\n"
+            "[r6++=4] = r2\n"
+            "r0 = [r6+0]\n"
+            "r1 = r0 * r0 (f)\n"
+            "r2 = r13 * r0 (f)\n"
+            "r2 = r2 * r0 (f)\n"
+            "r2 = r14 + r2 (f)\n"
+            "r3 = r14 + r1 (f)\n"
+            "r3 = r0 * r3 (f)\n"
+            "iff (r1 > r13) goto .Lclip1%=\n"
+            ".Lin1%=:\n"
+            "r3 = r3 / r2 (f)\n"
+            "r8 = r8 * r9 (f)\n"
+            "r1 = [r7+0]\n"
+            "r12 = r12 * r1\n"
+            "r2 = [r7+4]\n"
+            "r12 = r12 + r2\n"
+            "r0 = utof(r12)\n"
+            "r1 = [r7+12]\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+16]\n"
+            "r0 = fmax(r0, r1)\n"
+            "r1 = [r7+20]\n"
+            "r1 = r8 * r1 (f)\n"
+            "r0 = r0 * r1 (f)\n"
+            "r4 = [r7+8]\n"
+            "r3 = r3 * r4 (f)\n"
+            "r1 = [r7+24]\n"
+            "r1 = r1 * r10 (f)\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+28]\n"
+            "r2 = r1 * r10 (f)\n"
+            "r0 = r0 - r2 (f)\n"
+            "r0 = r0 - r11 (f)\n"
+            "r2 = [r7+32]\n"
+            "r0 = r0 * r2 (f)\n"
+            "r0 = r1 * r0 (f)\n"
+            "r2 = r0 + r10 (f)\n"
+            "r10 = r0 + r2 (f)\n"
+            "r1 = r1 * r2 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r2 = r2 + r3 (f)\n"
+            "[r6++=4] = r2\n"
+            "r0 = [r6+0]\n"
+            "r1 = r0 * r0 (f)\n"
+            "r2 = r13 * r0 (f)\n"
+            "r2 = r2 * r0 (f)\n"
+            "r2 = r14 + r2 (f)\n"
+            "r3 = r14 + r1 (f)\n"
+            "r3 = r0 * r3 (f)\n"
+            "iff (r1 > r13) goto .Lclip2%=\n"
+            ".Lin2%=:\n"
+            "r3 = r3 / r2 (f)\n"
+            "r8 = r8 * r9 (f)\n"
+            "r1 = [r7+0]\n"
+            "r12 = r12 * r1\n"
+            "r2 = [r7+4]\n"
+            "r12 = r12 + r2\n"
+            "r0 = utof(r12)\n"
+            "r1 = [r7+12]\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+16]\n"
+            "r0 = fmax(r0, r1)\n"
+            "r1 = [r7+20]\n"
+            "r1 = r8 * r1 (f)\n"
+            "r0 = r0 * r1 (f)\n"
+            "r4 = [r7+8]\n"
+            "r3 = r3 * r4 (f)\n"
+            "r1 = [r7+24]\n"
+            "r1 = r1 * r10 (f)\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+28]\n"
+            "r2 = r1 * r10 (f)\n"
+            "r0 = r0 - r2 (f)\n"
+            "r0 = r0 - r11 (f)\n"
+            "r2 = [r7+32]\n"
+            "r0 = r0 * r2 (f)\n"
+            "r0 = r1 * r0 (f)\n"
+            "r2 = r0 + r10 (f)\n"
+            "r10 = r0 + r2 (f)\n"
+            "r1 = r1 * r2 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r2 = r2 + r3 (f)\n"
+            "[r6++=4] = r2\n"
+            "r0 = [r6+0]\n"
+            "r1 = r0 * r0 (f)\n"
+            "r2 = r13 * r0 (f)\n"
+            "r2 = r2 * r0 (f)\n"
+            "r2 = r14 + r2 (f)\n"
+            "r3 = r14 + r1 (f)\n"
+            "r3 = r0 * r3 (f)\n"
+            "iff (r1 > r13) goto .Lclip3%=\n"
+            ".Lin3%=:\n"
+            "r3 = r3 / r2 (f)\n"
+            "r8 = r8 * r9 (f)\n"
+            "r1 = [r7+0]\n"
+            "r12 = r12 * r1\n"
+            "r2 = [r7+4]\n"
+            "r12 = r12 + r2\n"
+            "r0 = utof(r12)\n"
+            "r1 = [r7+12]\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+16]\n"
+            "r0 = fmax(r0, r1)\n"
+            "r1 = [r7+20]\n"
+            "r1 = r8 * r1 (f)\n"
+            "r0 = r0 * r1 (f)\n"
+            "r4 = [r7+8]\n"
+            "r3 = r3 * r4 (f)\n"
+            "r1 = [r7+24]\n"
+            "r1 = r1 * r10 (f)\n"
+            "r0 = r0 - r1 (f)\n"
+            "r1 = [r7+28]\n"
+            "r2 = r1 * r10 (f)\n"
+            "r0 = r0 - r2 (f)\n"
+            "r0 = r0 - r11 (f)\n"
+            "r2 = [r7+32]\n"
+            "r0 = r0 * r2 (f)\n"
+            "r0 = r1 * r0 (f)\n"
+            "r2 = r0 + r10 (f)\n"
+            "r10 = r0 + r2 (f)\n"
+            "r1 = r1 * r2 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r11 = r1 + r11 (f)\n"
+            "r2 = r2 + r3 (f)\n"
+            "[r6++=4] = r2\n"
+            "if (--r15 != 0) goto .Lnext%=\n"
+            "r0 = [r7+44]\n"
+            "r1 = [r7+48]\n"
+            "r2 = [r7+52]\n"
+            "r12 = r12 * r1\n"
+            "r0 = r0 + -1\n"
+            "[r7+44] = r0\n"
+            "r12 = r12 + r2\n"
+            "if (r0 != 0) goto .Lblock%=\n"
+            "goto .Ldone%=\n"
+            ".Lclip0%=:\n"
+            "r2 = [r7+36]\n"
+            "r3 = r0\n"
+            "r3 <= insert(r2, p:0, l:31)\n"
+            "if (r7 != 0) goto .Lin0%=\n"
+            ".Lclip1%=:\n"
+            "r2 = [r7+36]\n"
+            "r3 = r0\n"
+            "r3 <= insert(r2, p:0, l:31)\n"
+            "if (r7 != 0) goto .Lin1%=\n"
+            ".Lclip2%=:\n"
+            "r2 = [r7+36]\n"
+            "r3 = r0\n"
+            "r3 <= insert(r2, p:0, l:31)\n"
+            "if (r7 != 0) goto .Lin2%=\n"
+            ".Lclip3%=:\n"
+            "r2 = [r7+36]\n"
+            "r3 = r0\n"
+            "r3 <= insert(r2, p:0, l:31)\n"
+            "if (r7 != 0) goto .Lin3%=\n"
+            ".Ldone%=:\n"
+          : "+r"(out_r), "+r"(envelope_r), "+r"(s1), "+r"(s2), "+r"(rng_r)
+          : "r"(constants), "r"(decay_r), "r"(nine_r), "r"(curve_r)
+          : "r0", "r1", "r2", "r3", "r4", "r15", "memory");
+      out = out_r;
+      envelope = envelope_r;
+      band.s1 = s1;
+      band.s2 = s2;
+      rng = rng_r;
+      size = in_blocks ? 0 : size & 3;
+    }
     while (size) {
       size_t frames = in_blocks ? kBlockSize : size;
       size -= frames;
-      for (; loud && frames >= 4; frames -= 4) {
-        step(true);
-        step(true);
-        step(true);
-        step(true);
-      }
       while (__builtin_expect(frames != 0, 0)) {
-        step(false);
+        step();
         --frames;
       }
       // The other blocks are the synthetic snare's.

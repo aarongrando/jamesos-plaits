@@ -628,101 +628,96 @@ struct ParticleRing {
 inline size_t SkipQuietPairs(
     size_t limit, uint32_t threshold, uint32_t* random_state, float* aux) {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Step over the word between two particles by starting from the one before.
+  // Word n + j is w * A(j) + C(j) for word n = w. With this offset added to w,
+  // C(2) and C(3) all but vanish: the products alone are the words plus less
+  // than kSlack. So take two words from each base, test their products against
+  // a threshold raised by that much, and make the next base from one of them.
+  // A rare false alarm only sends the pair to the exact draws.
+  const uint32_t kSlack = 43254u;
+  if (__builtin_expect(threshold >= 0u - kSlack, 0)) return 0;
   register float* clear __asm__("r0") = aux;
   register float zero __asm__("r1") = 0.0f;
   register size_t left __asm__("r2") = limit;
-  register uint32_t factor __asm__("r3") = 1664525u;
-  register uint32_t word __asm__("r4") =
-      (*random_state - 1013904223u) * 0xfee058c5u;
-  register uint32_t term __asm__("r7") = 1013904223u;
-  register uint32_t term_2 __asm__("r9") = 0x47502932u;
+  register uint32_t factor_2 __asm__("r3") = 389569705u;
+  register uint32_t base __asm__("r4") = *random_state * 4276115653u + 2905384840u;
+  register uint32_t factor_3 __asm__("r7") = 2940799637u;
+  register uint32_t next_2 __asm__("r8") = 2270564922u;
+  register uint32_t next_3 __asm__("r9") = 2270555821u;
   __asm__ volatile(
       ".Lpair%=:\n"
-      "r5 = r4 * %[jump]\n"
-      "r5 = r5 + r9 #\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r5, r6) #\n"
       "[r0++=4] = r1\n"
-      "r6 = r5 * r3\n"
-      "r6 = r6 + r7 #\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10) #\n"
       "[r0++=4] = r1\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5) #\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10) #\n"
       "[r0++=4] = r1\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5) #\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10) #\n"
       "[r0++=4] = r1\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 = r6 * %[jump]\n"
-      "r6 += r9\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "r6 *= r3\n"
-      "r6 += r7\n"
-      "r5 = umin(r6, r5)\n"
-      "if (r5 <= %[threshold]) goto .Levent%=\n"
-      "r4 = r6\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10)\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r4 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r4, r10)\n"
+      "r4 = r4 + r9\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10)\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10)\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10)\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10)\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r5 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r5, r10)\n"
+      "r4 = r6 + r8\n"
+      "r6 = r4 * r3\n"
+      "r4 = r4 * r7\n"
+      "r10 = umin(r6, r10)\n"
+      "r10 = umin(r4, r10)\n"
+      "r4 = r4 + r9\n"
+      "if (r10 <= %[threshold]) goto .Levent%=\n"
       "if (--r2 != 0) goto .Lpair%=\n"
       ".Levent%=:\n"
-      : "+r"(clear), "+r"(left), "+r"(word)
-      : "r"(zero), "r"(factor), "r"(term), "r"(term_2),
-        [jump] "r"(0x17385ca9u), [threshold] "r"(threshold)
-      : "r5", "r6", "memory", "cc");
-  *random_state = word * 1664525u + 1013904223u;
+      : "+r"(clear), "+r"(left), "+r"(base)
+      : "r"(zero), "r"(factor_2), "r"(factor_3), "r"(next_2), "r"(next_3),
+        [threshold] "r"(threshold + kSlack)
+      : "r5", "r6", "r10", "memory", "cc");
+  // An impulse leaves the sequence where its pair began, 25 words earlier.
+  *random_state = left ? base * 4011951845u + 2469067326u
+                       : base * 1664525u + 229854744u;
   return limit - left;
 #else
   size_t quiet = 0;

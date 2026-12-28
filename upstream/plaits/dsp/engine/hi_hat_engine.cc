@@ -41,6 +41,7 @@ PLAITS_COLD_INIT_ATTR void HiHatEngine::Init(BufferAllocator* allocator) {
   const bool runs = allocator->free() >= kMaxRunSize * 2 * sizeof(float);
   temp_buffer_ = allocator->Allocate<float>(
       (runs ? kMaxRunSize : kMaxBlockSize) * 2);
+  std::fill(&temp_buffer_[0], &temp_buffer_[runs ? kMaxRunSize : 0], 0.0f);
   // Both hat models consume normalized Plaits controls. -1 is outside that
   // domain, so the first render always computes the coefficients.
   cached_tone_ = -1.0f;
@@ -71,6 +72,25 @@ void HiHatEngine::Render(
     float* aux,
     size_t size,
     bool* already_enveloped) {
+  if (!size) return;
+  // Ring ramps and the shared noise clock both advance in whole blocks.
+  // Handle a partial final block once, without retriggering either hat.
+  if (__builtin_expect(parameters.in_blocks && size % kBlockSize, 0)) {
+    const size_t full = size - size % kBlockSize;
+    EngineParameters tail = parameters;
+    if (full) {
+      RenderRun(parameters, out, aux, full);
+      tail.trigger &= ~TRIGGER_RISING_EDGE;
+    }
+    tail.in_blocks = false;
+    RenderRun(tail, out + full, aux + full, size - full);
+    return;
+  }
+  RenderRun(parameters, out, aux, size);
+}
+
+void HiHatEngine::RenderRun(
+    const EngineParameters& parameters, float* out, float* aux, size_t size) {
   const float f0 = EngineNoteToFrequency(parameters);
   const bool sustain = false;  // Unreachable here; see plaits_config.h.
 
@@ -120,12 +140,17 @@ void HiHatEngine::Render(
       fm1_drum_profile_begin(FM1_DRUM_PROFILE_MAIN, static_cast<uint32_t>(size));
 #endif
   const bool trigger = parameters.trigger & TRIGGER_RISING_EDGE;
+  // On R3 the first hat marks its edges in the scratch buffer, and the second
+  // hat adds to its output. The first hat's filter clears the output of the
+  // second, whose filter clears the scratch buffer for the next call. The kit
+  // does not keep that buffer.
   hi_hat_1_.RenderMetal(
       sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
-      temp_buffer_, temp_buffer_ + size, out, size);
+      temp_buffer_, temp_buffer_ + size, out, size, steady, aux);
   hi_hat_2_.RenderMetal(
       sustain, trigger, parameters.accent, f0, tone, decay, coefficients,
-      temp_buffer_, temp_buffer_ + size, aux, size, parameters.in_blocks);
+      temp_buffer_, temp_buffer_ + size, aux, size, parameters.in_blocks,
+      temp_buffer_);
   // The hats take turns drawing from the random sequence.
   HatNoise noise(f0, parameters.harmonics);
   const size_t block = parameters.in_blocks ? kBlockSize : size;
