@@ -3693,10 +3693,10 @@ const float lut_fold_2[] = {
   -9.971138332e-01, -9.978540078e-01, -9.985815484e-01, -9.992967758e-01,
   -1.000000000e+00, -1.000691521e+00, -1.001371627e+00, -1.001371627e+00,
 };
-// When both pitch tables live in flash, keep the string tuning curve
-// with them to reduce cache conflicts during playback.
+// Keep the tuning curve near both pitch tables when they live in flash.
+// Half-line alignment avoids an extra cache fill on the first Modal block.
 #if defined(__PI32V2__) && defined(FM1_DEVICE) && !FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
-__attribute__((section(".text.plaits_pitch"), aligned(16)))
+__attribute__((section(".text.plaits_pitch"), aligned(32)))
 #endif
 const float lut_stiffness[] = {
   -6.250000000e-02, -5.859375000e-02, -5.468750000e-02, -5.078125000e-02,
