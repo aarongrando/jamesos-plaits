@@ -943,11 +943,15 @@ def _schedule(tc, obj, stem):
         assert names == sections
         r3_loops.verify(checked, result, loops)
 
+    # Then the order of blocks, checked by following every path.
+    import r3_place
+    revised, placed = r3_place.rewrite(revised)
+
     # Last, because it needs the finished loops and packets. It checks each
     # run on its own, and every encoded instruction is read back here.
     import r3_order
     revised, ordered = r3_order.rewrite(revised)
-    if ordered:
+    if placed or ordered:
         temp.write_text(revised)
         assemble(temp, final)
         sections, result = decode(tc, final, revised)
@@ -956,6 +960,6 @@ def _schedule(tc, obj, stem):
     final.replace(obj)
     print(f'R3 Plaits {stem} checked {len(checked)} instructions, '
           f'{count} rescheduled regions, {len(loops)} counted loops, '
-          f'{ordered} reordered runs', flush=True)
+          f'{placed} functions laid out, {ordered} reordered runs', flush=True)
 if __name__ == '__main__':
     schedule(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
