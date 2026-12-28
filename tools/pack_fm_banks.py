@@ -17,21 +17,30 @@ def source_banks():
     for i in range(3):
         body = source.split(f'const uint8_t syx_bank_{i}[] = {{')[1].split('};')[0]
         data = bytes(int(x) for x in body.split(',') if x.strip())
-        if len(data) != COUNT * PATCH:
-            raise ValueError(f'Unexpected size of factory bank {i}')
+        if len(data) != COUNT * PATCH or max(data) > 127:
+            raise ValueError(f'Unexpected data of factory bank {i}')
         yield [data[j:j + PATCH] for j in range(0, len(data), PATCH)]
 
 
 def pack(bank, defaults):
-    # A little-endian byte offset per patch, then 16 mask/literal groups.
+    # High bit first. A zero selects the default. 1111 copies the
+    # corresponding field of the previous operator, within this patch.
     data = bytearray(2 * COUNT)
     for i, patch in enumerate(bank):
         data[2*i:2*i+2] = len(data).to_bytes(2, 'little')
-        for j in range(0, PATCH, 8):
-            group = patch[j:j+8]
-            mask = sum((v != defaults[j+k]) << k for k, v in enumerate(group))
-            data.append(mask)
-            data.extend(v for k, v in enumerate(group) if mask & (1 << k))
+        bits = ''
+        for j, value in enumerate(patch):
+            if value == defaults[j]:
+                bits += '0'
+            elif 17 <= j < 102 and value == patch[j-17]:
+                bits += '1111'
+            elif value < 96:
+                bits += f'1{value:07b}'
+            else:
+                bits += f'1110{value-96:05b}'
+        for start in range(0, len(bits), 8):
+            data.append(int(bits[start:start+8].ljust(8, '0'), 2))
+    data.append(0)  # The last code also has a two-byte window.
     return data
 
 
