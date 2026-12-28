@@ -49,10 +49,218 @@
 #include <algorithm>
 
 #include "plaits/dsp/fm/dx_units.h"
+#include "plaits/dsp/fm/operator.h"
 
 namespace plaits {
 
 namespace fm {
+
+#if FM1_FM_R3_KERNELS
+
+// Voice handles the common linear segment in place. Pitch and operator
+// envelopes share this state and the code that advances other segments.
+template<int num_stages>
+class EnvelopeCore {
+ public:
+  EnvelopeCore() { }
+  ~EnvelopeCore() { }
+
+  enum {
+    NUM_STAGES = num_stages,
+    PREVIOUS_LEVEL = -100
+  };
+
+  // What outlives a patch change. Set() supplies everything else.
+  struct State {
+    float phase;
+    float start;
+    uint8_t stage;
+  };
+
+  inline void Init(float scale) {
+    (void)scale;
+    const State state = { 1.0f, 0.0f, num_stages - 1 };
+    RestoreState(state);
+    for (int i = 0; i < num_stages; ++i) {
+      increment_[i] = 0.001f;
+      level_[i] = 1.0f / float(1 << i);
+    }
+    level_[num_stages - 1] = 0.0f;
+  }
+
+  PLAITS_COLD_INIT_ATTR inline void SaveState(State* dest) const {
+    dest->phase = steady_gate_ == kMoving ? phase_ : 1.0f;
+    dest->start = start_;
+    dest->stage = stage_;
+  }
+
+  // Call Set() before the next update.
+  PLAITS_COLD_INIT_ATTR inline void RestoreState(const State& src) {
+    phase_ = src.phase;
+    start_ = src.start;
+    stage_ = src.stage;
+    steady_gate_ = kMoving;
+    segment_ = UNKNOWN;
+  }
+
+  // Where Voice finds a linear segment.
+  enum Linear {
+    LINEAR_PHASE = 4,
+    LINEAR_FROM = 8,
+    LINEAR_SLOPE = 12
+  };
+
+  __attribute__((always_inline)) inline int32_t phase_bits() const {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+    static_assert(
+        __builtin_offsetof(EnvelopeCore, phase_) == LINEAR_PHASE &&
+        __builtin_offsetof(EnvelopeCore, from_) == LINEAR_FROM &&
+        __builtin_offsetof(EnvelopeCore, slope_) == LINEAR_SLOPE,
+        "layout used by Voice");
+#pragma clang diagnostic pop
+    int32_t bits;
+    __builtin_memcpy(&bits, &phase_, sizeof bits);
+    return bits;
+  }
+
+  // What a block adds to the phase of a linear segment. The sum reaches 1
+  // when there is more to do.
+  inline float Step(bool gate, float rate, float scale) const {
+#pragma clang fp reassociate(off)
+    return segment_ != LINEAR || gate == (stage_ == num_stages - 1)
+        ? 2.0f : increment_[stage_] * rate * scale;
+  }
+
+  // The update for a block, with this step.
+  __attribute__((always_inline)) inline bool RenderLinear(
+      float step, float* value) {
+#pragma clang fp reassociate(off)
+    const float p = phase_ + step;
+    if (__builtin_expect(!(p < 1.0f), 0)) return false;
+    phase_ = p;
+    *value = p * slope_ + from_;
+    return true;
+  }
+
+  // Held at the end of a segment (sustain or fully released).
+  inline bool steady(bool gate) const { return gate == steady_gate_; }
+  inline float resting_level() const { return from_; }
+
+ protected:
+  // Increments are nonnegative and controls bounded.
+  __attribute__((noinline)) float Advance(
+      bool gate, float rate, float scale, float* step, bool reshape) {
+#pragma clang fp reassociate(off)
+    if (gate == steady_gate_) {
+      // Once pinned, the phase cannot fall below 1.
+      phase_ = *step = 0.0f;
+      return from_;
+    }
+    int stage = stage_;
+    float phase = phase_;
+    if (steady_gate_ != kMoving) {
+      phase = 1.0f;
+      steady_gate_ = kMoving;
+      segment_ = UNKNOWN;
+    }
+    if (gate == (stage == num_stages - 1)) {
+      SetSegment(stage, reshape);
+      start_ = value(phase);
+      stage = gate ? 0 : num_stages - 1;
+      phase = 0.0f;
+      segment_ = UNKNOWN;
+    }
+    float increment = increment_[stage] * rate * scale;
+    phase += increment;
+    bool pinned = false;
+    if (phase >= 1.0f) {
+      start_ = PREVIOUS_LEVEL;
+      segment_ = UNKNOWN;
+      pinned = stage >= num_stages - 2;
+      if (pinned) {
+        phase = 1.0f;
+      } else {
+        phase = 0.0f;
+        ++stage;
+        increment = increment_[stage] * rate * scale;
+      }
+    }
+    stage_ = stage;
+    if (segment_ == UNKNOWN) SetSegment(stage, reshape);
+    const float result = value(phase);
+    if (pinned) {
+      // Go on as a flat segment. Its phase is no longer the real one.
+      steady_gate_ = gate;
+      segment_ = LINEAR;
+      from_ = result;
+      slope_ = phase = increment = 0.0f;
+    }
+    phase_ = phase;
+    *step = segment_ == LINEAR ? increment : 2.0f;
+    return result;
+  }
+
+ private:
+  enum Segment { UNKNOWN, LINEAR, RISING };
+
+  __attribute__((noinline)) void SetSegment(int stage, bool reshape) {
+    float from = start_;
+    if (from == PREVIOUS_LEVEL) {
+      from = level_[stage == 0 ? num_stages - 1 : stage - 1];
+    }
+    float to = level_[stage];
+    segment_ = LINEAR;
+    if (reshape && from < to) {
+      from = std::max(6.7f, from);
+      to = std::max(6.7f, to);
+      segment_ = RISING;
+    }
+    from_ = from;
+    slope_ = to - from;
+  }
+
+  inline float value(float phase) const {
+#pragma clang fp reassociate(off)
+    if (segment_ == RISING) phase *= (2.5f - phase) * 0.666667f;
+    return phase * slope_ + from_;
+  }
+
+  uint8_t stage_;
+
+ protected:
+  static constexpr uint8_t kMoving = 2;  // Neither gate state is at rest.
+  // New levels and increments follow.
+  inline void Restart() {
+    if (steady_gate_ != kMoving) phase_ = 1.0f;
+    steady_gate_ = kMoving;
+    segment_ = UNKNOWN;
+  }
+
+ private:
+  uint8_t steady_gate_;
+  uint8_t segment_;
+  float phase_;
+  float from_;
+  float slope_;
+  float start_;
+
+ protected:
+  float increment_[num_stages];
+  float level_[num_stages];
+
+  DISALLOW_COPY_AND_ASSIGN(EnvelopeCore);
+};
+
+template<int num_stages=4, bool reshape_ascending_segments=false>
+class Envelope : public EnvelopeCore<num_stages> {
+ public:
+  inline float Render(bool gate, float rate, float scale, float* step) {
+    return this->Advance(gate, rate, scale, step, reshape_ascending_segments);
+  }
+};
+
+#else
 
 template<int num_stages=4, bool reshape_ascending_segments=false>
 class Envelope {
@@ -82,7 +290,6 @@ class Envelope {
     }
     level_[num_stages - 1] = 0.0f;
     steady_gate_ = kMoving;
-    linear_release_ = false;
   }
 
   // What outlives a patch change. Set() supplies everything else.
@@ -104,15 +311,13 @@ class Envelope {
     start_ = src.start;
     stage_ = src.stage;
     steady_gate_ = kMoving;
-    linear_release_ = false;
   }
 
   // Directly copy the variables.
   void Set(const float increment[num_stages], const float level[num_stages]) {
     std::copy(&increment[0], &increment[num_stages], &increment_[0]);
     std::copy(&level[0], &level[num_stages], &level_[0]);
-    steady_gate_ = kMoving;
-    linear_release_ = false;
+    Restart();
   }
   
   inline float RenderAtSample(float t, const float gate_duration) {
@@ -145,66 +350,17 @@ class Envelope {
     return value(stage, t * increment_[stage], PREVIOUS_LEVEL);
   }
   
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  // Voice reads an envelope in its linear release directly, along with its
-  // other controls. The first word holds stage_, steady_gate_ and then
-  // linear_release_.
-  enum LinearRelease {
-    LINEAR_RELEASE_FLAG = 0x10000,
-    LINEAR_RELEASE_PHASE = 4,
-    LINEAR_RELEASE_START = 8,
-    LINEAR_RELEASE_SLOPE = 12
-  };
-
-  __attribute__((always_inline)) inline int32_t phase_bits() const {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Winvalid-offsetof"
-    static_assert(
-        __builtin_offsetof(Envelope, steady_gate_) == 1 &&
-        __builtin_offsetof(Envelope, linear_release_) == 2 &&
-        __builtin_offsetof(Envelope, phase_) == LINEAR_RELEASE_PHASE &&
-        __builtin_offsetof(Envelope, start_) == LINEAR_RELEASE_START &&
-        __builtin_offsetof(Envelope, cached_value_) == LINEAR_RELEASE_SLOPE &&
-        sizeof(bool) == 1, "layout used by Voice");
-#pragma clang diagnostic pop
-    int32_t bits;
-    __builtin_memcpy(&bits, &phase_, sizeof bits);
-    return bits;
-  }
-
-  inline float release_increment() const {
-    return increment_[num_stages - 1];
-  }
-
-  // Render<true>() after excluding a steady gate or continuing linear release.
-  __attribute__((always_inline)) inline float RenderMoving(
-      bool gate, float rate, float ad_scale, float release_scale) {
-    return Advance(gate, rate, ad_scale, release_scale);
-  }
-#endif
 
   inline float Render(bool gate) {
     return Render(gate, 1.0f, 1.0f, 1.0f);
   }
   
   template<bool forward = false>
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  __attribute__((always_inline))
-#endif
   inline float Render(
       bool gate,
       float rate,
       float ad_scale,
       float release_scale) {
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    if (__builtin_expect(!gate && linear_release_, 1)) {
-      const float p = phase_ + increment_[num_stages - 1] * rate * release_scale;
-      if (__builtin_expect(p < 1.0f, 1)) {
-        phase_ = p;
-        return p * cached_value_ + start_;
-      }
-    }
-#endif
     // Held at the end of a segment (sustain or fully released): the phase is
     // pinned at 1.0 and value() is constant, so skip the stage logic. The phase
     // update is evaluated exactly as below; anything else takes the full path
@@ -219,20 +375,10 @@ class Envelope {
         return cached_value_;
       }
     }
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    // Keep the registers of the moving stages out of the caller's loop.
-    if (forward) return Advance(gate, rate, ad_scale, release_scale);
-#endif
     return AdvanceInline(gate, rate, ad_scale, release_scale);
   }
 
  private:
-#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-  __attribute__((noinline)) float Advance(
-      bool gate, float rate, float ad_scale, float release_scale) {
-    return AdvanceInline(gate, rate, ad_scale, release_scale);
-  }
-#endif
 
   __attribute__((always_inline)) inline float AdvanceInline(
       bool gate, float rate, float ad_scale, float release_scale) {
@@ -265,12 +411,7 @@ class Envelope {
     const bool steady = stage_ >= num_stages - 2 && phase_ == 1.0f && \
         start_ == PREVIOUS_LEVEL;
     steady_gate_ = steady ? gate : kMoving;
-    // An explicit start excludes a steady segment. Pitch releases are
-    // always linear. Operator releases are linear only when falling or
-    // flat. Reuse the cache for their slope until the stage or patch changes.
-    linear_release_ = stage_ == num_stages - 1 && start_ != PREVIOUS_LEVEL &&
-        (!reshape_ascending_segments || start_ >= level_[num_stages - 1]);
-    cached_value_ = linear_release_ ? level_[num_stages - 1] - start_ : result;
+    cached_value_ = result;
     return result;
   }
   
@@ -295,9 +436,10 @@ class Envelope {
   uint8_t stage_;
   
  protected:
+  inline void Restart() { steady_gate_ = kMoving; }
+
   static constexpr uint8_t kMoving = 2;  // Neither gate state is cached.
   uint8_t steady_gate_;
-  bool linear_release_;
   
  private:
   float phase_;
@@ -310,6 +452,8 @@ class Envelope {
   
   DISALLOW_COPY_AND_ASSIGN(Envelope);
 };
+
+#endif
 
 class OperatorEnvelope : public Envelope<4, true> {
  public:
@@ -351,8 +495,7 @@ class OperatorEnvelope : public Envelope<4, true> {
       }
       increment_[i] = increment * scale;
     }
-    steady_gate_ = kMoving;
-    linear_release_ = false;
+    Restart();
   }
 };
 
@@ -377,8 +520,7 @@ class PitchEnvelope : public Envelope<4, false> {
       }
       increment_[i] = increment * scale;
     }
-    steady_gate_ = kMoving;
-    linear_release_ = false;
+    Restart();
   }
 };
 

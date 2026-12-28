@@ -74,10 +74,12 @@ inline float Pow2Fast(float x) {
   int32_t x_integral;
   __asm__("%0 = ftoi(%1) (floor)" : "=r"(x_integral) : "r"(x));
 #else
-  int32_t x_integral = static_cast<int32_t>(x);
-  if (x < 0.0f) {
-    --x_integral;
-  }
+  // An unsynced LFO can carry a large phase into an external patch after
+  // a long idle period. Match the R3 floor conversion at either integer
+  // limit, without casting an out-of-range float on the host.
+  const int32_t x_integral = x >= 2147483648.0f ? INT32_MAX
+      : x <= -2147483648.0f ? INT32_MIN
+      : x == x ? static_cast<int32_t>(__builtin_floorf(x)) : 0;
 #endif
   x -= static_cast<float>(x_integral);
 
@@ -88,9 +90,9 @@ inline float Pow2Fast(float x) {
   } else if (order == 3) {
     r.f = 1.0f + x * (0.6958f + x * (0.2251f + x * 0.0791f));
   }
-  // Multiplication preserves the intended fixed-point offset while avoiding
-  // undefined behavior when x_integral is negative.
-  r.w += x_integral * (1 << 23);
+  // The R3 exponent adjustment wraps in a 32-bit word.
+  r.w = static_cast<int32_t>(static_cast<uint32_t>(r.w) +
+      (static_cast<uint32_t>(x_integral) << 23));
   return r.f;
 }
 

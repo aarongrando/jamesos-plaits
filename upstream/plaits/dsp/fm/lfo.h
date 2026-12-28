@@ -135,6 +135,41 @@ class Lfo {
     }
   }
 
+  // Without any depth, the delay is not heard. Reset() starts it afresh
+  // before Set() can change the depth.
+  inline bool has_depth() const {
+    return pitch_mod_depth_ != 0.0f || amp_mod_depth_ != 0.0f;
+  }
+
+  // Advance only the phase, by several blocks. When two LFOs run, they draw
+  // their random numbers in turn.
+  static __attribute__((always_inline)) inline void AdvancePhases(
+      Lfo* a, Lfo* b, float scale, size_t size, size_t total) {
+    const float step_a = scale * a->frequency_;
+    if (a == b) {
+      float phase = a->phase_;
+      do {
+        phase += step_a;
+        if (__builtin_expect(phase >= 1.0f, 0)) {
+          a->phase_ = phase;
+          a->Wrap();
+          phase = a->phase_;
+        }
+        total -= size;
+      } while (total);
+      a->phase_ = phase;
+      return;
+    }
+    const float step_b = scale * b->frequency_;
+    do {
+      a->phase_ += step_a;
+      if (__builtin_expect(a->phase_ >= 1.0f, 0)) a->Wrap();
+      b->phase_ += step_b;
+      if (__builtin_expect(b->phase_ >= 1.0f, 0)) b->Wrap();
+      total -= size;
+    } while (total);
+  }
+
   inline void Evaluate() {
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     // value_ is consumed only by pitch_mod and amp_mod. The shared

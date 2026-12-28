@@ -68,21 +68,28 @@ class Voice {
   ~Voice() { }
 
 #if FM1_FM_R3_KERNELS
-  // What consecutive blocks of one Render() call share. The note, the gate
-  // and the macro controls hold for the whole call, so only the envelopes
-  // and a moving pitch need new work. Clear ready before the first block,
-  // and before a block of another size.
+ private:
+  // What consecutive blocks share while the note, the gate, the macro
+  // controls and the size hold. Only the envelopes and a moving pitch need
+  // new work. Call Invalidate() when anything else changes.
+  struct OperatorControl;
   struct BlockCache {
-    // Four arrays at a fixed distance from each other, for one pointer.
-    float release_step[num_operators];
-    float level_offset[num_operators];
-    float targets[kAmplitudeTarget + num_operators];
     RenderContext context;
     const RenderCall* calls;
+    const RenderCall* last_calls;  // For the last block before other work.
+    RenderCall direct[num_operators];
     float envelope_scale;
     float pitch_mod;
+    float pitch_step;
+    OperatorControl* moving;
     bool ready;
+    bool relink;  // Another set of envelopes moves from the next block on.
   };
+
+ public:
+  inline void Invalidate() { cache_.ready = false; }
+  // The number of samples of the blocks prepared for.
+  inline size_t block_size() const { return cache_.context.size; }
 #endif
   
   struct Parameters {
@@ -122,6 +129,10 @@ class Voice {
     scaling_dirty_ = true;
     
     dirty_ = true;
+#if FM1_FM_R3_KERNELS
+    cache_.ready = false;
+    cache_.context.size = 0;
+#endif
   }
   
   // What outlives a patch change. Setup() derives everything else.
@@ -163,11 +174,17 @@ class Voice {
     patch_ = NULL;
     scaling_dirty_ = true;
     dirty_ = true;
+#if FM1_FM_R3_KERNELS
+    cache_.ready = false;
+#endif
   }
 
   inline void SetPatch(const Patch* patch) {
     patch_ = patch;
     dirty_ = true;
+#if FM1_FM_R3_KERNELS
+    cache_.ready = false;
+#endif
   }
   
   // Pre-compute everything that can be pre-computed once a patch is loaded:
@@ -217,6 +234,7 @@ class Voice {
           AmpModSensitivity(op.amp_mod_sensitivity);
 #if FM1_FM_R3_KERNELS
       control_[i].level_mod = Unmodulated();
+      control_[i].target = &targets_[2 * i + 1];
       modulated |= control_[i].amp_mod_sensitivity != 0.0f;
 #endif
       control_[i].brightness_mask =
@@ -225,22 +243,13 @@ class Voice {
     scaling_dirty_ = true;
 #if FM1_FM_R3_KERNELS
     level_modulated_ = modulated;
+    cache_.relink = true;
 #endif
     dirty_ = false;
     return true;
   }
   
-#if FM1_FM_R3_KERNELS
-  // The three buses follow each other.
-  inline void Render(
-      const Parameters& parameters,
-      float* temp,
-      size_t size) {
-    BlockCache cache;
-    cache.ready = false;
-    RenderCached<false>(parameters, temp, size, &cache);
-  }
-#else
+#if !FM1_FM_R3_KERNELS
   inline void Render(
       const Parameters& parameters,
       float* temp,
@@ -260,16 +269,12 @@ class Voice {
   }
 #endif
 
-#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH || FM1_FM_R3_KERNELS
   /* Only SixOp's own allocator supplies the disjoint scratch contract. */
   __attribute__((always_inline)) inline void RenderSixOp(
-      const Parameters& parameters, float* temp, size_t size
+      const Parameters& parameters, float* temp, size_t size, bool last) {
 #if FM1_FM_R3_KERNELS
-      , BlockCache* cache
-#endif
-      ) {
-#if FM1_FM_R3_KERNELS
-    RenderCached<true>(parameters, temp, size, cache);
+    RenderCached<true>(parameters, temp, size, last);
 #else
     float* buffers[4] = { temp, temp + size, temp + 2 * size, temp + 2 * size };
     RenderBlock<true, true>(parameters, buffers, size);
@@ -307,20 +312,30 @@ class Voice {
   }
 
   // Everything that holds from one block to the next, up to the pitch.
-  __attribute__((always_inline)) inline void Prepare(
-      const Parameters& parameters, size_t size,
-      BlockCache* cache) {
+  __attribute__((noinline)) bool Prepare(
+      const Parameters& parameters, size_t size) {
+    if (dirty_ && Setup()) {
+      // This prevents a CPU overrun, since there is not enough CPU to perform
+      // both a patch setup and a full render in the time alloted for
+      // a render. As a drawback, this causes a 0.5ms blank before a new
+      // patch starts playing. But this is a clean blank, as opposed to a
+      // glitchy overrun.
+      return false;
+    }
+    if (!size) return false;
+    BlockCache* const cache = &cache_;
     const float envelope_rate = float(size);
     // A true gate always advances an attack or decay stage. Releasing
     // first selects the last stage, so only one rate is used per block.
-    const float envelope_scale = parameters.gate
-        ? Pow2Fast<1>((0.5f - parameters.envelope_control) * 8.0f)
-        : Pow2Fast<1>(-__builtin_fabsf(parameters.envelope_control - 0.3f) * 8.0f);
+    const float envelope_scale = Pow2Fast<1>(8.0f * (parameters.gate
+        ? 0.5f - parameters.envelope_control
+        : -__builtin_fabsf(parameters.envelope_control - 0.3f)));
     cache->envelope_scale = envelope_scale;
 
     // Sample the note and velocity (used for scaling) only when a trigger
     // is received.
     const bool note_on = parameters.gate & !gate_;
+    if (gate_ != parameters.gate) cache_.relink = true;
     gate_ = parameters.gate;
     if (__builtin_expect(note_on, 0)) {
       const float velocity = NormalizeVelocity(parameters.velocity);
@@ -371,20 +386,25 @@ class Voice {
     {
       // Keep the order of the envelope's own products.
 #pragma clang fp reassociate(off)
-      const OperatorControl* c = control_;
-      float* step = cache->release_step;
+      OperatorControl* c = control_;
 #pragma clang loop unroll(disable)
       do {
         const uint32_t masked = brightness_bits & c->brightness_mask;
         float brightness;
         __builtin_memcpy(&brightness, &masked, sizeof brightness);
-        step[num_operators] =
+        c->offset =
             FiniteMin(c->key_offset + brightness, c->headroom);
         const float rate = envelope_rate * c->rate;
-        *step++ = c->envelope.release_increment() * rate * envelope_scale;
+        c->step = c->envelope.Step(parameters.gate, rate, envelope_scale);
         ++c;
       } while (c != control_ + num_operators);
+      cache->pitch_step = pitch_envelope_.Step(
+          parameters.gate, envelope_rate, envelope_scale);
     }
+    SetResting(parameters.gate, false, 0.0f);
+    // No sum has these bits, so the first block sets the pitch.
+    const uint32_t none = 0x7fffffffu;
+    __builtin_memcpy(&cache->pitch_mod, &none, sizeof none);
 
     // A depth of 0 is marked by a negative zero, which also drops any
     // feedback. Its shortcut reads the last two samples back.
@@ -399,8 +419,98 @@ class Voice {
     context->size = size;
     context->last_group = 4 * (int32_t(size) - kRenderGroup);
     context->pairs = fm1_sine_pairs;
-    cache->calls = &algorithms_->render_call(patch_->algorithm, 0);
-    context->end = cache->calls + num_operators;
+    const RenderCall* const calls =
+        &algorithms_->render_call(patch_->algorithm, 0);
+    cache->calls = cache->last_calls = calls;
+    if (FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH && scale_bits == 0x80000000u) {
+      // An operator without feedback only has to leave its last two samples
+      // to a later patch. Up to the last block, use the plain renderer.
+      cache->calls = cache->direct;
+#pragma clang loop unroll(disable)
+      for (int i = 0; i < num_operators; ++i) {
+        RenderCall call = calls[i];
+        if (call.render_fn == &RenderOperators<1, 0, false>) {
+          call.render_fn = &RenderOperators<1, -1, false>;
+        }
+        cache->direct[i] = call;
+      }
+    }
+    cache->ready = true;
+    return true;
+  }
+
+  // Link the operators whose envelope moves.
+  __attribute__((noinline)) void Link(bool gate) {
+    OperatorControl* first = NULL;
+    OperatorControl* last = NULL;
+    OperatorControl* c = control_ + num_operators;
+#pragma clang loop unroll(disable)
+    do {
+      --c;
+      if (!c->envelope.steady(gate)) {
+        if (!first) last = c;
+        c->next = first;
+        first = c;
+      }
+    } while (c != control_);
+    if (last) last->next = first;
+    cache_.moving = first;
+    cache_.relink = false;
+  }
+
+  // After a change of the controls or the modulation, set the amplitudes of
+  // the operators whose envelope rests. SetLevels() has the same steps.
+  __attribute__((noinline)) void SetResting(
+      bool gate, bool modulate, float amp_mod) {
+#pragma clang fp reassociate(off)
+    OperatorControl* next = control_;
+    const OperatorControl* const end = next + num_operators;
+#pragma clang loop unroll(disable)
+    do {
+      OperatorControl* const c = next++;
+      // One loop for both, not a copy of it for each. Step the pointer.
+      __asm__("" : "+r"(modulate), "+r"(next));
+      if (modulate) {
+        const float sensitivity = c->amp_mod_sensitivity;
+        if (sensitivity == 0.0f) continue;
+        // At zero depth this is Unmodulated().
+        c->level_mod = 1.0f -
+            Pow2Fast<2>(6.4f * (sensitivity * amp_mod - 1.0f));
+      }
+      if (!c->envelope.steady(gate)) continue;
+      float level = (c->envelope.resting_level() + c->offset) * c->level_mod;
+      level += -14.0f;
+      int32_t octave;
+      __asm__("%0 = ftoi(%1) (floor)" : "=r"(octave) : "r"(level));
+      level -= float(octave);
+      float x = level * (0.3435f * kOperatorScale);
+      x += 0.6565f * kOperatorScale;
+      x *= level;
+      x += kOperatorScale;
+      int32_t bits;
+      __builtin_memcpy(&bits, &x, sizeof bits);
+      bits = static_cast<int32_t>(static_cast<uint32_t>(bits) +
+          (static_cast<uint32_t>(octave) << 23));
+      constexpr int32_t limit = kOperatorLimitBits;
+      if (bits > limit) bits = limit;
+      __builtin_memcpy(c->target, &bits, sizeof bits);
+    } while (next != end);
+  }
+
+  // An envelope which is not in the middle of a linear segment.
+  __attribute__((noinline)) float RenderPitch(bool gate) {
+    return pitch_envelope_.Render(
+        gate, float(cache_.context.size), cache_.envelope_scale,
+        &cache_.pitch_step);
+  }
+
+  // Keep the registers of the moving stages out of the caller's loop.
+  __attribute__((noinline)) float RenderLevel(OperatorControl* c, bool gate) {
+    const float level = c->envelope.Render(
+        gate, float(cache_.context.size) * c->rate, cache_.envelope_scale,
+        &c->step);
+    if (c->envelope.steady(gate)) cache_.relink = true;
+    return level;
   }
 
   // Phase increments of all operators:
@@ -410,7 +520,9 @@ class Voice {
   // opposite signs, and the limit is positive, so signed comparisons of the
   // float words select the same values.
   __attribute__((always_inline)) inline void SetPitch(
-      const Parameters& parameters, float pitch_mod, float* target) {
+      const Parameters& parameters, float pitch_mod) {
+    cache_.pitch_mod = pitch_mod;
+    float* target = targets_;
     const float semitones = parameters.note - 9.0f + pitch_mod * 12.0f;
     const float f0 = a0_ * (
         __builtin_expect(__builtin_fabsf(semitones) <= 120.0f, 1)
@@ -431,9 +543,9 @@ class Voice {
       "%[x] = smin(%[x], %[limit])\n\t" \
       "%[x] = ftou(%[x]) (trunc)\n\t"
       __asm__(FM1_R3_PITCH("")
-              "[%[target]++=4] = %[x]\n\t"
+              "[%[target]++=8] = %[x]\n\t"
               FM1_R3_PITCH("")
-              "[%[target]++=4] = %[x]"
+              "[%[target]++=8] = %[x]"
           : [x] "=&w"(x), [r] "+&w"(ratio), [c] "+&w"(c),
             [target] "+&w"(target)
           : [f0] "r"(f0), [limit] "r"(0.5f * kFrequencyScale),
@@ -441,16 +553,6 @@ class Voice {
           : "memory", "cc");
 #undef FM1_R3_PITCH
     } while (c != end);
-  }
-
-  __attribute__((noinline)) void SetLevelModulation(float amp_mod) {
-#pragma clang loop unroll(disable)
-    for (int i = 0; i < num_operators; ++i) {
-      const float sensitivity = control_[i].amp_mod_sensitivity;
-      control_[i].level_mod = sensitivity == 0.0f || amp_mod == 0.0f
-          ? Unmodulated()
-          : 1.0f - Pow2Fast<2>(6.4f * (sensitivity * amp_mod - 1.0f));
-    }
   }
 
   // Advance all envelopes and convert their levels to amplitudes:
@@ -464,181 +566,155 @@ class Voice {
   // Together these leave even a silent envelope above -93.
   //
   // R3 can issue a short load or store beside an arithmetic instruction.
-  // Load the next operator's envelope while converting this one's level.
-  // This reads past the last operator, within this object and the cache.
-  template<bool forward>
-  __attribute__((always_inline)) inline void SetLevels(
-      bool gate, float envelope_rate, float envelope_scale, float* targets) {
+  // Load the next operator's envelope while converting this one's level. The
+  // last one loads those of the first again.
+  __attribute__((always_inline)) inline void SetLevels(bool gate) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Winvalid-offsetof"
     constexpr int kEnvelope = __builtin_offsetof(OperatorControl, envelope);
-    static_assert(kEnvelope + OperatorEnvelope::LINEAR_RELEASE_SLOPE < 64,
+    static_assert(kEnvelope + OperatorEnvelope::LINEAR_SLOPE < 64,
                   "within reach of a short load");
-    static_assert(
-        __builtin_offsetof(Voice, control_) + sizeof(control_) +
-        kEnvelope + OperatorEnvelope::LINEAR_RELEASE_SLOPE + 4 <=
-        sizeof(Voice) + sizeof(Parameters), "reads past the last operator");
-    static_assert(
-        __builtin_offsetof(BlockCache, targets) == 8 * num_operators &&
-        num_operators == kAmplitudeTarget && kAmplitudeTarget == 6,
-        "offsets used by the assembly");
-#pragma clang diagnostic pop
-    static_assert(OperatorEnvelope::LINEAR_RELEASE_FLAG == 1 << 16, "bit");
-    uint32_t released = !gate;
-    __asm__("" : "+r"(released));  // Shift it without a branch.
-    const uint32_t linear_release = released << 16;
-    const uint32_t steady_gate = uint32_t(gate) << 8;
+#define FM1_R3_CONTROLS \
+        [phase] "i"(kEnvelope + OperatorEnvelope::LINEAR_PHASE), \
+        [start] "i"(kEnvelope + OperatorEnvelope::LINEAR_FROM), \
+        [slope] "i"(kEnvelope + OperatorEnvelope::LINEAR_SLOPE), \
+        [step] "i"(__builtin_offsetof(OperatorControl, step)), \
+        [offset] "i"(__builtin_offsetof(OperatorControl, offset)), \
+        [mod] "i"(__builtin_offsetof(OperatorControl, level_mod)), \
+        [target] "i"(__builtin_offsetof(OperatorControl, target)), \
+        [next] "i"(__builtin_offsetof(OperatorControl, next))
     // The registers of the asm statements. Without them the compiler spills
     // most of these around the calls, which are rare. The call keeps r4 to
     // r7, and returns its level in r0.
-    register OperatorControl* c __asm__("r4") = control_;
-    float* target = targets;
+    OperatorControl* const first = cache_.moving;
+    register OperatorControl* c __asm__("r4") = first;
     register float offset __asm__("r6");
     register int32_t phase __asm__("r7");
     register float level __asm__("r0");
     register float start __asm__("r1");
     register float slope __asm__("r2");
-    register uint32_t flags __asm__("r3");
-    const OperatorControl* const end = c + num_operators;
     // Produce the constants once. The compiler would do so in each step.
     float bias = -14.0f, c2 = 0.3435f * kOperatorScale;
     float c1 = 0.6565f * kOperatorScale, one = kOperatorScale;
     float four = 4.0f * kOperatorScale;
     __asm__("" : "+r"(bias), "+r"(c2), "+r"(c1), "+r"(one), "+r"(four));
-#define FM1_R3_ENVELOPE \
-        [flags] "i"(kEnvelope), \
-        [phase] "i"(kEnvelope + OperatorEnvelope::LINEAR_RELEASE_PHASE), \
-        [start] "i"(kEnvelope + OperatorEnvelope::LINEAR_RELEASE_START), \
-        [slope] "i"(kEnvelope + OperatorEnvelope::LINEAR_RELEASE_SLOPE)
     __asm__(
         "%[p] = [%[c]+%[phase]]\n\t"
-        "%[o] = [%[target]+-48]\n\t"
+        "%[o] = [%[c]+%[step]]\n\t"
         "%[s] = [%[c]+%[slope]]\n\t"
-        "%[f] = [%[c]+%[flags]]\n\t"
         "%[p] = %[p] + %[o] (f)  #\n\t"
         "%[b] = [%[c]+%[start]]"
         : [p] "=&w"(phase), [o] "=&w"(offset), [s] "=&w"(slope),
-          [f] "=&w"(flags), [b] "=&w"(start)
-        : [c] "w"(c), [target] "w"(target), FM1_R3_ENVELOPE
-        : "memory", "cc");
+          [b] "=&w"(start)
+        : [c] "w"(c), FM1_R3_CONTROLS : "memory", "cc");
     const auto set_level = [&]() __attribute__((always_inline)) {
-      // Assume a linear release, by far the most common state.
+      // Assume a linear segment, by far the most common state. The phase is
+      // nonnegative: compare its bits to 1.0f.
       __asm__(
           "%[l] = %[p] * %[s] (f)  #\n\t"
-          "%[o] = [%[target]+-24]\n\t"
-          "%[l] = %[l] + %[b] (f)"
-          : [l] "=&w"(level), [o] "=&w"(offset)
-          : [p] "w"(phase), [s] "w"(slope), [b] "w"(start),
-            [target] "w"(target)
+          "%[o] = [%[c]+%[offset]]\n\t"
+          "%[l] = %[l] + %[b] (f)  #\n\t"
+          "%[s] = [%[c]+%[mod]]"
+          : [l] "=&w"(level), [s] "+&w"(slope), [o] "=&w"(offset)
+          : [p] "w"(phase), [b] "w"(start), [c] "w"(c), FM1_R3_CONTROLS
           : "memory", "cc");
-      // The phase is nonnegative: compare its bits to 1.0f.
-      if (__builtin_expect((flags & linear_release) == 0, 0) ||
-          __builtin_expect(phase >= 0x3f800000, 0)) {
-        if (forward && (flags & 0xff00u) == steady_gate) {
-          // The gate still holds the same pinned endpoint.
-          level = slope;
-        } else {
-          const float rate = envelope_rate * c->rate;
-          level = forward
-              ? c->envelope.RenderMoving(
-                    gate, rate, envelope_scale, envelope_scale)
-              : c->envelope.template Render<false>(
-                    gate, rate, envelope_scale, envelope_scale);
-        }
+      if (__builtin_expect(phase >= 0x3f800000, 0)) {
+        level = RenderLevel(c, gate);
         // The common path writes the phase.
         phase = c->envelope.phase_bits();
+        slope = c->level_mod;
       }
+  register uint32_t* target __asm__("r3");
+      register int32_t octave __asm__("r5");
       __asm__(
           "%[l] = %[l] + %[o] (f)  #\n\t"
-          "%[s] = [%[c]+%[mod]]\n\t"
-          "%[target] = %[target] + 4  #\n\t"
           "[%[c]+%[phase]] = %[p]\n\t"
-          "%[l] = %[l] * %[s] (f)\n\t"
-          "%[c] = %[c] + %[size]\n\t"
-          "%[l] = %[l] + %[bias] (f)  #\n\t"
-          "%[o] = [%[target]+-48]\n\t"
-          "%[b] = ftoi(%[l]) (floor)  #\n\t"
-          "%[p] = [%[c]+%[phase]]\n\t"
-          "%[s] = itof(%[b])\n\t"
-          "%[l] = %[l] - %[s] (f)\n\t"
-          "%[s] = %[l] * %[c2] (f)\n\t"
-          "%[s] = %[s] + %[c1] (f)\n\t"
           "%[l] = %[l] * %[s] (f)  #\n\t"
-          "%[f] = [%[c]+%[flags]]\n\t"
-          "%[l] = %[l] + %[one] (f)  #\n\t"
+          "%[t] = [%[c]+%[target]]\n\t"
+          "%[l] = %[l] + %[bias] (f)  #\n\t"
+          "%[c] = [%[c]+%[next]]\n\t"
+          "%[i] = ftoi(%[l]) (floor)\n\t"
+          "%[s] = itof(%[i])\n\t"
+          "%[l] = %[l] - %[s] (f)\n\t"
+          "%[s] = %[l] * %[c2] (f)  #\n\t"
+          "%[p] = [%[c]+%[phase]]\n\t"
+          "%[s] = %[s] + %[c1] (f)  #\n\t"
+          "%[o] = [%[c]+%[step]]\n\t"
+          "%[l] = %[l] * %[s] (f)  #\n\t"
           "%[s] = [%[c]+%[slope]]\n\t"
-          "%[b] = %[b] << 23\n\t"
-          "%[l] = %[b] + %[l]\n\t"
-          "%[l] = smin(%[l], %[four])  #\n\t"
+          "%[l] = %[l] + %[one] (f)  #\n\t"
           "%[b] = [%[c]+%[start]]\n\t"
+          "%[i] = %[i] << 23\n\t"
+          "%[l] = %[i] + %[l]\n\t"
+          "%[l] = smin(%[l], %[four])\n\t"
           "%[p] = %[p] + %[o] (f)  #\n\t"
-          "[%[target]+20] = %[l]"
+          "[%[t]+0] = %[l]"
           : [l] "+&w"(level), [o] "+&w"(offset), [p] "+&w"(phase),
-            [s] "=&w"(slope), [b] "=&w"(start), [f] "=&w"(flags),
-            [c] "+&w"(c), [target] "+&w"(target)
+            [s] "+&w"(slope), [b] "=&w"(start), [t] "=&w"(target),
+            [i] "=&w"(octave), [c] "+&w"(c)
           : [bias] "r"(bias), [c2] "r"(c2), [c1] "r"(c1), [one] "r"(one),
-            [four] "r"(four),
-            [mod] "i"(__builtin_offsetof(OperatorControl, level_mod)),
-            [size] "i"(sizeof(OperatorControl)), FM1_R3_ENVELOPE
+            [four] "r"(four), FM1_R3_CONTROLS
           : "memory", "cc");
     };
-#undef FM1_R3_ENVELOPE
-    static_assert(num_operators % 2 == 0, "two operators per iteration");
+#undef FM1_R3_CONTROLS
+#pragma clang diagnostic pop
     do {
       set_level();
+      if (__builtin_expect(c == first, 0)) break;
       set_level();
-    } while (c != end);
+    } while (c != first);
   }
 
-  // Keep the allocator contract known when compiling the SixOp path.
-  // The general entry point still takes the caller's disjointness flag.
-  // Only SixOpEngine supplies bounded keyboard and envelope controls.
-  // A generic caller can have disjoint buffers and still need the full
-  // envelope update for a negative rate.
+  // Only SixOpEngine calls this, with bounded keyboard and envelope controls:
+  // no rate is negative. Without last, another block with the same patch
+  // must follow before anything reads the feedback state.
   template<bool forward>
   __attribute__((always_inline)) inline void RenderCached(
       const Parameters& parameters,
       float* buses,
       size_t size,
-      BlockCache* cache) {
-    if (__builtin_expect(dirty_, 0) && Setup()) {
-      // This prevents a CPU overrun, since there is not enough CPU to perform
-      // both a patch setup and a full render in the time alloted for
-      // a render. As a drawback, this causes a 0.5ms blank before a new
-      // patch starts playing. But this is a clean blank, as opposed to a
-      // glitchy overrun.
+      bool last) {
+#pragma clang fp reassociate(off)
+    static_assert(forward, "R3 has no other caller");
+    if (__builtin_expect(!cache_.ready, 0) && !Prepare(parameters, size)) {
       return;
     }
-    if (__builtin_expect(!size, 0)) return;
-    const bool fresh = !cache->ready;
-    if (__builtin_expect(fresh, 0)) {
-      Prepare(parameters, size, cache);
-      cache->ready = true;
-    }
-    const float envelope_rate = float(size);
-    const float envelope_scale = cache->envelope_scale;
-
     // Apply LFO and pitch envelope modulations.
-    const float pitch_mod = pitch_envelope_.Render<forward>(
-        parameters.gate, envelope_rate, envelope_scale, envelope_scale) +
-        parameters.pitch_mod;
+    float pitch_mod;
+    if (__builtin_expect(!pitch_envelope_.RenderLinear(
+            cache_.pitch_step, &pitch_mod), 0)) {
+      pitch_mod = RenderPitch(parameters.gate);
+    }
+    pitch_mod += parameters.pitch_mod;
     uint32_t pitch_bits, old_pitch_bits;
     __builtin_memcpy(&pitch_bits, &pitch_mod, sizeof pitch_bits);
-    __builtin_memcpy(&old_pitch_bits, &cache->pitch_mod, sizeof old_pitch_bits);
-    if (fresh || pitch_bits != old_pitch_bits) {
-      cache->pitch_mod = pitch_mod;
-      SetPitch(parameters, pitch_mod, cache->targets);
+    __builtin_memcpy(&old_pitch_bits, &cache_.pitch_mod, sizeof old_pitch_bits);
+    if (__builtin_expect(pitch_bits != old_pitch_bits, 0)) {
+      SetPitch(parameters, pitch_mod);
     }
-    if (__builtin_expect(level_modulated_, 0)) {
-      SetLevelModulation(parameters.amp_mod);
+    // Without any modulation the levels stay as they are.
+    if (__builtin_expect(level_modulated_ != 0, 0) &&
+        (parameters.amp_mod != 0.0f || level_modulated_ == 2)) {
+      level_modulated_ = parameters.amp_mod != 0.0f ? 2 : 1;
+      SetResting(parameters.gate, true, parameters.amp_mod);
     }
-    SetLevels<forward>(
-        parameters.gate, envelope_rate, envelope_scale, cache->targets);
+    if (__builtin_expect(cache_.relink, 0)) Link(parameters.gate);
+    if (__builtin_expect(cache_.moving != NULL, 1)) SetLevels(parameters.gate);
 
-    cache->context.bus[0] = buses;
-    cache->context.bus[1] = buses + size;
-    cache->context.bus[2] = buses + 2 * size;
-    RenderCalls(operator_, cache->targets, cache->calls, &cache->context);
+    RenderContext* const context = &cache_.context;
+    context->bus[0] = buses;
+    context->bus[1] = buses + size;
+    context->bus[2] = buses + 2 * size;
+    #pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+    static_assert(__builtin_offsetof(Voice, targets_) ==
+        __builtin_offsetof(Voice, operator_) + kTargetOffset,
+        "layout used by the renderers");
+#pragma clang diagnostic pop
+    const RenderCall* const calls =
+        __builtin_expect(last, 0) ? cache_.last_calls : cache_.calls;
+    context->end = calls + num_operators;
+    RenderCalls(operator_, calls, context);
   }
 #else
   // Keep the allocator contract known when compiling the SixOp path.
@@ -834,6 +910,9 @@ class Voice {
   bool gate_;
 
   Operator operator_[num_operators];
+#if FM1_FM_R3_KERNELS
+  float targets_[2 * num_operators];  // Phase increment and amplitude of each.
+#endif
   PitchEnvelope pitch_envelope_;
   
   float normalized_velocity_;
@@ -841,18 +920,23 @@ class Voice {
 
   // Walk the envelope and its block-rate controls with one pointer.
   struct OperatorControl {
-    // On R3 a short load reaches the first 64 bytes, up to the increment of
-    // the envelope's release.
+    // On R3 a short load reaches the first 64 bytes, up to the slope of the
+    // envelope.
     float ratio;  // First, for SetPitch().
     float headroom;
 #if FM1_FM_R3_KERNELS
     float level_mod;
+    float step;  // What a block adds to the phase of the envelope.
+    float offset;  // From key, velocity and brightness.
+    float* target;  // The amplitude for the renderers.
+    // The operators whose level can change form a ring.
+    OperatorControl* next;
 #endif
+    OperatorEnvelope envelope;
     float rate;
     float key_offset;
     float amp_mod_sensitivity;
     uint32_t brightness_mask;
-    OperatorEnvelope envelope;
   };
   OperatorControl control_[num_operators];
   bool scaling_dirty_;
@@ -863,7 +947,11 @@ class Voice {
   
   bool dirty_;
 #if FM1_FM_R3_KERNELS
-  bool level_modulated_;  // The patch has a sensitive operator.
+  // 0 for a patch without a sensitive operator, 2 while an LFO moves the
+  // levels, or else 1.
+  uint8_t level_modulated_;
+
+  BlockCache cache_;
 #endif
   
   DISALLOW_COPY_AND_ASSIGN(Voice);

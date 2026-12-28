@@ -156,7 +156,21 @@ inline float ReadOffsetSine(float phase) {
 #endif
 }
 
-// With positive of negative phase modulation up to an index of 32.
+// Some external six-operator patches exceed the usual modulation range.
+// Saturate the scaled phase before discarding whole cycles, as the R3
+// kernels do. Casting an out-of-range float to uint32_t is undefined.
+inline __attribute__((always_inline)) uint32_t PhaseModulationWord(float scaled) {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+  uint32_t word;
+  __asm__("%0 = ftou(%1) (trunc)" : "=r"(word) : "r"(scaled));
+  return word;
+#else
+  return scaled >= 4294967296.0f ? UINT32_MAX
+      : scaled > 0.0f ? static_cast<uint32_t>(scaled) : 0u;
+#endif
+}
+
+// With positive or negative phase modulation up to an index of 32.
 #if defined(FM1_DEVICE)
 __attribute__((always_inline))
 #endif
@@ -166,8 +180,8 @@ inline float SinePM(uint32_t phase, float pm, bool keep_phase_word = false) {
   const float offset = float(max_index);
   const float scale = max_uint32 / float(max_index * 2);
 
-  phase += static_cast<uint32_t>((pm + offset) * scale) * max_index * 2;
-  
+  phase += PhaseModulationWord((pm + offset) * scale) * max_index * 2;
+
   // R3 otherwise maintains separate induction variables for the index and
   // fraction of a modulated FM operator. Both use this same modulo-32-bit word.
 #if defined(__GNUC__)

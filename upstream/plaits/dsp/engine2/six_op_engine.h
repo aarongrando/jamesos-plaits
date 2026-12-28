@@ -49,12 +49,11 @@ class FMVoice {
   
   void Init(fm::Algorithms<6>* algorithms, float sample_rate);
   void LoadPatch(const fm::Patch* patch);
-#if FM1_FM_R3_KERNELS
-  typedef fm::Voice<6>::BlockCache BlockCache;
-#else
-  struct BlockCache { bool ready; };
-#endif
-  void Render(float* buffer, size_t size, BlockCache* cache);
+  void Render(float* buffer, size_t size, bool last);
+
+  // Set controls for consecutive blocks of this size. A released voice
+  // keeps its note.
+  void SetControls(const EngineParameters& parameters, bool active, size_t size);
   
   struct State {
     fm::Voice<6>::State voice;
@@ -66,6 +65,9 @@ class FMVoice {
 
   inline void UnloadPatch() {
     patch_ = NULL;
+#if FM1_FM_R3_KERNELS
+    voice_.Invalidate();
+#endif
   }
   
   inline const fm::Patch* patch() const {
@@ -148,6 +150,8 @@ class SixOpEngine : public Engine {
   };
   BankCache* cache_;
   void InitWithPatches(stmlib::BufferAllocator* allocator, int num_patches);
+  void RenderBlocks(const EngineParameters& parameters,
+      float* out, float* aux, size_t size, size_t total);
   void UnpackPatch(int index, fm::Patch* patch);
   // The patch for the active voice to load.
   fm::Patch* GetPatch(int index);

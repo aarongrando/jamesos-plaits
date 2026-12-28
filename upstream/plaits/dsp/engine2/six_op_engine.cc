@@ -58,16 +58,44 @@ PLAITS_COLD_INIT_ATTR void FMVoice::Init(fm::Algorithms<6>* algorithms, float sa
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
 __attribute__((always_inline))
 #endif
-void FMVoice::Render(float* buffer, size_t size, BlockCache* cache) {
+void FMVoice::Render(float* buffer, size_t size, bool last) {
   if (!patch_) {
     return;
   }
-#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH && FM1_FM_R3_KERNELS
-  voice_.RenderSixOp(parameters_, buffer, size, cache);
-#elif FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH
-  voice_.RenderSixOp(parameters_, buffer, size);
+#if FM1_SIX_OP_FEEDBACK_ZERO_DISPATCH || FM1_FM_R3_KERNELS
+  voice_.RenderSixOp(parameters_, buffer, size, last);
 #else
   voice_.Render(parameters_, buffer, size);
+#endif
+}
+
+// Store a control and return the bits that change.
+static inline uint32_t Change(float* control, float value) {
+  uint32_t before, after;
+  __builtin_memcpy(&before, control, sizeof before);
+  __builtin_memcpy(&after, &value, sizeof after);
+  *control = value;
+  return before ^ after;
+}
+
+inline void FMVoice::SetControls(
+    const EngineParameters& parameters, bool active, size_t size) {
+  Voice<6>::Parameters* p = &parameters_;
+  uint32_t changed = 0;
+  bool gate = false;
+  if (active) {
+    changed = Change(&p->note, parameters.note);
+    changed |= Change(&p->envelope_control, parameters.morph);
+    p->velocity = parameters.accent;  // Read when the gate rises.
+    gate = parameters.trigger & TRIGGER_HIGH;
+  }
+  changed |= Change(&p->brightness, parameters.timbre);
+  changed |= p->gate ^ gate;
+  p->gate = gate;
+  p->pitch_mod = p->amp_mod = 0.0f;
+  p->sustain = false;
+#if FM1_FM_R3_KERNELS
+  if (changed || voice_.block_size() != 2 * size) voice_.Invalidate();
 #endif
 }
 
@@ -371,116 +399,110 @@ void SixOpEngine::Render(
     float* aux,
     size_t total,
     bool* already_enveloped) {
-  const bool trigger_unpatched = false;  // Unreachable here; see plaits_config.h.
+  if (!total) return;
   int patch_index = patch_index_quantizer_.Process(
       parameters.harmonics * 1.02f);
   
-  if (trigger_unpatched) {
-    const float t = parameters.morph;
-    voice_[0].mutable_lfo()->Scrub(2.0f * kCorrectedSampleRate * t);
-
-    for (int i = 0; i < kNumSixOpVoices; ++i) {
-      voice_[i].LoadPatch(GetPatch(patch_index));
-      Voice<6>::Parameters* p = voice_[i].mutable_parameters();
-      p->sustain = i == 0 ? true : false;
-      p->gate = false;
-      p->note = parameters.note;
-      p->velocity = parameters.accent;
-      p->brightness = parameters.timbre;
-      p->envelope_control = t;
-      voice_[i].set_modulations(voice_[0].lfo());
-    }
-  } else {
-    if (parameters.trigger & TRIGGER_RISING_EDGE) {
-      active_voice_ = 1 - active_voice_;
-      voice_[active_voice_].LoadPatch(GetPatch(patch_index));
-      voice_[active_voice_].mutable_lfo()->Reset();
-    }
+  // Unpatched triggers are unreachable here; see plaits_config.h.
+  if (parameters.trigger & TRIGGER_RISING_EDGE) {
+    active_voice_ = 1 - active_voice_;
+    voice_[active_voice_].LoadPatch(GetPatch(patch_index));
+    voice_[active_voice_].mutable_lfo()->Reset();
   }
 
+  // A grouped request may end with a short block. Quantize and trigger
+  // once, then give each run a constant block size for the LFO and caches.
+  if (parameters.in_blocks) {
+    const size_t tail = total % kBlockSize;
+    const size_t full = total - tail;
+    if (full) RenderBlocks(parameters, out, aux, kBlockSize, full);
+    if (__builtin_expect(tail != 0, 0)) {
+      RenderBlocks(parameters, out + full, aux + full, tail, tail);
+    }
+  } else {
+    RenderBlocks(parameters, out, aux, total, total);
+  }
+}
+
+void SixOpEngine::RenderBlocks(
+    const EngineParameters& parameters,
+    float* out,
+    float* aux,
+    size_t size,
+    size_t total) {
   static_assert(kNumSixOpVoices == 2, "staggered pair");
   FMVoice& active = voice_[active_voice_];
   FMVoice& other = voice_[1 - active_voice_];
+  // The control values are stable across a run of whole blocks.
+  active.SetControls(parameters, true, size);
+  other.SetControls(parameters, false, size);
   // Two voices on one patch share the LFO of the active one.
-  const bool shared = other.patch() == active.patch();
-  if (!trigger_unpatched) {
-    Voice<6>::Parameters* p = active.mutable_parameters();
-    p->note = parameters.note;
-    p->velocity = parameters.accent;
-    p->envelope_control = parameters.morph;
-    p->brightness = parameters.timbre;
-    p->pitch_mod = p->amp_mod = 0.0f;
-    p->sustain = false;
-    p->gate = parameters.trigger & TRIGGER_HIGH;
-    Voice<6>::Parameters* q = other.mutable_parameters();
-    q->brightness = parameters.timbre;
-    q->pitch_mod = q->amp_mod = 0.0f;
-    q->sustain = false;
-    q->gate = false;
+  Lfo* const lfo = active.mutable_lfo();
+  Lfo* const other_lfo =
+      other.patch() == active.patch() ? lfo : other.mutable_lfo();
+  // Both oscillators must advance in order for phase and random state. They
+  // can run ahead of the voices when neither has an effect.
+  const bool modulated = lfo->has_depth() || other_lfo->has_depth();
+  if (!modulated) {
+    Lfo::AdvancePhases(lfo, other_lfo, float(size), size, total);
   }
-  // The control values are stable across a run. Preserve each half
-  // block's LFO, modulation and voice order, including the saved tail.
-  const size_t longest = parameters.in_blocks ? kBlockSize : total;
+
+  // Preserve each half block's LFO, modulation and voice order, including the
+  // saved tail.
   FMVoice* playing = &voice_[1 - rendered_voice_];
   FMVoice* waiting = &voice_[rendered_voice_];
-  FMVoice::BlockCache caches[kNumSixOpVoices];
-  FMVoice::BlockCache* cache = &caches[0];
-  FMVoice::BlockCache* next_cache = &caches[1];
-  cache->ready = next_cache->ready = false;
+  float* temp;
+  if (__builtin_expect(size != kBlockSize, 0)) {
+    // Only the first kBlockSize samples moved. A shorter block keeps
+    // the rest of the saved tail for a subsequent longer block.
+    temp = temp_buffer_;
+    float* const saved = temp + kVoiceBlocks * kMaxBlockSize;
+    if (acc_buffer_ != saved) {
+      CopyTail(saved, acc_buffer_);
+      acc_buffer_ = saved;
+    }
+    for (size_t i = 0; i < size; ++i) {
+      temp[i] = saved[i];
+      temp[i + size] = 0.0f;
+    }
+    goto render;
+  }
   do {
-    const size_t size = min(total, longest);
-    if (!trigger_unpatched) {
-      // Both oscillators must advance in order for phase and random state.
+    // Start the new mix directly on the previous tail until there is
+    // no longer room for all three buses. Then wrap to the start.
+    // Limit has cleared the block after a tail which did not wrap.
+    temp = acc_buffer_;
+    if (__builtin_expect(temp > temp_buffer_ + kVoiceBlocks *
+                         (kMaxBlockSize - kBlockSize), 0)) {
+      temp = temp_buffer_;
+      CopyTail(temp, acc_buffer_);
+      std::fill(temp + kBlockSize, temp + 2 * kBlockSize, 0.0f);
+    }
+    acc_buffer_ = temp + kBlockSize;
+  render:
+    if (__builtin_expect(modulated, 0)) {
       // Evaluate only the modulation source driving this block's voice.
-      active.mutable_lfo()->Advance(float(size));
-      if (!shared) other.mutable_lfo()->Advance(float(size));
-      Lfo* source = shared ? active.mutable_lfo() : playing->mutable_lfo();
+      lfo->Advance(float(size));
+      if (other_lfo != lfo) other_lfo->Advance(float(size));
+      Lfo* source = playing == &active ? lfo : other_lfo;
       // Once an LFO modulates its voice, it does so until the next note.
-      if (__builtin_expect(source->modulated(), 0)) {
+      if (source->modulated()) {
         source->Evaluate();
         playing->set_modulations(*source);
       }
     }
-    float* temp = temp_buffer_;
-    float* const saved = temp + kVoiceBlocks * kMaxBlockSize;
-    if (__builtin_expect(size == kBlockSize, 1)) {
-      // Start the new mix directly on the previous tail until there is
-      // no longer room for all three buses. Then wrap to the start.
-      // Limit has cleared the block after a tail which did not wrap.
-      if (__builtin_expect(
-              acc_buffer_ <= saved - kVoiceBlocks * kBlockSize, 1)) {
-        temp = acc_buffer_;
-      } else {
-        CopyTail(temp, acc_buffer_);
-        std::fill(temp + kBlockSize, temp + 2 * kBlockSize, 0.0f);
-      }
-      acc_buffer_ = temp + kBlockSize;
-    } else {
-      // Only the first kBlockSize samples moved. A shorter block keeps
-      // the rest of the saved tail for a subsequent longer block.
-      if (acc_buffer_ != saved) {
-        CopyTail(saved, acc_buffer_);
-        acc_buffer_ = saved;
-      }
-      for (size_t i = 0; i < size; ++i) {
-        temp[i] = saved[i];
-        temp[i + size] = 0.0f;
-      }
-      cache->ready = false;
-    }
-    playing->Render(temp, 2 * size, cache);
-    if (__builtin_expect(size != kBlockSize, 0)) {
-      for (size_t i = 0; i < size; ++i) saved[i] = temp[size + i];
-    }
-
-    Limit(temp, out, aux, size);
+    // The voices take turns: this one plays again two blocks ahead.
+    playing->Render(temp, 2 * size, total <= 2 * kBlockSize);
     FMVoice* const played = playing;
     playing = waiting;
     waiting = played;
-    FMVoice::BlockCache* const used = cache;
-    cache = next_cache;
-    next_cache = used;
-    total -= size;
+    if (__builtin_expect(size != kBlockSize, 0)) {
+      for (size_t i = 0; i < size; ++i) acc_buffer_[i] = temp[size + i];
+      Limit(temp, out, aux, size);
+      break;
+    }
+    Limit(temp, out, aux, kBlockSize);
+    total -= kBlockSize;
   } while (total);
   rendered_voice_ = waiting == &voice_[1];
 }

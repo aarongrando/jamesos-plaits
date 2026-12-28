@@ -96,7 +96,6 @@ struct RenderContext {
   float* bus[3];
   const RenderCall* call;  // The current one.
   const RenderCall* end;
-  const float* target;
   float scale;  // 1 / size
   int32_t last_group;  // From the start of a bus to its last whole group.
   const float* pairs;
@@ -108,10 +107,11 @@ struct RenderContext {
   size_t size;  // Never 0.
 };
 
-// The targets of an operator are its phase increment, as an integer, and at
-// this distance from it, its amplitude multiplied by kOperatorScale. Voice
-// limits both.
-constexpr int kAmplitudeTarget = 6;
+// The targets of an operator are its phase increment, as an integer, and its
+// amplitude multiplied by kOperatorScale. Voice limits both. The targets of
+// the six operators follow the operators, so each pair is at this distance
+// from its operator, in bytes.
+constexpr int kTargetOffset = 48;
 
 // Renderers follow the calls of an algorithm by themselves: each jumps to the
 // next one, and the last one returns. They change all registers, and have no
@@ -133,7 +133,7 @@ struct RenderCall {
 //
 // Registers of the renderers:
 //   r0  operator        r8   phase of the next sample
-//   r1  target          r12  phase increment
+//   r1  index of input  r12  phase increment
 //   r2  output          r10  amplitude
 //   r5  context         r11  amplitude increment
 //   r7  call
@@ -175,19 +175,20 @@ struct RenderCall {
 #define FM1_R3_5(x) x x x x x
 #define FM1_R3_11(x) FM1_R3_5(x) FM1_R3_5(x) x
 
-// Load an operator from r0 and its targets from r1 and start its renderer,
+// Load an operator and its targets from r0 and start its renderer,
 // with the last instruction. r7 is the call.
 #define FM1_R3_START(go) \
     "r4 = r4  #\n\t" \
     "r2 = b[r7+%[bus]] (u)\n\t" \
     "r3 = r3  #\n\t" \
-    "r6 = [r1+0]\n\t" \
+    "r6 = [r0+%[target]]\n\t" \
+    "r1 = b[r7+%[input]] (u)\n\t" \
     "r4 = r4  #\n\t" \
     "r3 = [r0+0]\n\t" \
     "r12 = r6  #\n\t" \
     "r4 = [r0+4]\n\t" \
     "r8 = r3 + r6  #\n\t" \
-    "r6 = [r1+24]\n\t" \
+    "r6 = [r0+%[target]+4]\n\t" \
     "r10 = r4  #\n\t" \
     "[r5+%[call]] = r7\n\t" \
     "r11 = r6 - r4 (f)  #\n\t" \
@@ -196,8 +197,6 @@ struct RenderCall {
     "r11 = r11 * r3 (f)  #\n\t" \
     "r3 = [r7+0]\n\t" \
     "r4 = r4  #\n\t" \
-    "[r5+%[target]] = r1\n\t" \
-    "r4 = r4  #\n\t" \
     "r6 = [r5+%[last]]\n\t" \
     go " r3\n\t"
 #define FM1_R3_LAYOUT \
@@ -205,7 +204,7 @@ struct RenderCall {
     [input] "i"(__builtin_offsetof(RenderCall, input_index)), \
     [call] "i"(__builtin_offsetof(RenderContext, call)), \
     [end] "i"(__builtin_offsetof(RenderContext, end)), \
-    [target] "i"(__builtin_offsetof(RenderContext, target)), \
+    [target] "i"(kTargetOffset), \
     [scale] "i"(__builtin_offsetof(RenderContext, scale)), \
     [last] "i"(__builtin_offsetof(RenderContext, last_group)), \
     [pairs] "i"(__builtin_offsetof(RenderContext, pairs)), \
@@ -221,70 +220,66 @@ struct RenderCall {
 // usual path continues without another one.
 constexpr int kRenderGroup = 12;
 
-// Store one operator and go on to the next call.
-#define FM1_R3_NEXT_1 \
+// Store one operator, with its phase in r3, and go on to the next call.
+#define FM1_R3_NEXT_1(phase) \
     "r6 = r10  #\n\t" \
     "r7 = [r5+%[call]]\n\t" \
-    "r3 = r8 - r12  #\n\t" \
-    "r1 = [r5+%[target]]\n\t" \
+    "r3 = " phase "  #\n\t" \
+    "r1 = [r5+%[end]]\n\t" \
     "r7 = r7 + 8  #\n\t" \
     "[r0+4] = r6\n\t" \
-    "r1 = r1 + 4  #\n\t" \
-    "r6 = [r5+%[end]]\n\t" \
     "r0 = r0 + 8  #\n\t" \
     "[r0+0] = r3\n\t" \
-    "if (r7 == r6) goto 9f\n\t" \
+    "if (r7 == r1) goto 9f\n\t" \
     FM1_R3_START("goto") \
     "9:\n\t" \
     "rts"
-// Store two operators, the second one in r14, r15 and r0.
-#define FM1_R3_NEXT_2 \
+// Store two operators, the second one's phase and amplitude in r14 and r0.
+#define FM1_R3_NEXT_2(increment) \
     "r7 = r0  #\n\t" \
     "r5 = [sp+0]\n\t" \
-    "r3 = r8 - r12  #\n\t" \
+    "r4 = r14  #\n\t" \
     "r0 = [sp+4]\n\t" \
     "sp += 12\n\t" \
+    increment \
     "r6 = r10  #\n\t" \
     "[r0+12] = r7\n\t" \
-    "r4 = r14 - r15  #\n\t" \
-    "[r0+0] = r3\n\t" \
-    "r3 = r3  #\n\t" \
+    "r3 = r8 - r12  #\n\t" \
     "r7 = [r5+%[call]]\n\t" \
-    "r3 = r3  #\n\t" \
-    "r1 = [r5+%[target]]\n\t" \
+    "r1 = [r5+%[end]]\n\t" \
+    "[r0+0] = r3\n\t" \
     "r7 = r7 + 16  #\n\t" \
     "[r0+4] = r6\n\t" \
-    "r1 = r1 + 8  #\n\t" \
-    "r6 = [r5+%[end]]\n\t" \
     "r0 = r0 + 16  #\n\t" \
     "[r0+8] = r4\n\t" \
-    "if (r7 == r6) goto 9f\n\t" \
+    "if (r7 == r1) goto 9f\n\t" \
     FM1_R3_START("goto") \
     "9:\n\t" \
     "rts"
+// The increment, where only a shifted one is left.
+#define FM1_R3_INCREMENT "r12 = [r0+%[target]]\n\t"
 
 // The first renderer calls through the remaining groups in tail position.
 // Save the link register here even if the compiler inlines into a leaf.
 __attribute__((always_inline)) inline void RenderCalls(
-    Operator* ops, const float* targets, const RenderCall* call,
+    Operator* ops, const RenderCall* call,
     RenderContext* context) {
   static_assert(
       sizeof(RenderCall) == 8 && sizeof(Operator) == 8 &&
       __builtin_offsetof(RenderCall, render_fn) == 0 &&
       __builtin_offsetof(RenderContext, bus) == 0 &&
-      sizeof(RenderContext) <= 64 && kAmplitudeTarget == 6 &&
+      sizeof(RenderContext) <= 64 &&
       kOperatorScale == 67108864.0f, "layout used by the assembly");
   register Operator* op __asm__("r0") = ops;
-  register const float* target __asm__("r1") = targets;
   register RenderContext* c __asm__("r5") = context;
   register const RenderCall* first __asm__("r7") = call;
   __asm__ volatile(
       "[--sp] = rets\n\t"
       FM1_R3_START("call")
       "{rets} = [sp++]\n\t"
-      : "+r"(op), "+r"(target), "+r"(c), "+r"(first)
+      : "+r"(op), "+r"(c), "+r"(first)
       : FM1_R3_LAYOUT
-      : "r2", "r3", "r4", "r6", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+      : "r1", "r2", "r3", "r4", "r6", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
         "r15", "memory", "cc");
 }
 
@@ -322,11 +317,10 @@ __attribute__((always_inline)) inline void RenderCalls(
 // finished behind it. Of the 23 steps between them, one is separate. It is
 // also the loop for unusual sizes.
 #define FM1_R3_MODULATED(finish) \
-    "r15 = r2 + r6  #\n\t" \
-    "r3 = b[r7+%[input]] (u)\n\t" \
+    "r1 = [r5+r1<<2]\n\t" \
+    "r15 = r2 + r6\n\t" \
     "r14 = r0  #\n\t" \
     "r4 = [r5+%[pairs]]\n\t" \
-    "r1 = [r5+r3<<2]\n\t" \
     "r15 = r15 + %[group] - 4\n\t" \
     "r9 = " FM1_R3_OFFSET "  #\n\t" \
     "r0 = [r1++=4]\n\t" \
@@ -348,13 +342,12 @@ __attribute__((always_inline)) inline void RenderCalls(
     "4:\n\t" \
     "r13 = utof(r6)  #\n\t" \
     "r3 = [r4+4]\n\t" \
-    "r8 = r12 + r8  #\n\t" \
     "r7 = [r4+0]\n\t" \
     "r3 = r3 * r13 (f)\n\t" \
     "r3 = r3 + r7 (f)\n\t" \
     finish(FM1_R3_ADVANCE0 "\n\t") \
     "r0 = r14" FM1_R3_STORE("r3") "\n\t" \
-    FM1_R3_NEXT_1 "\n" \
+    FM1_R3_NEXT_1("r8") "\n" \
     "5:\n\t" \
     "if (r3 == 0) goto 4b\n\t" \
     "goto 3b"
@@ -397,8 +390,8 @@ __attribute__((always_inline)) inline void RenderCalls(
     "if (r2 != r15) goto 3f\n\t" \
     "4:\n\t" \
     "r9_r8 >>= 9\n\t" \
-    "r13_r12 >>= 9\n\t" \
-    FM1_R3_NEXT_1 "\n" \
+    FM1_R3_INCREMENT \
+    FM1_R3_NEXT_1("r8 - r12") "\n" \
     "3:\n\t" \
     FM1_R3_FREE_STEP(finish) \
     "if (r2 != r15) goto 3b\n\t" \
@@ -408,11 +401,11 @@ __attribute__((always_inline)) inline void RenderCalls(
 // Load it. The increment of its amplitude is in r13 or r1.
 #define FM1_R3_LOAD_SECOND(d, filler) \
     "r8 = r8  #\n\t" \
-    "r7 = [r1+4]\n\t" \
+    "r7 = [r0+%[target]+8]\n\t" \
     "r8 = r8  #\n\t" \
     "r4 = [r0+8]\n\t" \
     "r15 = r7  #\n\t" \
-    "r1 = [r1+28]\n\t" \
+    "r1 = [r0+%[target]+12]\n\t" \
     "r14 = r4 + r7  #\n\t" \
     "r0 = [r0+12]\n\t" \
     filler "  #\n\t" \
@@ -468,7 +461,7 @@ __attribute__((always_inline)) inline void RenderCalls(
     "[r3+0] = r0\n\t" \
     "r0 = r13  #\n\t" \
     "[r3+4] = r1\n\t" \
-    FM1_R3_NEXT_1 "\n" \
+    FM1_R3_NEXT_1("r8 - r12") "\n" \
     "3:\n\t" \
     sample("r1", FM1_R3_IDLE, "") \
     FM1_R3_ADVANCE0 FM1_R3_STORE(x0) "\n\t" \
@@ -533,6 +526,7 @@ FM1_R3_RENDERER(, RenderOperatorBlock<0, 0, false>) {
       "r2 = [r5+r7<<2]\n\t"
       "r6 = [r5+%[last]]\n\t"
       "r7 = [r5+%[call]]\n\t"
+      "r1 = b[r7+%[input]] (u)\n\t"
       "goto r4"
       :: FM1_R3_LAYOUT);
 }
@@ -612,13 +606,12 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -2, true>) {
     FM1_R3_C("r14 = r15 + r14")
   __asm__(
       "sp += -12\n\t"
-      "r6 = r2 + r6  #\n\t"
-      "r3 = b[r7+%[input]] (u)\n\t"
+      "r3 = [r5+r1<<2]\n\t"
+      "r6 = r2 + r6\n\t"
       "r6 = r6 + %[group] - 4  #\n\t"
       "[sp+0] = r5\n\t"
       "r9 = " FM1_R3_OFFSET "  #\n\t"
       "[sp+4] = r0\n\t"
-      "r3 = [r5+r3<<2]\n\t"
       FM1_R3_LOAD_SECOND("r13", "r10 = r10")
       "r1 = r3  #\n\t"
       "[sp+8] = r6\n\t"
@@ -640,13 +633,12 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -2, true>) {
       "4:\n\t"
       "r5 = utof(r6)  #\n\t"
       "r7 = [r4+0]\n\t"
-      "r14 = r15 + r14  #\n\t"
+      FM1_R3_ADVANCE0 "  #\n\t"
       "r3 = [r4+4]\n\t"
-      FM1_R3_ADVANCE0 "\n\t"
       "r3 = r3 * r5 (f)\n\t"
       "r3 = r3 + r7 (f)\n\t"
       FM1_R3_B("r6 = r6", "r6 = r6")
-      FM1_R3_NEXT_2 "\n"
+      FM1_R3_NEXT_2("") "\n"
       "5:\n\t"
       "if (r7 == 0) goto 4b\n\t"
       "goto 3b"
@@ -714,8 +706,8 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -1, true>) {
       "if (r2 != r6) goto 3f\n\t"
       "4:\n\t"
       "r9_r8 >>= 9\n\t"
-      "r13_r12 >>= 9\n\t"
-      FM1_R3_NEXT_2 "\n"
+      "r14 = r14 - r15\n\t"
+      FM1_R3_NEXT_2(FM1_R3_INCREMENT) "\n"
       "3:\n\t"
       FM1_R3_S
       "r6 = r6 + %[group]\n\t"
@@ -728,12 +720,14 @@ FM1_R3_RENDERER(, RenderOperatorBlock<2, -1, true>) {
 // Feedback loops around two or three operators, in three rare algorithms.
 struct OperatorRun {
   __attribute__((always_inline)) inline void Load(
-      Operator* op, const float* target, float scale) {
+      Operator* op, float scale) {
+    const float* const target =
+        reinterpret_cast<const float*>(op + kTargetOffset / sizeof(Operator));
     __builtin_memcpy(&frequency, target, sizeof frequency);
     // Hold the phase of the next sample.
     phase = op->phase + frequency;
     amplitude = op->amplitude;
-    const float delta = target[kAmplitudeTarget] - amplitude;
+    const float delta = target[1] - amplitude;
     amplitude_increment = delta * scale;
   }
   __attribute__((always_inline)) inline void Store(Operator* op) const {
@@ -774,13 +768,12 @@ __attribute__((always_inline)) inline uint32_t Modulate(
 
 template<int n>
 FM1_R3_AUDIO_RAM __attribute__((noinline)) void RenderLoop(
-    Operator* ops, const float* targets, float* out,
-    const RenderContext* context) {
+    Operator* ops, const RenderContext* context, float* out) {
   OperatorRun r0, r1, r2;
   const float s = context->scale;
-  r0.Load(&ops[0], &targets[0], s);
-  r1.Load(&ops[1], &targets[1], s);
-  if (n > 2) r2.Load(&ops[2], &targets[2], s);
+  r0.Load(&ops[0], s);
+  r1.Load(&ops[1], s);
+  if (n > 2) r2.Load(&ops[2], s);
   const float offset = 32.0f * kOperatorScale;
   const float feedback_scale = context->feedback_scale;
   float* const end = out + context->size;
@@ -809,15 +802,13 @@ FM1_R3_AUDIO_RAM __attribute__((noinline)) void RenderLoop(
 #define FM1_R3_LOOP \
     "[--sp] = rets\n\t" \
     "r13 = r0\n\t" \
-    "r3 = r5\n\t" \
+    "r1 = r5\n\t" \
     "r4 = %[loop]\n\t" \
     "call r4\n\t" \
     "{rets} = [sp++]\n\t" \
     "r7 = [r5+%[call]]\n\t" \
-    "r1 = [r5+%[target]]\n\t" \
     "r6 = [r5+%[end]]\n\t" \
     "r7 = r7 + 8 * %[n]\n\t" \
-    "r1 = r1 + 4 * %[n]\n\t" \
     "r0 = r13 + 8 * %[n]\n\t" \
     "if (r7 == r6) goto 9f\n\t" \
     FM1_R3_START("goto") \
@@ -848,6 +839,7 @@ FM1_R3_RENDERER(FM1_R3_AUDIO_RAM, RenderOperators<3, 2, true>) {
 #undef FM1_R3_LAYOUT
 #undef FM1_R3_NEXT_1
 #undef FM1_R3_NEXT_2
+#undef FM1_R3_INCREMENT
 #undef FM1_R3_STEP
 #undef FM1_R3_WRITE
 #undef FM1_R3_MIX
@@ -903,7 +895,7 @@ struct OperatorRun {
   __attribute__((always_inline)) inline float Step(float pm, bool keep_phase_word) {
     phase += frequency;
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
-    uint32_t p = phase + (static_cast<uint32_t>(pm + 32.0f * kOperatorScale) << 6);
+    uint32_t p = phase + (PhaseModulationWord(pm + 32.0f * kOperatorScale) << 6);
     if (keep_phase_word) __asm__("" : "+r"(p));
     // Give the R3 register allocator the interpolated sample before
     // multiplying by the ramp. This limits spills in the cascades.
