@@ -141,8 +141,9 @@ inline __attribute__((always_inline)) void AdditiveEngine::Smooth(
   register const float* from __asm__("r0") = amplitudes;
   register const float* to __asm__("r1") = targets;
   register float* dest __asm__("r2") = next;
-  register float sum __asm__("r8") = main;
+  register float sum __asm__("r8");
   register float rate __asm__("r9") = k;
+  // Both sums start from the same bias.
   register float bias __asm__("r3") = organ;
   register float sum_main __asm__("r12");
   // Two groups of sixteen. The last eight belong to the organ. Each # pairs
@@ -159,7 +160,7 @@ inline __attribute__((always_inline)) void AdditiveEngine::Smooth(
       "r8 = r8 + r6 (f) #\n" "[r2++=4] = r6\n"
   __asm__ volatile(
       "r10 = 2 #\n" "r4 = [r0++=4]\n"
-      "r5 = [r1++=4]\n"
+      "r8 = r3 #\n" "r5 = [r1++=4]\n"
       "r7 = [r1++=4]\n"
       ".Lsmooth%=:\n"
       FM1_SMOOTH_PAIR FM1_SMOOTH_PAIR FM1_SMOOTH_PAIR FM1_SMOOTH_PAIR
@@ -169,7 +170,8 @@ inline __attribute__((always_inline)) void AdditiveEngine::Smooth(
       "}\n"
       FM1_SMOOTH_PAIR FM1_SMOOTH_PAIR FM1_SMOOTH_PAIR FM1_SMOOTH_PAIR
       "if (--r10 != 0) goto .Lsmooth%=\n"
-      : "+r"(from), "+r"(to), "+r"(dest), "+r"(sum), "=&r"(sum_main)
+      : "+r"(from), "+r"(to), "+r"(dest), "=&r"(sum),
+        "=&r"(sum_main)
       : "r"(rate), "r"(bias)
       : "r4", "r5", "r6", "r7", "r10", "r14", "r15", "memory", "cc");
 #undef FM1_SMOOTH_PAIR

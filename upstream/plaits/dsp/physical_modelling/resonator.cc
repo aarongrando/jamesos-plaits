@@ -284,7 +284,7 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
       "r15 = r2\n"
       "r2 = r3\n"
       ".Lresonator_ready:\n"
-      "r14 = r14 + 2\n"
+      "r14 = r14 + 1\n"
       "r8 = r1\n"
       "if (r4 != 0) goto .Lresonator_check\n"
       // One of the four modes is too quiet. Fetch the input again.
@@ -297,6 +297,8 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
       "r10 = r6 #\nr7 = [r1+0]\n"
       R3_DRIVEN_STEPS(R3_DRIVEN_FIRST, R3_LD_G, "r2")
       R3_DRIVEN_NEXT(R3_DRIVEN_FIRST)
+      R3_DRIVEN_STEPS(R3_DRIVEN_MIDDLE, R3_LD_G, "r2")
+      R3_DRIVEN_NEXT(R3_DRIVEN_MIDDLE)
       ".Lresonator_driven_middle:\n"
       R3_DRIVEN_STEPS(R3_DRIVEN_MIDDLE, R3_LD_G, "r2")
       R3_DRIVEN_NEXT(R3_DRIVEN_MIDDLE)
@@ -307,7 +309,7 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
       "r7 = r11 + r12 (f) #\n[r3+44] = r7\n"
       "r9 = r9 + r13 (f) #\n[r0+-32] = r7\n"
       "r7 = r13 + r9 (f)\n"
-      "r14 = 2 #\n[r0+-28] = r7\n"
+      "r14 = 1 #\n[r0+-28] = r7\n"
       "r0 = r0 + 24\n"
       "if (r0 == r15) goto .Lresonator_done\n"
       "if (r4 == 0) goto .Lresonator_driven\n"
@@ -327,6 +329,8 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
       "r11 = r11 #\nr6 = [r0+-48]\n"
       R3_QUIET_STEPS(R3_QUIET_FIRST, R3_LD_H, "r2")
       R3_QUIET_NEXT(R3_QUIET_FIRST)
+      R3_QUIET_STEPS(R3_QUIET_MIDDLE, R3_LD_H, "r2")
+      R3_QUIET_NEXT(R3_QUIET_MIDDLE)
       ".Lresonator_quiet_middle:\n"
       R3_QUIET_STEPS(R3_QUIET_MIDDLE, R3_LD_H, "r2")
       R3_QUIET_NEXT(R3_QUIET_MIDDLE)
@@ -339,7 +343,7 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
       "r1 = r12 - r11 (f) #\n[r3+44] = r7\n"
       "r9 = r9 + r13 (f) #\n[r0+-56] = r1\n"
       "r7 = r13 + r9 (f) #\nr1 = [r0+40]\n"
-      "r14 = 2 #\n[r0+-52] = r7\n"
+      "r14 = 1 #\n[r0+-52] = r7\n"
       "r4 = r4 & r5 #\nr7 = [r2+48]\n"
       "if (r0 != r15) goto .Lresonator_check_loaded\n"
       "goto .Lresonator_done\n"
@@ -347,7 +351,7 @@ inline __attribute__((always_inline)) void ResonatorSvf<24>::ProcessBlock<4>(
       "r1 = r8\n"
       ".Lresonator_driven_direct:\n"
       "r2 = r15\n"
-      "r14 = 2\n"
+      "r14 = 1\n"
       "r4 = [r2+52]\n"
       "r15 = r4 #\nr4 = [r2+48]\n"
       "if (r4 != 0) goto .Lresonator_check\n"

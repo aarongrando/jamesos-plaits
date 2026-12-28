@@ -270,10 +270,16 @@ class HarmonicOscillator {
       float* aux,
       size_t size,
       uint8_t skip) {
-    SetRamps(spectrum, main_scale, organ_scale, amplitudes,
-             static_cast<float>(size));
-    const float step = (pitch_ - frequency_) / static_cast<float>(size);
-    RenderFrames<true>(ramp_, step, out, aux, size, skip);
+    const float frames =
+        SetRamps(spectrum, main_scale, organ_scale, amplitudes, size);
+    float distance = pitch_ - frequency_;
+    const float* table = SineTable();
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    // Read the table's address before the division, to have it ready after.
+    __asm__("" : "+r"(distance), "+r"(table));
+#endif
+    const float step = distance / frames;
+    RenderFrames<true>(ramp_, step, table, out, aux, size, skip);
   }
 
   // The two outputs share the attenuation of the lowest twelve partials.
@@ -352,13 +358,23 @@ class HarmonicOscillator {
   // Hold has found that neither the spectrum nor the pitch can move.
   HARMONIC_INLINE void RenderHeld(
       float* out, float* aux, size_t size, uint8_t skip) {
-    RenderFrames<false>(target_, 0.0f, out, aux, size, skip);
+    RenderFrames<false>(target_, 0.0f, SineTable(), out, aux, size, skip);
   }
 
  private:
-  HARMONIC_INLINE void SetRamps(
+  // The loop for R3 reads its own table.
+  HARMONIC_INLINE const float* SineTable() const {
+#if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
+    return table_;
+#else
+    return lut_sine;
+#endif
+  }
+
+  // Returns the number of frames, converted.
+  HARMONIC_INLINE float SetRamps(
       const float* spectrum, float main_scale, float organ_scale,
-      float* amplitudes, float frames) {
+      float* amplitudes, size_t size) {
 #pragma clang fp reassociate(off)
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     register const float* source __asm__("r0") = spectrum;
@@ -366,7 +382,8 @@ class HarmonicOscillator {
     register float* ramp __asm__("r2") = ramp_ + 16;
     register float* dest __asm__("r3") = amplitudes;
     register float scale __asm__("r8") = main_scale;
-    register float divisor __asm__("r9") = frames;
+    register size_t count __asm__("r9") = size;
+    register float frames __asm__("r9");
     register float last_scale __asm__("r12") = organ_scale;
     // Each pair starts with the spectrum in r4 and the gain in r5.
     // Only prefetch the next pair when another one follows.
@@ -396,7 +413,7 @@ class HarmonicOscillator {
         FM1_HARMONIC_SLOPES("16", "24", "20", "[r2+28] = r7") \
         FM1_HARMONIC_SLOPES("32", "40", "36", "[r2+44] = r7")
     __asm__ volatile(
-        "r4 = [r0++=4]\n"
+        "r9 = utof(r9) #\n" "r4 = [r0++=4]\n"
         "r5 = [r1++=4]\n"
         FM1_HARMONIC_EIGHT
         FM1_HARMONIC_SIX
@@ -406,14 +423,16 @@ class HarmonicOscillator {
         "r8 = r12\n"
         FM1_HARMONIC_SIX
         FM1_HARMONIC_PAIR("48", "56", "52", "[r2+60] = r7", "", "")
-        : "+r"(source), "+r"(gains), "+r"(ramp), "+r"(dest), "+r"(scale)
-        : "r"(divisor), "r"(last_scale)
+        : "+r"(source), "+r"(gains), "+r"(ramp), "+r"(dest), "+r"(scale),
+          "=r"(frames)
+        : "r"(count), "r"(last_scale)
         : "r4", "r5", "r6", "r7", "r14", "r15", "memory", "cc");
 #undef FM1_HARMONIC_SIX
 #undef FM1_HARMONIC_EIGHT
 #undef FM1_HARMONIC_SLOPES
 #undef FM1_HARMONIC_PAIR
 #else
+    const float frames = static_cast<float>(size);
     for (int i = 0; i < kNumHarmonics; ++i) {
       const float value =
           spectrum[i] * (i < kNumMainHarmonics ? main_scale : organ_scale);
@@ -421,17 +440,19 @@ class HarmonicOscillator {
       ramp_[2 * i + 1] = (value * target_[i] - ramp_[2 * i]) / frames;
     }
 #endif
+    return frames;
   }
 
   template<bool ramp>
   HARMONIC_INLINE void RenderFrames(
-      float* c, float step, float* out, float* aux, size_t size, uint8_t skip) {
+      float* c, float step, const float* table, float* out, float* aux,
+      size_t size, uint8_t skip) {
 #pragma clang fp reassociate(off)
     // Rendering in pairs is faster even if the caller reads one output.
     // With a shared buffer the skipped output could overwrite the other.
     if (__builtin_expect(size && !(size & 1) &&
                          (__builtin_expect(out != aux, 1) || !skip), 1)) {
-      RenderPairs<ramp>(c, step, out, aux, size);
+      RenderPairs<ramp>(c, step, table, out, aux, size);
     } else {
       RenderRest(c, ramp, step, out, aux, size, skip);
     }
@@ -483,27 +504,28 @@ class HarmonicOscillator {
 
   template<bool ramp>
   HARMONIC_INLINE void RenderPairs(
-      float* c, float pitch_step, float* out, float* aux, size_t size) {
+      float* c, float pitch_step, const float* sine, float* out, float* aux,
+      size_t size) {
 #pragma clang fp reassociate(off)
 #if defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM
     register float* amplitudes __asm__("r0") = c + 16;
     register float* end __asm__("r1") = out + size;
     register float* organ __asm__("r2") = aux;
     register float* main __asm__("r3") = out;
-    register const float* table __asm__("r4") = table_;
+    register const float* table __asm__("r4") = sine;
     register float phase __asm__("r10") = phase_;
     register float pitch __asm__("r14") = frequency_;
     // The held loop takes the number of its last harmonic instead of a step.
     register float step __asm__("r15") = ramp ? pitch_step : ramp_[1];
     // The pitch is never negative, so the second phase tells whether
-    // either one wraps. Form 13.0f from 12.0f by setting mantissa bit 20
-    // (0x41400000 to 0x41500000) while saving the AUX pointer.
+    // either one wraps. Form 12.0f (0x41400000) from the bits of 512.0f,
+    // and 13.0f by setting mantissa bit 20, while saving two pointers.
 #define FM1_HARMONIC_LOOP(last, body) \
         "sp += -68\n" \
         "r6 = 0x44000000 #\n" "[sp+24] = r15\n" \
         last " #\n" "[sp+32] = r6\n" \
-        "r7 = 0x41400000\n" \
-        "r6 = r7 | 0x100000 #\n" "[sp+12] = r2\n" \
+        "r7 = r6 - 0x2C00000 #\n" "[sp+12] = r2\n" \
+        "r6 = r7 | 0x100000 #\n" "[sp+28] = r1\n" \
         "r7 = 0x3F800000 #\n" "[sp+40] = r7\n" \
         "r5 = 0x43000000 #\n" "[sp+56] = r5\n" \
         "r7 = 0x49800000 #\n" "[sp+36] = r7\n" \
@@ -512,7 +534,6 @@ class HarmonicOscillator {
         "[sp+60] = r7\n" \
         "[sp+64] = r5\n" \
         "[sp+52] = r6\n" \
-        "[sp+28] = r1\n" \
         "[sp+20] = r4\n" \
         body \
         "goto .Ldone%=\n" \
@@ -527,6 +548,12 @@ class HarmonicOscillator {
         ".Ldone%=:\n" \
         "sp += 68\n"
     if (ramp) {
+      // Store via r0 (ramp_ + 16) to avoid reloading this after the loop.
+      static_assert(__builtin_offsetof(HarmonicOscillator, ramp_) ==
+                        __builtin_offsetof(HarmonicOscillator, phase_) + 8 &&
+                    __builtin_offsetof(HarmonicOscillator, ramp_) ==
+                        __builtin_offsetof(HarmonicOscillator, frequency_) + 4,
+                    "R3 Harmonic state offsets");
       __asm__ volatile(FM1_HARMONIC_LOOP("r5 = r0 + 128",
           ".Lharmonic%=:\n"
           "r14 = r14 + r15 (f) #\n[sp+16] = r3\n"
@@ -624,10 +651,13 @@ class HarmonicOscillator {
           "r3 = r1 + 8 #\n[r1+4] = r5\n"
           "if (r3 != r2) goto .Lharmonic%=\n"
           )
+          "[r0+-72] = r10\n"
+          "[r0+-68] = r14\n"
           : "+r"(end), "+r"(organ), "+r"(main), "+r"(table), "+r"(phase),
             "+r"(pitch), "+r"(step)
           : "r"(amplitudes)
           : "r5", "r6", "r7", "r8", "r9", "r11", "r12", "r13", "memory", "cc");
+      return;
     } else {
       // The pitch rests, so r14 is constant. Each pass first completes the
       // two samples of the previous one. This lets every exit from the upper
