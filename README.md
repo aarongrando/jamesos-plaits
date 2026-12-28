@@ -226,6 +226,11 @@ pool and keep `.pool.fm1_sine_pairs` aligned to 4,096 bytes. The FM-1 profile
 uses the space before that boundary for `.pool.fm1_linear`. Initialise these
 tables with the other wave data before audio starts.
 
+Keep `.text.plaits_pitch` in flash. The FM-1 wave builder also puts startup
+code in `.rodata.plaits.startup`. The JamesOS R3 linker maps both sections
+to executable flash. If you use a different linker script, make sure the
+processor can execute the startup code there.
+
 When calling the C++ engines directly, supply both output buffers even if
 you only read one. On other processors, disable floating-point contraction
 and reassociation to preserve the original rounding order.
@@ -234,10 +239,14 @@ On FM-1 and SMK-37 Pro, `FM1_SIX_OP_PACK_BANKS=1` stores the 96 six-operator fac
 patches in three indexed banks and expands each patch when first selected.
 Standalone builds default to the original banks. If you edit
 the factory patches in `upstream/plaits/resources.cc`, regenerate the index
-with `python3 tools/pack_fm_banks.py --write`.
+with `python3 tools/pack_fm_banks.py --write`. Each index entry holds the
+signed distance in bytes from the predicted patch offset. If a new bank
+exceeds the one-byte range, adjust `STEP` in the packer.
 
-The integrated waves are included in packed form. If you edit the wave
-samples in `upstream/plaits/resources.cc`, regenerate the packed data with
+At startup, the packed build reconstructs the first 128 integrated waves
+from formulas and the remaining 64 from stored samples. If you edit a
+formula wave, update its definition in both the packer and the startup
+code. After changing any wave in `upstream/plaits/resources.cc`, run
 `python3 tools/pack_plaits_waves.py --generate`.
 
 ## Licence

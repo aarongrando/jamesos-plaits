@@ -30,6 +30,14 @@
 
 namespace stmlib {
 
+// Keep the frequently read pitch ratios near the R3 code in flash. This
+// separates them from the large tables used only during wave setup.
+#if defined(__PI32V2__) && defined(FM1_DEVICE)
+#define PLAITS_PITCH_TABLE __attribute__((section(".text.plaits_pitch"), aligned(16)))
+#else
+#define PLAITS_PITCH_TABLE
+#endif
+
 #if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
 float lut_pitch_ratio_high[257];
 
@@ -50,7 +58,7 @@ __attribute__((minsize)) void InitPitchRatios() {
 }
 #else
 /* extern */
-const float lut_pitch_ratio_high[] = {
+PLAITS_PITCH_TABLE const float lut_pitch_ratio_high[] = {
    6.151958251e-04,  6.517772725e-04,  6.905339660e-04,  7.315952524e-04,
    7.750981699e-04,  8.211879055e-04,  8.700182794e-04,  9.217522585e-04,
    9.765625000e-04,  1.034631928e-03,  1.096154344e-03,  1.161335073e-03,
@@ -119,7 +127,7 @@ const float lut_pitch_ratio_high[] = {
 #endif
 
 /* extern */
-const float lut_pitch_ratio_low[] = {
+PLAITS_PITCH_TABLE const float lut_pitch_ratio_low[] = {
    1.000000000e+00,  1.000225659e+00,  1.000451370e+00,  1.000677131e+00,
    1.000902943e+00,  1.001128806e+00,  1.001354720e+00,  1.001580685e+00,
    1.001806701e+00,  1.002032768e+00,  1.002258886e+00,  1.002485055e+00,
@@ -196,5 +204,7 @@ const float lut_pitch_ratio_low[] = {
 //
 // lookup_tables.append(('pitch_ratio_high', ratio))
 // lookup_tables.append(('pitch_ratio_low', semitone))
+
+#undef PLAITS_PITCH_TABLE
 
 }  // namespace stmlib

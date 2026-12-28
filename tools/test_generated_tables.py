@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check every generated lookup word before audio starts on either product."""
+"""Compare all reconstructed waves and lookup words with the raw tables."""
 
 import subprocess
 import tempfile
@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def tables(tmp, target):
     exe = Path(tmp) / target
     flags = [
-        '-DFM1_PLAITS_PACK_SINE=0', '-DFM1_SIX_OP_SINE_SLOPE_TABLE=0',
+        '-DFM1_PLAITS_PACK_WAVES=0', '-DFM1_PLAITS_PACK_SINE=0',
+        '-DFM1_SIX_OP_SINE_SLOPE_TABLE=0',
     ] if target == 'reference' else [
         f'-DBR_PRODUCT_{target}=1', '-DFM1_TOOLCHAIN_PI32V2_LLVM=1',
     ]
@@ -29,14 +30,19 @@ class GeneratedTablesTest(unittest.TestCase):
     def test_all_coefficients(self):
         with tempfile.TemporaryDirectory() as tmp:
             reference = tables(tmp, 'reference')
-            self.assertEqual(len(reference), (641 + 130) * 4 + 257 * 6 + 512 * 8 + 513 * 16)
+            wave_bytes = 192 * 132 * 2
+            lookup_bytes = (641 + 130 + 2 * 257) * 4 + 257 * 2 + 512 * 8 + 513 * 16
+            self.assertEqual(len(reference), wave_bytes + lookup_bytes)
             for product in ('FM1', 'SMK37'):
                 with self.subTest(product=product):
                     actual = tables(tmp, product)
                     self.assertEqual(len(actual), len(reference))
                     if actual != reference:
                         offset = next(i for i, (a, b) in enumerate(zip(actual, reference)) if a != b)
-                        self.fail(f'lookup bytes first differ at offset {offset}')
+                        if offset < wave_bytes:
+                            row, sample = divmod(offset // 2, 132)
+                            self.fail(f'wave {row} first differs at sample {sample}')
+                        self.fail(f'lookup bytes first differ at offset {offset - wave_bytes}')
 
 
 if __name__ == '__main__':

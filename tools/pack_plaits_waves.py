@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "upstream/plaits/resources.cc"
 OUTPUT = ROOT / "upstream/plaits/wav_integrated_waves_packed.inc"
 SAMPLES = 25344
-STORED = 16 * 128 + 56 * 64 + 8 * 128 + 4 * 64
 
 
 def read_samples() -> list[int]:
@@ -190,15 +189,18 @@ def decode_delta(src: bytes, count: int) -> list[int]:
 # samples. Every wave is the running sum of a source wave with its mean
 # removed and its peak scaled to 1024, centred and rounded.
 #
-# Rows 0-95 and 112-119 have simple sources (sines, organ mixtures, saws,
-# triangles, bursts and pulses) and are recalculated at boot. Rows 176-183
-# start from 8-bit waves. Four of rows 184-191 read the same waves twice as
-# fast, and the other four have 64 steps of their own.
+# Rows 0-127 are recalculated at boot from the formulas in the original
+# plaits/resources/wavetables.py: sines, organ mixtures, saws, triangles,
+# bursts, formants, pulses and powers. Rows 176-183 start from 8-bit waves.
+# Four of rows 184-191 read the same waves twice as fast, and the other four
+# have 64 steps of their own.
 # The remaining rows are sampled. They keep the packed samples themselves.
-SAMPLED_FULL = range(96, 112)
-SAMPLED_HALF = range(120, 176)  # mirrored about the gap before sample 4
+SAMPLED_HALF = range(128, 176)  # mirrored about the gap before sample 4
 EIGHT_BIT = range(176, 184)
 EIGHT_BIT_SHORT = (184, 185, 186, 188)
+LONG_START = len(SAMPLED_HALF) * 64
+SHORT_START = LONG_START + len(EIGHT_BIT) * 128
+STORED = SHORT_START + len(EIGHT_BIT_SHORT) * 64
 
 PARTIALS = (1, 3, 2, 4, 6, 8, 10, 12, 16)
 FORMULA = [
@@ -259,13 +261,97 @@ def normalize(x: list[int]) -> list[int]:
     return row
 
 
+# Pitch and level of the three formants, plain and distorted.
+FORMANTS = (((28, 17), (40, 15), (30, 10)), ((29, 7), (41, 7), (32, 10)))
+
+
+def fifth_root(n: int) -> int:
+    # (n / 128) ** 0.2 in Q28
+    y, z = 0, 1 << 28
+    for _ in range(11):
+        z2 = z * z >> 28
+        y = (z2 * n >> 7) * z2 >> 28
+        z = z * (((6 << 28) - (y * z >> 28)) // 5) >> 28
+    return y
+
+
+def fine_sine(phase: int, sines: list[int]) -> int:
+    # Q30, for a full turn of 2 ** 32
+    phase &= 2**32 - 1
+    i = (phase + 2**22) >> 23
+    s, c = sines[i & 511], sines[(i + 128) & 511]
+    r = (phase - (i << 23)) * 1686629713 >> 24
+    return s + (r * (c - (r * s >> 37)) >> 36)
+
+
+def distort(x: int, sines: list[int]) -> int:
+    # atan(8 * x) / pi in Q30, matching the boot code.
+    a, i = abs(x), 0
+    for bit in (64, 32, 16, 8, 4, 2, 1):
+        if a * sines[i + bit + 128] >> 30 > sines[i + bit] >> 3:
+            i += bit
+    s, c = sines[i], sines[i + 128]
+    num = (a * c >> 27) - s
+    den = (a * s >> 30) + (c >> 3)
+    inv = (2**31 - 1) // (den >> 14)
+    t = num * inv >> 12
+    t = t * (2**30 - (den * inv >> 16)) >> 29
+    t -= ((t * t >> 36) * t >> 36) // 3
+    y = (i << 22) + (t * 683565276 >> 37)
+    return y if x >= 0 else -y
+
+
+def formants(row: int, sines: list[int]) -> list[int]:
+    k, distorted = (row & 7) + 1, row >= 104
+    first = k * 104689828
+    second = first - (first * fine_sine(k * 837518623 + 2**30, sines) >> 30)
+    x, decay = [], 1 << 30
+    for n in range(128):
+        envelope = fifth_root(128 - n) * decay >> 30
+        total = 0
+        for i, (pitch, level) in enumerate(FORMANTS[distorted]):
+            f = (first + second, second, first)[i]
+            v = fine_sine((f * pitch + 2**31) * n >> 6, sines)
+            if distorted:
+                v = distort(v, sines)
+            if i == 2:
+                envelope = envelope * decay >> 30
+            total += (v * envelope >> 28) * level
+        x.append(total)
+        decay = decay * 2114190000 >> 31
+    return x
+
+
+def powers(sines: list[int]) -> list[list[int]]:
+    # A sine plus the first 16 harmonics of a saw. The fundamental
+    # contributes once in each.
+    x = [sines[4 * n] << 24 for n in range(128)]
+    for k in range(1, 17):
+        for n in range(128):
+            x[n] += sines[(4 * k * n) & 511] * ((1 << 24) // k)
+    x = [v >> 16 for v in x]
+    rows = [normalize(x)]
+    for _ in range(7):
+        # The boot code recovers the source from the running sum.
+        mean = sum(x) >> 7
+        x = [0] + [(v - mean) >> 8 for v in x[1:]]
+        if any(not -2**31 <= v < 2**31 for v in x):
+            raise ValueError("wave exceeds the signed 32-bit input of SquareWave")
+        x = [(v * v >> 23) * (1 if v >= 0 else -1) for v in x]
+        rows.append(normalize(x))
+    return rows
+
+
 def calculate(row: int, sines: list[int]) -> list[int]:
+    """Calculate one independent wave from rows 0 through 119."""
     x = [0] * 128
     group, i = row >> 3, row & 7
+    if group in (12, 13):
+        return normalize(formants(row, sines))
 
     def sine(pitch, weight):
         for n in range(128):
-            x[n] += sines[2 * pitch * n & 511] * weight >> 16
+            x[n] += sines[(2 * pitch * n) & 511] * weight
 
     def series(pitch, power, weight, limit=128):
         k = 1
@@ -304,6 +390,7 @@ def calculate(row: int, sines: list[int]) -> list[int]:
     elif group == 9:
         series(2, 1, 1 if i else 2)
         series(a, 2, 2 if i else 1)
+    x = [v >> 16 for v in x]
     if group in (10, 14):
         width = FORMULA[72 + i + (8 if group == 14 else 0)]
         for n in range(128):
@@ -338,8 +425,6 @@ def eight_bit_source(row: list[int]) -> list[int]:
 
 def fold(rows: list[list[int]]) -> list[int]:
     data = []
-    for r in SAMPLED_FULL:
-        data.extend(rows[r])
     for r in SAMPLED_HALF:
         half = rows[r][4:68]
         if half != [rows[r][(3 - k) & 127] for k in range(64)]:
@@ -357,23 +442,25 @@ def fold(rows: list[list[int]]) -> list[int]:
 
 def unfold(data: list[int]) -> list[int]:
     sines = read_sines()
+    generated = [calculate(r, sines) for r in range(120)] + powers(sines)
     samples = []
     for r in range(192):
-        if r in SAMPLED_FULL:
-            row = data[(r - 96) * 128:][:128]
+        if r < len(generated):
+            row = generated[r]
         elif r in SAMPLED_HALF:
-            half = data[2048 + (r - 120) * 64:][:64]
+            start = (r - SAMPLED_HALF.start) * 64
+            half = data[start:start + 64]
             row = half[3::-1] + half + half[:3:-1]
-        elif r >= 176:
+        else:
             if r in EIGHT_BIT_SHORT:
-                source = 2 * data[6656 + EIGHT_BIT_SHORT.index(r) * 64:][:64]
+                start = SHORT_START + EIGHT_BIT_SHORT.index(r) * 64
+                source = 2 * data[start:start + 64]
             else:
-                source = data[5632 + (r & 7) * 128:][:128]
+                start = LONG_START + (r & 7) * 128
+                source = data[start:start + 128]
                 if r >= 184:
                     source = 2 * source[::2]
             row = normalize([v << 24 for v in source])
-        else:
-            row = calculate(r, sines)
         samples.extend(row + row[:4])
     return samples
 

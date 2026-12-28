@@ -24,11 +24,18 @@ static void ReferenceFold(const float* x) {
 #endif
 
 int main() {
+#if FM1_PLAITS_PACK_WAVES
+  // A failed checksum prevents startup. Compare the rebuilt bank with the
+  // original samples too, including the four wraparound samples per wave.
   uint32_t crc;
   if (!fm1_plaits_waves_init(&crc)) return 1;
+#endif
+  std::fwrite(wav_integrated_waves, sizeof(int16_t),
+              FM1_PLAITS_WAVE_SAMPLE_COUNT, stdout);
   std::fwrite(lut_sine, sizeof(float), LUT_SINE_SIZE, stdout);
   std::fwrite(lut_svf_shift, sizeof(float), 130, stdout);
   std::fwrite(stmlib::lut_pitch_ratio_high, sizeof(float), 257, stdout);
+  std::fwrite(stmlib::lut_pitch_ratio_low, sizeof(float), 257, stdout);
   std::fwrite(lut_ws_linear, sizeof(int16_t), 257, stdout);
 #if FM1_PLAITS_SINE_PAIRS
   if (reinterpret_cast<uintptr_t>(fm1_sine_pairs) % 4096) return 2;

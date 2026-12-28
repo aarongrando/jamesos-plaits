@@ -127,7 +127,8 @@ extern const int16_t wav_integrated_waves[];
 #define LUT_SVF_SHIFT 5
 // String is the sole reader. Its cutoff reaches 128 semitones at
 // infinite decay. Interpolation also reads the following sample.
-#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+#if FM1_PLAITS_EXPAND_PITCH_AND_SHAPE || \
+    (defined(FM1_TOOLCHAIN_PI32V2_LLVM) && FM1_TOOLCHAIN_PI32V2_LLVM)
 #define LUT_SVF_SHIFT_SIZE 130
 #else
 #define LUT_SVF_SHIFT_SIZE 257

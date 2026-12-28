@@ -64,7 +64,14 @@
 
 /* Keep boot-only resource reconstruction small without changing DSP codegen. */
 
-#if defined(__clang__)
+#if defined(__clang__) && defined(__PI32V2__) && defined(FM1_DEVICE) && \
+    FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+// The FM-1 linker maps both .text* and .rodata* into executable flash.
+// Group these boot routines with the data they unpack. Growing them here
+// leaves the pitch and speech tables used during playback in place.
+#define FM1_PLAITS_RESOURCE_INIT_ATTR \
+  __attribute__((minsize, noinline, section(".rodata.plaits.startup")))
+#elif defined(__clang__)
 #define FM1_PLAITS_RESOURCE_INIT_ATTR __attribute__((minsize, noinline))
 #elif defined(__GNUC__)
 #define FM1_PLAITS_RESOURCE_INIT_ATTR __attribute__((optimize("Os"), noinline))

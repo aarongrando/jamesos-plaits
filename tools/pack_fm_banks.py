@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1] / 'upstream/plaits'
 TARGET = ROOT / 'syx_patches.inc'
 PATCH = 128
 COUNT = 32
+STEP = 72  # Predict each offset from the patch number.
 
 
 def source_banks():
@@ -25,9 +26,13 @@ def source_banks():
 def pack(bank, defaults):
     # High bit first. A zero selects the default. 1111 copies the
     # corresponding field of the previous operator, within this patch.
-    data = bytearray(2 * COUNT)
+    data = bytearray(COUNT)
     for i, patch in enumerate(bank):
-        data[2*i:2*i+2] = len(data).to_bytes(2, 'little')
+        # Store the signed distance from the predicted byte position.
+        offset = len(data) - i * STEP
+        if not -128 <= offset <= 127:
+            raise ValueError(f'Patch {i} offset does not fit a signed byte')
+        data[i] = offset & 255
         bits = ''
         for j, value in enumerate(patch):
             if value == defaults[j]:
@@ -57,7 +62,9 @@ def generate():
     columns = zip(*(p for bank in banks for p in bank))
     defaults = bytes(Counter(col).most_common(1)[0][0] for col in columns)
     result = ['// Generated from resources.cc by tools/pack_fm_banks.py --write.\n',
-              table('syx_defaults', defaults)]
+              f'enum {{ kSyxStep = {STEP} }};\n',
+              # Align the defaults like the 32-byte index that follows them.
+              'alignas(32) ' + table('syx_defaults', defaults)]
     for i, bank in enumerate(banks):
         result.append(table(f'syx_packed_{i}', pack(bank, defaults)))
     return '\n'.join(result)

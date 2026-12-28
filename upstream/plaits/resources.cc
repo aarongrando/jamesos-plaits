@@ -97,11 +97,12 @@ uint8_t fm1_syx_bank_2_storage[SYX_BANK_2_SIZE]
 #elif FM1_SIX_OP_PACK_BANKS
 #include "plaits/syx_patches.inc"
 
-// Only immutable factory records reach this decoder. Each entry starts
-// on a byte boundary and has one byte of lookahead, even at the bank end.
+// Only immutable factory records reach this decoder. Each bank starts
+// with 32 signed offsets relative to evenly spaced patch positions.
+// Each code can read one byte ahead, including at the end of a bank.
 void DecodeFactoryPatch(const uint8_t* bank, int index, uint8_t* syx) {
-  const uint8_t* entry = bank + 2 * index;
-  const uint8_t* data = bank + (entry[0] | (entry[1] << 8));
+  const int offset = index * kSyxStep + static_cast<int8_t>(bank[index]);
+  const uint8_t* data = bank + offset;
   static_assert(sizeof(syx_defaults) == 128, "DX7 bulk patch size");
   uint32_t bit = 0;
   for (size_t i = 0; i < sizeof(syx_defaults); ++i) {
@@ -3692,6 +3693,11 @@ const float lut_fold_2[] = {
   -9.971138332e-01, -9.978540078e-01, -9.985815484e-01, -9.992967758e-01,
   -1.000000000e+00, -1.000691521e+00, -1.001371627e+00, -1.001371627e+00,
 };
+// When both pitch tables live in flash, keep the string tuning curve
+// with them to reduce cache conflicts during playback.
+#if defined(__PI32V2__) && defined(FM1_DEVICE) && !FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+__attribute__((section(".text.plaits_pitch"), aligned(16)))
+#endif
 const float lut_stiffness[] = {
   -6.250000000e-02, -5.859375000e-02, -5.468750000e-02, -5.078125000e-02,
   -4.687500000e-02, -4.296875000e-02, -3.906250000e-02, -3.515625000e-02,
@@ -3745,7 +3751,7 @@ const float lut_svf_shift[] = {
    9.996891506e-01,  9.997065972e-01,  9.997230647e-01,  9.997386078e-01,
    9.997532786e-01,  9.997671260e-01,  9.997801962e-01,  9.997925329e-01,
    9.998041771e-01,  9.998151678e-01,
-#if !FM1_PLAITS_EXPAND_PITCH_AND_SHAPE
+#if LUT_SVF_SHIFT_SIZE > 130
    9.998255416e-01,  9.998353332e-01,
    9.998445753e-01,  9.998532986e-01,  9.998615323e-01,  9.998693039e-01,
    9.998766393e-01,  9.998835630e-01,  9.998900981e-01,  9.998962664e-01,
@@ -10823,16 +10829,23 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR bool fm1_plaits_syx_init() {
 #endif  // FM1_PLAITS_PACK_SYX
 
 #if FM1_PLAITS_PACK_WAVES
-// Most integrated waves are recalculated at boot by integer arithmetic, so
-// they do not depend on the compiler's floating-point settings.
-//
+// Rows 0..127 use the formulas from Plaits resources/wavetables.py.
+// Calculate in fixed point so the compiler's floating-point options do
+// not affect rounding. Scale the finished sine table by a power of two.
+static inline __attribute__((always_inline)) int32_t SineStep(uint32_t i) {
+  return static_cast<int32_t>(lut_sine[i] * 1073741824.0f);
+}
+
 // Add one sine to a source wave. The pitch counts half cycles per wave.
 static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveSine(
     int64_t* x, uint32_t pitch, uint32_t weight) {
-  for (uint32_t n = 0; n < 128u; ++n) {
-    const int32_t sine = static_cast<int32_t>(
-        lut_sine[(2u * pitch * n) & 511u] * 1073741824.0f);
-    x[n] += (static_cast<int64_t>(sine) * weight) >> 16;
+  // Whole cycles are antisymmetric about sample 64. Half-integer
+  // cycles are symmetric. Accumulate them in opposite halves of x,
+  // then combine the halves once per wave, before rounding.
+  const uint32_t first = (pitch & 1u) * 64u;
+  for (uint32_t n = first; n < first + 64u; ++n) {
+    const int64_t sine = SineStep((2u * pitch * n) & 511u);
+    x[n] += sine * static_cast<int32_t>(weight);
   }
 }
 
@@ -10846,12 +10859,97 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveSeries(
   }
 }
 
-static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveFormula(
+static inline int32_t Scale(int32_t a, int32_t b, uint32_t shift) {
+  return static_cast<int32_t>((static_cast<int64_t>(a) * b) >> shift);
+}
+
+// Sine in Q30 for a full turn of 2^32. Step from the nearest table entry
+// with the first two terms of the Taylor series.
+static FM1_PLAITS_RESOURCE_INIT_ATTR int32_t WaveSine(uint32_t phase) {
+  const uint32_t i = (phase + (1u << 22)) >> 23;
+  const int32_t s = SineStep(i);
+  const int32_t c = SineStep(i + 128u);
+  // The angle in radians, Q36. The factor is 2*pi in Q28.
+  const int32_t r = Scale(static_cast<int32_t>(phase - (i << 23)),
+                          1686629713, 24);
+  return s + Scale(r, c - Scale(r, s, 37), 36);
+}
+
+// atan(8 * x) / pi, both in Q30.
+static FM1_PLAITS_RESOURCE_INIT_ATTR int32_t WaveDistort(int32_t x) {
+  const int32_t a = x < 0 ? -x : x;
+  // Find the last table angle below the result, then add the angle between.
+  uint32_t i = 0;
+  for (uint32_t bit = 64; bit; bit >>= 1) {
+    if (Scale(a, SineStep(i + bit + 128u), 30) > SineStep(i + bit) >> 3) {
+      i += bit;
+    }
+  }
+  const int32_t s = SineStep(i);
+  const int32_t c = SineStep(i + 128u);
+  // The tangent of the remaining angle is num / (8 * den). Divide
+  // using a Q15 reciprocal of the Q30 denominator. Refine t once in Q36.
+  const int32_t num = Scale(a, c, 27) - s;
+  const int32_t den = Scale(a, s, 30) + (c >> 3);
+  const int32_t inv = 0x7fffffff / (den >> 14);
+  int32_t t = Scale(num, inv, 12);
+  t = Scale(t, (1 << 30) - Scale(den, inv, 16), 29);
+  // atan(t) through the cubic term, multiplied by 1/pi in Q31.
+  t -= Scale(Scale(t, t, 36), t, 36) / 3;
+  const int32_t y = static_cast<int32_t>(i << 22) + Scale(t, 683565276, 37);
+  return x < 0 ? -y : y;
+}
+
+// (n / 128) ^ 0.2 in Q28 for n from 1 to 128, without a division by n.
+// Newton's method finds z = (n / 128) ^ -0.2 and the root is n / 128 * z^4.
+static FM1_PLAITS_RESOURCE_INIT_ATTR int32_t FifthRoot(int32_t n) {
+  int32_t y = 0;
+  int32_t z = 1 << 28;
+  for (uint32_t i = 0; i < 11u; ++i) {
+    const int32_t z2 = Scale(z, z, 28);
+    y = Scale(Scale(z2, n, 7), z2, 28);
+    z = Scale(z, ((6 << 28) - Scale(y, z, 28)) / 5, 28);
+  }
+  return y;
+}
+
+// Three decaying sines per wave. The upper eight rows distort each one.
+static FM1_PLAITS_RESOURCE_INIT_ATTR void MakeWaveFormants(
+    int64_t* x, uint32_t row) {
+  // Pitch and level in tenths, in the order f1 + f2, f2, f1.
+  static const uint8_t sines[] = {28, 17, 40, 15, 30, 10,
+                                  29, 7, 41, 7, 32, 10};
+  const uint32_t k = (row & 7u) + 1u;
+  // With f1 = 3.9 * k / 8 and f2 = f1 * (1 - cos(0.8 * pi * f1)), hold
+  // f1, f2 and f1 + f2 divided by ten, in Q31.
+  uint32_t f[3];
+  f[2] = k * 104689828u;
+  f[1] = f[2] - Scale(f[2], WaveSine(k * 837518623u + (1u << 30)), 30);
+  f[0] = f[1] + f[2];
+  int32_t decay = 1 << 30;  // exp(-n / 64) in Q30
+  for (uint32_t n = 0; n < 128u; ++n) {
+    int32_t envelope = Scale(FifthRoot(128 - n), decay, 30);
+    const uint8_t* sine = sines + (row >= 104u ? 6 : 0);
+    int64_t sum = 0;
+    for (uint32_t i = 0; i < 3u; ++i) {
+      const uint64_t step = static_cast<uint64_t>(f[i]) * *sine++ + (1u << 31);
+      int32_t v = WaveSine(static_cast<uint32_t>((step * n) >> 6));
+      if (row >= 104u) v = WaveDistort(v);
+      if (i == 2) envelope = Scale(envelope, decay, 30);
+      sum += static_cast<int64_t>(Scale(v, envelope, 28)) * *sine++;
+    }
+    x[n] = sum;
+    decay = Scale(decay, 2114190000, 31);
+  }
+}
+
+static FM1_PLAITS_RESOURCE_INIT_ATTR void MakeWaveFormula(
     int64_t* x, uint32_t row) {
   static const uint8_t partials[] = {2, 6, 4, 8, 12, 16, 20, 24, 32};
   const uint8_t* const formula = fm1_waves_formula;
   const uint32_t group = row >> 3;
   const uint32_t i = row & 7u;
+  for (uint32_t n = 0; n < 128u; ++n) x[n] = 0;
   if (group == 6 || group == 7) {
     uint32_t levels = fm1_waves_drawbars[row - 48u];
     for (uint32_t k = 0; k < 9; ++k, levels >>= 4) {
@@ -10866,6 +10964,9 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveFormula(
     AddWaveSeries(x, 2, power, first, 128);
     AddWaveSeries(x, formula[48u + i], 3u - power,
                   group == 9 && i ? 2 : 1, 128);
+  } else if (group == 15) {
+    AddWaveSine(x, 2, 1 << 24);
+    AddWaveSeries(x, 2, 1, 1, 34);
   } else if (group < 14) {
     const uint32_t a = formula[group < 6 ? row : row - 24u];
     if (group == 5) {
@@ -10884,7 +10985,16 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR void AddWaveFormula(
       }
     }
   }
+  // The endpoints already have their full values. All sines are zero
+  // at sample 0 and the whole cycles are also zero at sample 64.
+  for (uint32_t n = 1; n < 64u; ++n) {
+    const int64_t odd = x[128u - n];
+    const int64_t even = x[n];
+    x[n] = odd + even;
+    x[128u - n] = odd - even;
+  }
   for (uint32_t n = 0; n < 128u; ++n) {
+    x[n] >>= 16;
     if (group == 11) x[n] *= 128u - n;
     if (group == 14) x[n] = 1 << 24;
     if ((group == 10 && ((n + 1u) & 127u) >= formula[72u + i]) ||
@@ -10939,6 +11049,17 @@ static FM1_PLAITS_RESOURCE_INIT_ATTR bool IntegrateWave(
   }
   return true;
 }
+
+// Square a source wave and keep its sign. IntegrateWave left the running sum,
+// whose steps are the source.
+static FM1_PLAITS_RESOURCE_INIT_ATTR void SquareWave(int64_t* x) {
+  for (uint32_t n = 127; n > 0; --n) {
+    const int32_t v = static_cast<int32_t>((x[n] - x[n - 1]) >> 8);
+    const int64_t square = (static_cast<int64_t>(v) * v) >> 23;
+    x[n] = v < 0 ? -square : square;
+  }
+  x[0] = 0;
+}
 #endif  // FM1_PLAITS_PACK_WAVES
 
 }  // namespace plaits
@@ -10951,45 +11072,53 @@ extern "C" FM1_PLAITS_RESOURCE_INIT_ATTR int fm1_plaits_waves_init(
   // The recalculated waves read the finished sine table.
   if (!plaits::fm1_lut_sine_init()) return 0;
 #endif
-  // Unpack the stored samples to the start of the bank. Every row made from
-  // them lies behind them, and the last rows are written first.
-  static_assert(FM1_PLAITS_WAVES_STORED_SAMPLES <= 96u * 132u,
-                "stored samples reach the rows made from them");
+  // Decode rows 128..191 first, using the beginning of the bank as
+  // scratch. Rows 0..127 are then free to overwrite those samples.
+  static_assert(FM1_PLAITS_WAVES_STORED_SAMPLES == 48u * 64u + 8u * 128u + 4u * 64u,
+                "packed wave layout does not match the decoder");
   if (!fm1_plaits_wavepack::decode_waves(
           plaits::fm1_waves_packed, sizeof(plaits::fm1_waves_packed),
           waves, FM1_PLAITS_WAVES_STORED_SAMPLES)) return 0;
-  for (uint32_t row = FM1_PLAITS_WAVE_SAMPLE_COUNT / 132u; row-- > 0;) {
-    int16_t* const dst = waves + row * 132u;
-    if (row >= 96u && row < 112u) {
-      for (uint32_t k = 0; k < 128u; ++k) {
-        dst[k] = waves[(row - 96u) * 128u + k];
-      }
-    } else if (row >= 120u && row < 176u) {
-      // Half a period, mirrored about the gap before sample 4.
-      for (uint32_t k = 0; k < 64u; ++k) {
-        dst[4u + k] = dst[(3u - k) & 127u] =
-            waves[16u * 128u + (row - 120u) * 64u + k];
-      }
-    } else {
-      // Eight 8-bit waves, then four with half the period. Rows 187 and 189
-      // to 191 play the matching long wave twice as fast.
+  {
+    int64_t x[128];  // Its scope ends before the checksum builds a table.
+    const uint32_t rows = FM1_PLAITS_WAVE_SAMPLE_COUNT / 132u;
+    const uint32_t stored_rows = rows - 128u;
+    for (uint32_t pass = 0; pass < rows; ++pass) {
+      const uint32_t row = pass < stored_rows ? pass + 128u : pass - stored_rows;
       const uint32_t i = row & 7u;
-      const int16_t* source = waves + (16u * 128u + 56u * 64u) + i * 128u;
-      uint32_t mask = 127;
-      const uint32_t fast = row >= 184u && ((0xe8u >> i) & 1u);
-      if (row >= 184u && !fast) {
-        source = waves + (24u * 128u + 56u * 64u) + (i - (i > 3u)) * 64u;
-        mask = 63;
+      int16_t* const dst = waves + row * 132u;
+      if (row >= 128u && row < 176u) {
+        // Half a period, mirrored about the gap before sample 4.
+        for (uint32_t k = 0; k < 64u; ++k) {
+          dst[4u + k] = dst[(3u - k) & 127u] = waves[(row - 128u) * 64u + k];
+        }
+      } else {
+        if (row >= 176u) {
+          // Eight 8-bit waves, then four with half the period. Rows 187 and
+          // 189 to 191 play the matching long wave twice as fast.
+          const int16_t* source = waves + 48u * 64u + i * 128u;
+          uint32_t mask = 127;
+          const uint32_t fast = row >= 184u && ((0xe8u >> i) & 1u);
+          if (row >= 184u && !fast) {
+            source = waves + (48u * 64u + 8u * 128u) + (i - (i > 3u)) * 64u;
+            mask = 63;
+          }
+          for (uint32_t k = 0; k < 128u; ++k) {
+            x[k] = static_cast<int64_t>(
+                source[(k << fast) & mask]) * (1 << 24);
+          }
+        } else if (row > 120u && row < 128u) {
+          // Rows 120..127 raise one source to powers 1, 2, 4 ... 128.
+          plaits::SquareWave(x);
+        } else if (row >= 96u && row < 112u) {
+          plaits::MakeWaveFormants(x, row);
+        } else {
+          plaits::MakeWaveFormula(x, row);
+        }
+        if (!plaits::IntegrateWave(x, dst)) return 0;
       }
-      int64_t x[128];
-      for (uint32_t k = 0; k < 128u; ++k) {
-        x[k] = row < 176u ? 0 : static_cast<int64_t>(
-            source[(k << fast) & mask]) * (1 << 24);
-      }
-      if (row < 176u) plaits::AddWaveFormula(x, row);
-      if (!plaits::IntegrateWave(x, dst)) return 0;
+      for (uint32_t k = 0; k < 4u; ++k) dst[128 + k] = dst[k];
     }
-    for (uint32_t k = 0; k < 4u; ++k) dst[128 + k] = dst[k];
   }
   const uint32_t crc = fm1_plaits_wavepack::wave_crc32(
       waves, FM1_PLAITS_WAVE_SAMPLE_COUNT);
