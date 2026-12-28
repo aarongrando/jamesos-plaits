@@ -13,14 +13,17 @@
     ],
     "upstream/plaits/dsp/engine/additive_engine.cc": [
       "-pi32v2-enable-pair-sched=false",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-misched-prera-direction=bidirectional"
     ],
     "upstream/plaits/dsp/engine/bass_drum_engine.cc": [
       "-misched-regpressure=false",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-split-spill-mode=size"
     ],
     "upstream/plaits/dsp/engine/chord_engine.cc": [
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-disable-phi-elim-edge-splitting"
     ],
     "upstream/plaits/dsp/engine/fm_engine.cc": [
       "-pre-RA-sched=list-burr",
@@ -33,33 +36,40 @@
     ],
     "upstream/plaits/dsp/engine/hi_hat_engine.cc": [
       "-inline-threshold=400",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-tail-dup-placement-threshold=8",
+      "-tail-dup-placement-aggressive-threshold=12"
     ],
     "upstream/plaits/dsp/engine/noise_engine.cc": [
       "-misched-prera-direction=bottomup",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-enable-ext-tsp-block-placement"
     ],
     "upstream/plaits/dsp/engine/particle_engine.cc": [
       "-pi32v2-enable-pair-sched=false",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-lsr-complexity-limit=4000000"
     ],
     "upstream/plaits/dsp/engine/snare_drum_engine.cc": [
       "-misched-prera-direction=bottomup",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-lsr-preferred-addressing-mode=postindexed"
     ],
     "upstream/plaits/dsp/engine/string_engine.cc": [
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-regalloc-csr-first-time-cost=1000"
     ],
     "upstream/plaits/dsp/engine/swarm_engine.cc": [
       "-pi32v2-enable-packetize=false",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-disable-phi-elim-edge-splitting"
     ],
     "upstream/plaits/dsp/engine/virtual_analog_engine.cc": [
       "-post-RA-scheduler"
     ],
     "upstream/plaits/dsp/engine/waveshaping_engine.cc": [
-      "-misched-prera-direction=bottomup",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-misched-prera-direction=topdown"
     ],
     "upstream/plaits/dsp/engine/wavetable_engine.cc": [
       "-pre-RA-sched=list-ilp",
@@ -68,20 +78,22 @@
     ],
     "upstream/plaits/dsp/engine2/chiptune_engine.cc": [
       "-misched-prera-direction=bottomup",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-greedy-reverse-local-assignment=true"
     ],
     "upstream/plaits/dsp/engine2/phase_distortion_engine.cc": [
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-enable-ext-tsp-block-placement"
     ],
     "upstream/plaits/dsp/engine2/six_op_engine.cc": [
       "-pre-RA-sched=list-ilp",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-disable-machine-licm"
     ],
     "upstream/plaits/dsp/engine2/string_machine_engine.cc": [
       "-post-RA-scheduler"
     ],
     "upstream/plaits/dsp/engine2/virtual_analog_vcf_engine.cc": [
-      "-pre-RA-sched=list-ilp",
       "-post-RA-scheduler"
     ],
     "upstream/plaits/dsp/engine2/wave_terrain_engine.cc": [
@@ -98,23 +110,31 @@
     "upstream/plaits/dsp/physical_modelling/resonator.cc": [
       "-pre-RA-sched=list-burr",
       "-pi32v2-enable-pair-sched=false",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-disable-phi-elim-edge-splitting"
     ],
     "upstream/plaits/dsp/physical_modelling/string.cc": [
       "-misched-prera-direction=bottomup",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-disable-lsr"
     ],
     "upstream/plaits/dsp/physical_modelling/string_voice.cc": [
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-enable-ext-tsp-block-placement"
     ],
     "upstream/plaits/dsp/speech/lpc_speech_synth.cc": [
       "-pre-RA-sched=list-hybrid",
       "-pi32v2-enable-pair-sched=false",
       "-post-RA-scheduler"
     ],
+    "upstream/plaits/dsp/speech/lpc_speech_synth_controller.cc": [
+      "-tail-dup-placement-threshold=8",
+      "-tail-dup-placement-aggressive-threshold=12"
+    ],
     "upstream/plaits/dsp/voice.cc": [
       "-pre-RA-sched=list-burr",
-      "-post-RA-scheduler"
+      "-post-RA-scheduler",
+      "-enable-ext-tsp-block-placement"
     ]
   }
 }
