@@ -259,20 +259,13 @@ class OutputGate {
   //   r8, r9 OUT's integrators              r10, r11 AUX's integrators
   //   r12 g             r13 kR              r14 h
   //   r15 packed OUT and AUX mix weights when both are used
-  // Every register is used, so the gains wait on the stack. A load from there
-  // may target any register and fits beside arithmetic.
+  // OUT alone keeps both gains in r6 and r15. When mixing, the gains
+  // wait on the stack so loads can fit beside arithmetic.
   template<bool main_only>
   __attribute__((noinline)) void Steady(
       const float* in, const float* aux, int16_t* out, size_t size, int32_t mix) {
-    if (main_only && (size & 1)) {
-      // OUT alone converts two frames at a time. A steady gain adds a step
-      // too small to change it, so the moving filter gives the same frame.
-      Filter<true, false, false>(in++, out, 1, 0);
-      Filter<true, true, false>(aux++, out++, 1, 0);
-      --size;
-    }
     if (!size) return;
-    register size_t r0 __asm__("r0") = main_only ? size >> 1 : size;
+    register size_t r0 __asm__("r0") = size;
     register const float* r1 __asm__("r1") = in;
     register const float* r2 __asm__("r2") = aux;
     register int16_t* r3 __asm__("r3") = out;
@@ -312,55 +305,55 @@ class OutputGate {
     // Enter the first group at its remainder. Branch before finishing each
     // group so only frames with a successor fetch the next input.
     if (main_only) {
-      // Convert two frames while the second AUX sample is in flight.
-#define FM1_GATE_PAIR \
-          "r5 = r6 * r5 (f)\n" \
-          FM1_GATE_HIGH("r8", "r9", "r14", "", "") \
-          FM1_GATE_BAND("r8", FM1_GATE_GAIN2("r6")) \
-          FM1_GATE_LOW("r8", "r9", FM1_GATE_AUX, \
-                       "r7 = ftoi(r9) (trunc)\n", "") \
-          "r5 = r6 * r5 (f)" FM1_GATE_GAIN("r6") "\n" \
-          FM1_GATE_HIGH("r10", "r11", "r14", "", "") \
-          FM1_GATE_BAND("r10", "") \
-          FM1_GATE_LOW("r10", "r11", FM1_GATE_IN, "", "") \
+      // Each frame consumes both inputs, keeping the AUX filter current
+      // for any subsequent mix change. The bias uses a full-width add.
+#define FM1_GATE_FRAME \
           "r5 = r6 * r5 (f)\n" \
           FM1_GATE_HIGH("r8", "r9", "r14", "", "") \
           FM1_GATE_BAND("r8", "") \
           FM1_GATE_LOW("r8", "r9", FM1_GATE_AUX, \
-                       "r6 = ftoi(r9) (trunc)\n", FM1_GATE_GAIN2("r4")) \
-          FM1_GATE_ONE \
-          "r5 = r4 * r5 (f)\n" \
+                       "r7 = ftoi(r9) (trunc)\n", "") \
+          "r5 = r15 * r5 (f)\n" \
+          "r7 = r7 + 1\n" \
+          "r5 -= r10 * r13 (f)\n" \
           "r7 = sat16(r7) (s)\n" \
-          "r6 = sat16(r6) (s)\n" \
-          FM1_GATE_HIGH("r10", "r11", "r14", " #\nh[r3++=2] = r7", \
-                        " #\nh[r3++=2] = r6") \
-          FM1_GATE_BAND("r10", FM1_GATE_GAIN("r6"))
+          "r5 -= r12 * r10 (f)\n" \
+          "r5 = r5 - r11 (f) #\nh[r3++=2] = r7\n" \
+          "r5 = r14 * r5 (f)\n" \
+          FM1_GATE_BAND("r10", "")
 #define FM1_GATE_NEXT FM1_GATE_LOW("r10", "r11", FM1_GATE_IN, "", "")
+      r6 = channel_[0].gain;
+      register float r15 __asm__("r15") = channel_[1].gain;
       __asm__ volatile(
-          "[--sp] = {r5-r4}\n"
-          "r7 = r0 & 3 #\n"
+          "r7 = r0 & 7 #\n"
           "r5 = [r1++=4]\n"
-          "r6 = r4\n"
-          "r0 = r0 + 3\n"
-          "r0 = r0 >> 2\n"
-          "if (r7 == 0) goto .Lgate4%=\n"
-          "if (r7 == 2) goto .Lgate2%=\n"
+          "r0 = r0 + 7\n"
+          "r0 = r0 >> 3\n"
+          "if (r7 == 0) goto .Lgate8%=\n"
+          "if (r7 == 4) goto .Lgate4%=\n"
           "if (r7 == 1) goto .Lgate1%=\n"
-          "goto .Lgate3%=\n"
+          "if (r7 == 2) goto .Lgate2%=\n"
+          "if (r7 == 3) goto .Lgate3%=\n"
+          "if (r7 == 5) goto .Lgate5%=\n"
+          "if (r7 == 6) goto .Lgate6%=\n"
+          "goto .Lgate7%=\n"
           ".LgateNext%=:\n"
-          FM1_GATE_NEXT ".Lgate4%=:\n" FM1_GATE_PAIR
-          FM1_GATE_NEXT ".Lgate3%=:\n" FM1_GATE_PAIR
-          FM1_GATE_NEXT ".Lgate2%=:\n" FM1_GATE_PAIR
-          FM1_GATE_NEXT ".Lgate1%=:\n" FM1_GATE_PAIR
+          FM1_GATE_NEXT ".Lgate8%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate7%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate6%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate5%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate4%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate3%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate2%=:\n" FM1_GATE_FRAME
+          FM1_GATE_NEXT ".Lgate1%=:\n" FM1_GATE_FRAME
           "if (--r0 != 0) goto .LgateNext%=\n"
           FM1_GATE_LOW("r10", "r11", "", "", "")
-          "sp += 8\n"
-          : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5),
-            "=&r"(r6), "+r"(r8), "+r"(r9), "+r"(r10), "+r"(r11)
-          : "r"(r12), "r"(r13), "r"(r14)
+          : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "=&r"(r4), "=&r"(r5),
+            "+r"(r8), "+r"(r9), "+r"(r10), "+r"(r11)
+          : "r"(r6), "r"(r12), "r"(r13), "r"(r14), "r"(r15)
           : "r7", "memory", "cc");
 #undef FM1_GATE_NEXT
-#undef FM1_GATE_PAIR
+#undef FM1_GATE_FRAME
     } else {
       // The conversion of one frame overlaps the first half of the next OUT.
       // The clipped samples and both weights fit signed halves. The weights
