@@ -115,19 +115,21 @@ class Oscillator {
     }
   }
 
-  // Render the oscillator below for a block with held controls, as
-  // value * gain + offset with the value in [-1, 1]. Returns 0, with
-  // nothing rendered, if the frequency or the width moves, and 2 if a sample
-  // of the slope is outside [0, 256). Only samples next to an edge can be:
-  // on a straight run the value stays in [-1, 1].
-  // Straight runs up to the next edge, then single frames across it.
+  // Use straight runs between edges while the controls hold. Return 0
+  // without writing if the scalar oscillator is needed, 1 on success, or
+  // 2 if the slope needs bounded table reads for an edge sample.
   template<bool triangle, int gain, int offset>
   __attribute__((noinline)) int TryShaperHeld(
       float frequency, float pw, float* out, size_t size) {
     static_assert(!triangle || gain == (1 << 28), "triangle in phase units");
     frequency = FiniteClamp(frequency, kMinFrequency, kMaxFrequency);
     pw = FiniteClamp(pw, frequency * 2.0f, 1.0f - 2.0f * frequency);
-    if (!size || !RampHolds(frequency_, frequency, size) ||
+    // Below 1, each phase addition can round up by 2^-25. For 264
+    // frames that fits the 1e-5 margin in the distance to the next edge.
+    // Longer direct calls can cross the edge before the run ends.
+    static_assert(kMaxRunSize <= 264, "check phase drift for longer runs");
+    if (!size || size > kMaxRunSize ||
+        !RampHolds(frequency_, frequency, size) ||
         (!triangle && !RampHolds(pw_, pw, size))) {
       return 0;
     }

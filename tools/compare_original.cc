@@ -204,6 +204,36 @@ void CheckTail(Engine& engine, const TailCase& test, int scene, Comparison& resu
   }
 }
 
+// A direct engine call can be longer than a firmware render run. At low
+// pitches the rounded phase can wrap before the predicted end of a ramp.
+// Compare both channels through the wrap and into the following block.
+void CheckLongWavefolder(Comparison& result) {
+  constexpr int frames = 32768;
+  static float out[frames], aux[frames];
+  int scene = Length(patterns) + Length(tails);
+  for (int note : {-36, -24, -12, 0}) {
+    WaveshapingEngine engine;
+    stmlib::BufferAllocator allocator(arena, sizeof(arena));
+    engine.Init(&allocator);
+    EngineParameters p = {};
+    p.note = note;
+    p.timbre = 0.375f;
+    p.harmonics = 0.5f;
+    bool enveloped = false;
+    int start = 0;
+    for (int n : {12, 12, 12, 12, 12, 12, frames, 24}) {
+      engine.Render(p, out, aux, n, &enveloped);
+      for (int i = 0; i < n; i += kMaxRequest) {
+        const int count = std::min(n - i, kMaxRequest);
+        result.Check(out + i, count, 32768, 9, scene, start + i, "long OUT");
+        result.Check(aux + i, count, 32768, 9, scene, start + i, "long AUX");
+      }
+      start += n;
+    }
+    ++scene;
+  }
+}
+
 void CheckEngine(int model, int scene, Outputs outputs, Comparison& result,
                  const TailCase* tail = nullptr) {
   std::memset(storage, 0, sizeof(storage));
@@ -575,6 +605,7 @@ int main(int argc, char** argv) {
         CheckEngine(model, Length(patterns) + i, Outputs::Both, engine, &tails[i]);
       }
     }
+    if (model == 9) CheckLongWavefolder(engine);
     for (int scene = 0; scene < Length(voices); ++scene) {
       CheckVoice(model, scene, voice);
     }
