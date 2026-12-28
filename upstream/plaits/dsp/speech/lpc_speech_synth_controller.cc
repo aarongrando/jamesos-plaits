@@ -34,6 +34,7 @@
 #include "stmlib/utils/random.h"
 
 #include "plaits/dsp/oscillator/oscillator.h"
+#include "plaits/resources.h"
 
 namespace plaits {
 
@@ -365,6 +366,8 @@ void LPCSpeechSynthController::Render(
   float last[2] = {sample_[0], sample_[1]};
   // Clock ticks carry a BLEP into only the next output. After
   // that, a steady gain repeats the same two samples until the next tick.
+  // Only the lattice exciter draws random samples during this loop.
+  uint32_t rng = Random::state();
   while (size) {
     float this_sample[2] = {pending[0], pending[1]};
     pending[0] = pending[1] = 0.0f;
@@ -373,7 +376,7 @@ void LPCSpeechSynthController::Render(
       clock_phase -= 1.0f;
       float reset_time = clock_phase / rate;
       float new_sample[2];
-      new_sample[1] = synth_.GenerateSample(f, &new_sample[0]);
+      new_sample[1] = synth_.GenerateWithState(f, &rng, &new_sample[0]);
       
       float discontinuity[2] = {
         new_sample[0] - last[0],
@@ -411,6 +414,7 @@ void LPCSpeechSynthController::Render(
       }
     }
   }
+  Random::Seed(rng);
   sample_[0] = last[0];
   sample_[1] = last[1];
   next_sample_[0] = pending[0];
