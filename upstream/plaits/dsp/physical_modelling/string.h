@@ -35,6 +35,7 @@
 
 #include "stmlib/dsp/filter.h"
 
+#include "plaits/dsp/dsp.h"
 #include "plaits/dsp/physical_modelling/delay_line.h"
 
 namespace plaits {
@@ -103,22 +104,27 @@ class String {
     size_t position;
     float step;
     float src_ratio, target, stretch_correction;
-    float excitation;
     uint32_t bits;
-    bool held;
+    bool quiet;  // the caller adds the excitation
     bool noise_idle;
+    float taps[kStringRunSize];  // before their excitation is added
   };
 
   __attribute__((noinline)) void Prepare(
       float f0, const Parameters& p, Run* run);
+  __attribute__((noinline)) static uint32_t AddExcitation(
+      const float* taps, float* x, size_t size);
   __attribute__((noinline)) uint32_t ReadWrappedTaps(
       float gain, const Run* run, float* x);
-  __attribute__((noinline)) size_t ReadTaps(
+  __attribute__((noinline)) size_t ReadTapsSingly(
       const Parameters& p, Run* run, float* x, size_t size);
+  __attribute__((noinline)) size_t ReadTaps(
+      const Parameters& p, Run* run, float* wave, size_t size);
   __attribute__((noinline)) void Filter(
       float* line, const float* x, float* out, size_t size);
   __attribute__((noinline)) void ProcessSingle(
-      const Parameters& p, Run* run, float* x, float* out, size_t size);
+      const Parameters& p, Run* run, float excitation, float* x, float* out,
+      size_t size);
 
   typedef DelayLine<float, kDelayLineSize> StringLine;
   typedef DelayLine<float, kStretchLineSize> StretchLine;
