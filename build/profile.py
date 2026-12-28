@@ -33,9 +33,16 @@ def header(profile):
 
 def defines(profile):
     text = (ROOT / header(profile)).read_text(encoding="utf-8")
-    guard = re.search(r"^#ifndef\s+(\w+_H_)\s*$", text, re.M).group(1)
-    return ["%s=%s" % (name, value)
-            for name, value in re.findall(r"^#define\s+(\w+)\s+(\S+)", text, re.M) if name != guard]
+    # Join continued lines first. Product-specific switches in this header
+    # have a positive BR_PRODUCT_* condition just above their definition.
+    text = text.replace("\\\n", " ")
+    items = []
+    for condition, name, value in re.findall(
+            r"^(?:#if (.*)\n)?#define (\w+)[ \t]+(\S+)", text, re.M):
+        products = re.findall(r"\bBR_PRODUCT_(\w+)", condition)
+        if not products or profile.upper() in products:
+            items.append(f"{name}={value}")
+    return items
 
 
 def main():
